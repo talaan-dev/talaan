@@ -6,10 +6,13 @@ ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot
 
 FROM ${RUST_IMAGE} AS build
 ARG FEATURES="ldaps,api,scim,metrics,webhooks,otlp"
+ARG TARGETPLATFORM
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
+# Multi-arch builds run in parallel: lock the shared download cache, and keep a separate
+# build cache per platform so amd64 and arm64 artifacts never mix.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/src/target,id=talaan-target-${TARGETPLATFORM} \
     cargo build --release --locked --no-default-features --features "${FEATURES}" \
  && install -D target/release/talaan /out/talaan
 

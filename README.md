@@ -5,7 +5,7 @@ that remembers everything. Every change is kept in an append-only log, so you ca
 directory what it looked like at any moment, see who changed an entry and when, and
 restore to any point in time.
 
-- **Small:** one binary of 9 MB (3.4 MB LDAP-only), about 8 MB of memory at idle, no
+- **Small:** one binary of 9.5 MB (3.6 MB LDAP-only, 7.1 MB with LDAPS), about 8 MB of memory at idle, no
   database or runtime to install.
 - **Real LDAP:** bind, search, add, modify, delete, compare, WhoAmI, LDAPS, read and write.
   Works with `ldapsearch`, SSSD and applications that log in over LDAP.
