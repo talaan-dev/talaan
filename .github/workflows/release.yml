@@ -1,0 +1,80 @@
+# Release binaries and the GitHub release for a version tag. Runs when a tag is pushed, or by
+# hand for an existing tag (the workflow from main, the sources from the tag):
+#   gh workflow run release.yml -f tag=v0.3.0
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release, e.g. v0.3.0"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  binaries:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, name: talaan-linux-x86_64, features: "" }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, name: talaan-minimal-linux-x86_64, features: "--no-default-features --features ldaps" }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: talaan-windows-x86_64.exe, features: "" }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: talaan-macos-arm64, features: "" }
+          # GitHub retired the Intel macOS runners: cross-compile on Apple silicon.
+          - { os: macos-latest, target: x86_64-apple-darwin, name: talaan-macos-x86_64, features: "" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          NAME: ${{ matrix.name }}
+          FEATURES: ${{ matrix.features }}
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC2086
+          cargo build --release --locked --target "$TARGET" $FEATURES
+          mkdir -p dist
+          src="target/$TARGET/release/talaan"
+          [ -f "$src.exe" ] && src="$src.exe"
+          cp "$src" "dist/$NAME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}
+
+  release:
+    needs: [binaries]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp deploy/systemd/talaan.service deploy/talaan.toml dist/
+          (cd dist && sha256sum -- * > SHA256SUMS)
+          gh release create "$TAG" dist/* --generate-notes
