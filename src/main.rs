@@ -31,6 +31,34 @@ enum Cmd {
     Backup(BackupArgs),
     /// Rebuild an empty data directory from a backup.
     Restore(RestoreArgs),
+    /// Remove old history to save space (irreversible; stop the server and back up first).
+    Compact(CompactArgs),
+    /// Save a server URL and credentials for later commands (in ~/.config/talaan, mode 0600).
+    Login(LoginArgs),
+    /// Forget the saved login.
+    Logout,
+}
+
+#[derive(Args)]
+struct CompactArgs {
+    /// Remove history before this sequence number, or at and before this RFC 3339 time.
+    #[arg(long)]
+    before: String,
+    /// Confirm: removed history cannot be searched or restored afterwards.
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Args)]
+struct LoginArgs {
+    /// The server's HTTP URL, e.g. http://talaan:8080
+    url: String,
+    #[arg(short, long)]
+    user: Option<String>,
+    #[arg(short, long, env = "TALAAN_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+    #[arg(long, env = "TALAAN_API_TOKEN", hide_env_values = true)]
+    token: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -51,8 +79,12 @@ struct BackupArgs {
     #[arg(short, long)]
     output: PathBuf,
     /// Back up a running server over HTTP instead of reading the data directory.
+    /// Without it, the saved login (`talaan login`) is used if there is one.
     #[arg(long, env = "TALAAN_URL")]
     url: Option<String>,
+    /// Read the local data directory even when a login is saved.
+    #[arg(long)]
+    offline: bool,
     /// Login name (`admin`, a uid, or a full DN) for --url.
     #[arg(short, long)]
     user: Option<String>,
@@ -86,6 +118,39 @@ fn main() -> ExitCode {
         Cmd::Serve => serve(path.as_deref()),
         Cmd::Config(c) => config_cmd(c, cli.config.as_deref().unwrap_or(Path::new("talaan.toml"))),
         Cmd::Backup(b) => backup(b, path.as_deref()),
+        Cmd::Compact(c) => {
+            if !c.yes {
+                return fail(
+                    "compacting removes history for good: take a backup, stop the server, then add --yes",
+                );
+            }
+            match config::Config::read(path.as_deref())
+                .and_then(|cfg| ops::compact(&cfg, &c.before))
+            {
+                Ok((n, cutoff)) => {
+                    println!(
+                        "removed {n} events before seq {cutoff}; the current directory is unchanged"
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        Cmd::Login(l) => login(l),
+        Cmd::Logout => {
+            let p = ops::credentials_path();
+            match std::fs::remove_file(&p) {
+                Ok(()) => {
+                    println!("forgot the saved login ({})", p.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    println!("no saved login");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
         Cmd::Restore(r) => match config::Config::read(path.as_deref())
             .and_then(|cfg| ops::restore(&cfg, &r.backup_file, r.until.as_deref()))
         {
@@ -133,7 +198,57 @@ fn toggle(path: &Path, words: &[String], on: bool) -> Result<String, String> {
     Ok(msg)
 }
 
-fn backup(b: BackupArgs, path: Option<&Path>) -> ExitCode {
+#[cfg(feature = "api")]
+fn login(l: LoginArgs) -> ExitCode {
+    let saved = ops::SavedLogin {
+        url: l.url.clone(),
+        token: l.token,
+        user: l.user,
+        password: l.password,
+    };
+    let Some(auth) = saved.auth() else {
+        return fail("give --token, or --user and --password");
+    };
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    if let Err(e) = rt.block_on(ops::check_login(&l.url, &auth)) {
+        return fail(e);
+    }
+    let p = ops::credentials_path();
+    match ops::save_login(&p, &saved) {
+        Ok(()) => {
+            println!(
+                "logged in to {}; saved in {} (mode 0600)",
+                l.url,
+                p.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+#[cfg(not(feature = "api"))]
+fn login(_: LoginArgs) -> ExitCode {
+    fail("this build has no `api` feature")
+}
+
+fn backup(mut b: BackupArgs, path: Option<&Path>) -> ExitCode {
+    // No URL given: use the saved login, unless --offline.
+    if b.url.is_none()
+        && !b.offline
+        && b.user.is_none()
+        && b.token.is_none()
+        && let Some(saved) = ops::load_login(&ops::credentials_path())
+    {
+        eprintln!(
+            "using the saved login for {} (--offline reads the local data directory)",
+            saved.url
+        );
+        b.url = Some(saved.url.clone());
+        b.token = saved.token;
+        b.user = saved.user;
+        b.password = saved.password;
+    }
     let out = ops::resolve_output(&b.output);
     let result = match &b.url {
         #[cfg(feature = "api")]

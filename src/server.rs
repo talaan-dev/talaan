@@ -56,6 +56,20 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
         observer = m.clone();
     }
 
+    // Gateway decisions are cached; the cache drops entries when their user or groups change.
+    #[cfg(feature = "gateway")]
+    let gw_cache = cfg.active("gateway").then(|| -> Result<_, String> {
+        let ttl = humantime::parse_duration(&cfg.gateway.cache_ttl)
+            .map_err(|e| format!("gateway.cache_ttl: {e}"))?;
+        Ok(Arc::new(talaan_gateway::Cache::new(ttl)))
+    });
+    #[cfg(feature = "gateway")]
+    let gw_cache = gw_cache.transpose()?;
+    #[cfg(feature = "gateway")]
+    if let Some(c) = &gw_cache {
+        sinks.push(c.clone());
+    }
+
     // Webhooks fire on the primary only, so a change is announced once.
     #[cfg(feature = "webhooks")]
     if cfg.active("webhooks") && !cfg.webhooks.is_empty() && !cfg.is_replica() {
@@ -81,7 +95,11 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
     // TLS: LDAPS and StartTLS share the certificate.
     #[cfg(feature = "ldaps")]
     let tls = match (&cfg.ldap.tls_cert, &cfg.ldap.tls_key) {
-        (Some(cert), Some(key)) => Some(talaan_ldap::tls_acceptor(cert, key)?),
+        (Some(cert), Some(key)) => Some(talaan_ldap::tls_acceptor(
+            cert,
+            key,
+            cfg.ldap.client_ca.as_deref(),
+        )?),
         _ => None,
     };
     #[cfg(not(feature = "ldaps"))]
@@ -99,10 +117,11 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
             "supportedExtension".to_string(),
             vec![talaan_core::STARTTLS_OID.to_string()],
         ));
-        extras.push((
-            "supportedSASLMechanisms".to_string(),
-            vec!["PLAIN".to_string()],
-        ));
+        let mut mechs = vec!["PLAIN".to_string()];
+        if cfg.ldap.client_ca.is_some() {
+            mechs.push("EXTERNAL".to_string());
+        }
+        extras.push(("supportedSASLMechanisms".to_string(), mechs));
     }
     let acl: Vec<_> = cfg
         .acl
@@ -119,6 +138,7 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
         .with_suffixes(&cfg.additional_suffixes)
         .map_err(|e| format!("additional_suffixes: {e}"))?
         .with_acl(acl, cfg.access.keep_default_rules)
+        .with_schema(cfg.schema.enforce)
         .with_bind_policy(BindPolicy {
             account_failures: sec.account_lockout_failures,
             account_lockout_ms: sec.account_lockout_seconds * 1000,
@@ -128,13 +148,26 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
         })
         .with_rate_limit(cfg.limits.requests_per_second_per_ip, cfg.limits.burst)
         .with_root_dse(extras);
+    #[cfg(feature = "replica")]
+    let replica = cfg.is_replica().then(|| replica_config(cfg)).transpose()?;
     if cfg.is_replica() {
         dir = dir.read_only(cfg.replication.primary_ldap_url.clone().unwrap_or_default());
+        // Failed logins are counted by the primary, so lockouts apply everywhere.
+        #[cfg(feature = "replica")]
+        if let Some(rc) = &replica {
+            dir = dir.with_failure_reporter(Arc::new(talaan_replica::PrimaryReporter::new(rc)));
+        }
     }
     let dir = Arc::new(dir);
     if cfg.is_replica() {
         // A replica's log must be an exact copy of the primary's: it never writes its own.
-        start_replica(cfg, &dir, &observer)?;
+        #[cfg(feature = "replica")]
+        if let Some(rc) = replica {
+            tracing::info!(primary = %rc.primary_url, "running as a read replica");
+            tokio::spawn(talaan_replica::run(dir.clone(), rc, observer.clone()));
+        }
+        #[cfg(not(feature = "replica"))]
+        return Err("this build has no `replica` feature".into());
     } else {
         let mut all = vec![cfg.suffix.clone()];
         all.extend(cfg.additional_suffixes.iter().cloned());
@@ -217,6 +250,22 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
         if cfg.active("scim") {
             app = app.merge(talaan_scim::router(dir.clone()));
         }
+        #[cfg(feature = "gateway")]
+        if let Some(c) = gw_cache {
+            let trusted = cfg
+                .gateway
+                .trusted_proxies
+                .iter()
+                .map(|s| s.parse())
+                .collect::<Result<_, String>>()?;
+            app = app.merge(talaan_gateway::router(
+                dir.clone(),
+                c,
+                talaan_gateway::GatewayConfig {
+                    trusted_proxies: trusted,
+                },
+            ));
+        }
         // Tell the handlers who is calling (for lockout and rate limits); never from a header.
         let app = app.layer(axum::middleware::from_fn(
             |ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -258,13 +307,9 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
 }
 
 #[cfg(feature = "replica")]
-fn start_replica(
-    cfg: &Config,
-    dir: &Arc<Directory>,
-    observer: &Arc<dyn Observer>,
-) -> Result<(), String> {
+fn replica_config(cfg: &Config) -> Result<talaan_replica::Config, String> {
     let r = &cfg.replication;
-    let rc = talaan_replica::Config {
+    Ok(talaan_replica::Config {
         primary_url: r
             .primary_url
             .clone()
@@ -272,13 +317,6 @@ fn start_replica(
         auth: talaan_replica::Auth::Token(r.token.clone().ok_or("replication.token is required")?),
         poll_interval: std::time::Duration::from_millis(r.poll_interval_ms.max(50)),
         batch: 1000,
-    };
-    tracing::info!(primary = %rc.primary_url, "running as a read replica");
-    tokio::spawn(talaan_replica::run(dir.clone(), rc, observer.clone()));
-    Ok(())
-}
-
-#[cfg(not(feature = "replica"))]
-fn start_replica(_: &Config, _: &Arc<Directory>, _: &Arc<dyn Observer>) -> Result<(), String> {
-    Err("this build has no `replica` feature".into())
+        long_poll: std::time::Duration::from_secs(r.long_poll_seconds.min(30)),
+    })
 }

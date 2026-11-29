@@ -22,6 +22,7 @@ pub fn module_name(words: &[String]) -> Result<&'static str, String> {
         "otlp" | "oltp" | "otel" | "opentelemetry" => "otlp",
         "webhooks" | "webhook" => "webhooks",
         "api" => "api",
+        "gateway" | "api-gateway" => "gateway",
         "scim" => "scim",
         "cluster" | "web" | "mcp" => {
             return Err(format!("`{one}` is planned but not available yet"));
@@ -278,5 +279,114 @@ mod tests {
         assert!(text.contains("otlp = true # traces"), "{text}");
         let c: Config = toml::from_str(&text).unwrap();
         assert!(!c.modules.scim && c.modules.otlp && c.modules.api);
+    }
+}
+
+/// Remove history before a point (`talaan compact`). Irreversible: take a backup first.
+/// `before` is a sequence number, or an RFC 3339 time (history at or before it goes).
+pub fn compact(cfg: &Config, before: &str) -> Result<(u64, u64), String> {
+    let store =
+        crate::server::open_store(cfg).map_err(|e| format!("{e} (stop the server first)"))?;
+    let cutoff = match AsOf::parse(before) {
+        Some(AsOf::Seq(s)) => s,
+        Some(AsOf::TimeMs(t)) => store.seq_at_time(t).map_err(|e| e.0)? + 1,
+        None => return Err("--before must be a sequence number or RFC 3339 time".into()),
+    };
+    let removed = store.compact(cutoff).map_err(|e| e.0)?;
+    Ok((removed, cutoff))
+}
+
+/// Saved login for `talaan login` (file mode 0600).
+#[derive(serde::Serialize, serde::Deserialize, Default, Debug, PartialEq)]
+pub struct SavedLogin {
+    pub url: String,
+    pub token: Option<String>,
+    pub user: Option<String>,
+    pub password: Option<String>,
+}
+
+pub fn credentials_path() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".config")))
+        .unwrap_or_else(|| ".".into());
+    base.join("talaan").join("credentials.toml")
+}
+
+pub fn save_login(path: &Path, login: &SavedLogin) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let text = toml::to_string(login).map_err(|e| e.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(text.as_bytes()).map_err(|e| e.to_string())
+}
+
+pub fn load_login(path: &Path) -> Option<SavedLogin> {
+    toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+impl SavedLogin {
+    pub fn auth(&self) -> Option<Auth> {
+        match (&self.token, &self.user, &self.password) {
+            (Some(t), _, _) => Some(Auth::Token(t.clone())),
+            (None, Some(u), Some(p)) => Some(Auth::Login(u.clone(), p.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// Check a login against a server: any authenticated read of the API.
+#[cfg(feature = "api")]
+pub async fn check_login(url: &str, auth: &Auth) -> Result<(), String> {
+    let req = reqwest::Client::new()
+        .get(format!("{}/api/v1/events", url.trim_end_matches('/')))
+        .query(&[("limit", 1)]);
+    let req = match auth {
+        Auth::Token(t) => req.bearer_auth(t),
+        Auth::Login(u, p) => req.basic_auth(u, Some(p)),
+    };
+    let r = req.send().await.map_err(|e| format!("{url}: {e}"))?;
+    match r.status().as_u16() {
+        200 => Ok(()),
+        401 => Err("the server refused these credentials".into()),
+        403 => Err(
+            "logged in, but this account may not read the change log (an admin login is needed)"
+                .into(),
+        ),
+        s => Err(format!("{url}: HTTP {s}")),
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn saved_login_round_trip_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("talaan/credentials.toml");
+        let l = SavedLogin {
+            url: "http://t:8080".into(),
+            token: Some("x".repeat(32)),
+            ..Default::default()
+        };
+        save_login(&p, &l).unwrap();
+        assert_eq!(load_login(&p).unwrap(), l);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(matches!(l.auth(), Some(Auth::Token(_))));
     }
 }

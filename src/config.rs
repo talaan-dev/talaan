@@ -32,6 +32,40 @@ pub struct Config {
     pub access: AccessConfig,
     /// Access rules, added to the built-in ones unless `access.keep_default_rules = false`.
     pub acl: Vec<AclRuleConfig>,
+    pub schema: SchemaConfig,
+    pub gateway: GatewayConfig,
+}
+
+/// Forward-auth for API gateways (module `gateway`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GatewayConfig {
+    /// How long a successful decision is reused, e.g. "30s"; "0s" disables the cache.
+    pub cache_ttl: String,
+    /// Proxies whose X-Forwarded-For is trusted for the client address ("10.0.0.0/8" or an IP).
+    pub trusted_proxies: Vec<String>,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            cache_ttl: "30s".into(),
+            trusted_proxies: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SchemaConfig {
+    /// Enforce required attributes and value syntax on writes (turn off only to import data).
+    pub enforce: bool,
+}
+
+impl Default for SchemaConfig {
+    fn default() -> Self {
+        Self { enforce: true }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -81,6 +115,9 @@ pub struct ReplicationConfig {
     pub token: Option<String>,
     pub token_file: Option<PathBuf>,
     pub poll_interval_ms: u64,
+    /// Long-poll: the primary holds each request up to this many seconds waiting for a change,
+    /// so replicas see changes within milliseconds (0 = poll every `poll_interval_ms`).
+    pub long_poll_seconds: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -137,6 +174,7 @@ impl Default for ReplicationConfig {
             token: None,
             token_file: None,
             poll_interval_ms: 1000,
+            long_poll_seconds: 25,
         }
     }
 }
@@ -169,6 +207,8 @@ pub struct LdapConfig {
     pub ldaps_listen: Option<String>,
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// CA (PEM) for client certificates: enables SASL EXTERNAL over LDAPS and StartTLS.
+    pub client_ca: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -187,6 +227,8 @@ pub struct Modules {
     pub scim: bool,
     pub metrics: bool,
     pub webhooks: bool,
+    /// Forward-auth endpoint for API gateways (`/gateway/auth`).
+    pub gateway: bool,
     /// OTLP trace export. Also switched on by `OTEL_EXPORTER_OTLP_ENDPOINT`.
     pub otlp: bool,
 }
@@ -221,6 +263,8 @@ impl Default for Config {
             replication: ReplicationConfig::default(),
             access: AccessConfig::default(),
             acl: vec![],
+            schema: SchemaConfig::default(),
+            gateway: GatewayConfig::default(),
         }
     }
 }
@@ -232,6 +276,7 @@ impl Default for LdapConfig {
             ldaps_listen: None,
             tls_cert: None,
             tls_key: None,
+            client_ca: None,
         }
     }
 }
@@ -251,6 +296,7 @@ impl Default for Modules {
             scim: true,
             metrics: true,
             webhooks: true,
+            gateway: true,
             otlp: false,
         }
     }
@@ -263,6 +309,7 @@ pub const MODULES: &[(&str, bool)] = &[
     ("metrics", cfg!(feature = "metrics")),
     ("webhooks", cfg!(feature = "webhooks")),
     ("otlp", cfg!(feature = "otlp")),
+    ("gateway", cfg!(feature = "gateway")),
 ];
 
 /// Compiled-in capabilities that are not `[modules]` switches.
@@ -334,6 +381,7 @@ impl Config {
         path(&mut self.api_token_file, "TALAAN_API_TOKEN_FILE");
         path(&mut self.ldap.tls_cert, "TALAAN_TLS_CERT");
         path(&mut self.ldap.tls_key, "TALAAN_TLS_KEY");
+        path(&mut self.ldap.client_ca, "TALAAN_CLIENT_CA");
         if let Some(url) = get("TALAAN_WEBHOOK_URL") {
             self.webhooks.push(WebhookConfig {
                 url,
@@ -480,6 +528,7 @@ impl Config {
             "metrics" => m.metrics,
             "webhooks" => m.webhooks,
             "otlp" => m.otlp,
+            "gateway" => m.gateway,
             _ => false,
         }
     }
