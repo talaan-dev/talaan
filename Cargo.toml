@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["ldap", "directory", "talaan"]
 
 [features]
-default = ["ldaps", "api", "scim", "metrics", "webhooks", "otlp", "replica"]
+default = ["ldaps", "api", "scim", "metrics", "webhooks", "otlp", "replica", "gateway"]
 ldaps = ["talaan-ldap/tls"]
 http = ["dep:axum"]
 api = ["http", "dep:talaan-api", "dep:reqwest"]
