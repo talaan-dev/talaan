@@ -4,3 +4,4 @@
 *.toml.tmp
 talaan.toml
 backup*.jsonl
+/.cargo

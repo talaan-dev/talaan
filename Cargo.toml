@@ -20,13 +20,13 @@ webhooks = ["dep:talaan-webhook"]
 otlp = ["dep:talaan-otel"]
 
 [dependencies]
-talaan-core = { git = "https://github.com/talaan-dev/talaan-core", tag = "v0.1.0" }
-talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.1.0" }
-talaan-ldap = { git = "https://github.com/talaan-dev/talaan-ldap", tag = "v0.1.0", default-features = false }
-talaan-api = { git = "https://github.com/talaan-dev/talaan-api", tag = "v0.1.0", optional = true }
-talaan-scim = { git = "https://github.com/talaan-dev/talaan-scim", tag = "v0.1.0", optional = true }
-talaan-metrics = { git = "https://github.com/talaan-dev/talaan-metrics", tag = "v0.1.0", optional = true }
-talaan-webhook = { git = "https://github.com/talaan-dev/talaan-webhook", tag = "v0.1.0", optional = true }
+talaan-core = { git = "https://github.com/talaan-dev/talaan-core", tag = "v0.1.1" }
+talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.1.1" }
+talaan-ldap = { git = "https://github.com/talaan-dev/talaan-ldap", tag = "v0.1.1", default-features = false }
+talaan-api = { git = "https://github.com/talaan-dev/talaan-api", tag = "v0.1.1", optional = true }
+talaan-scim = { git = "https://github.com/talaan-dev/talaan-scim", tag = "v0.1.1", optional = true }
+talaan-metrics = { git = "https://github.com/talaan-dev/talaan-metrics", tag = "v0.1.1", optional = true }
+talaan-webhook = { git = "https://github.com/talaan-dev/talaan-webhook", tag = "v0.1.1", optional = true }
 talaan-otel = { git = "https://github.com/talaan-dev/talaan-otel", tag = "v0.1.0", optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -38,9 +38,10 @@ toml = "1.2.3"
 toml_edit = "0.25.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+mimalloc = { version = "0.1.52", default-features = false }
 
 [dev-dependencies]
-talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.1.0" }
+talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.1.1" }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
 ldap3 = { version = "0.12.1", default-features = false }
 tempfile = "3.27.0"

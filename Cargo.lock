@@ -1017,6 +1017,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libmimalloc-sys"
+version = "0.1.49"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1069,6 +1078,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "mimalloc"
+version = "0.1.52"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d4139bb28d14ad1facf21d5eb8825051b326e172d216b39f6d31df53cc97862"
+dependencies = [
+ "libmimalloc-sys",
+]
 
 [[package]]
 name = "mime"
@@ -1976,6 +1994,7 @@ dependencies = [
  "axum",
  "clap",
  "ldap3",
+ "mimalloc",
  "reqwest",
  "serde",
  "serde_json",
@@ -1997,8 +2016,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-api"
-version = "0.1.0"
-source = "git+https://github.com/talaan-dev/talaan-api?tag=v0.1.0#86ea30db67877d93daeee24b1bbab6f0cdb8743b"
+version = "0.1.1"
+source = "git+https://github.com/talaan-dev/talaan-api?tag=v0.1.1#31cef3f43a61ea4eb503b4dc6362cf38a7d1b0c4"
 dependencies = [
  "axum",
  "serde_json",
@@ -2009,8 +2028,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.1.0"
-source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.1.0#4b94448ff9dd96b73f666fe5274b3e35cabf6015"
+version = "0.1.1"
+source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.1.1#f8c836b9ab2d92edad77eab036f2bab0efc03ad0"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2022,8 +2041,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-ldap"
-version = "0.1.0"
-source = "git+https://github.com/talaan-dev/talaan-ldap?tag=v0.1.0#1bafd9954fc270febbf9c0c8e0d225fdc040aea6"
+version = "0.1.1"
+source = "git+https://github.com/talaan-dev/talaan-ldap?tag=v0.1.1#c861b322bab10d98d94693ca5cfc42f02ab7d133"
 dependencies = [
  "futures",
  "ldap3_proto",
@@ -2036,8 +2055,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-metrics"
-version = "0.1.0"
-source = "git+https://github.com/talaan-dev/talaan-metrics?tag=v0.1.0#8179c64c713689aca48e007e9b21406f4222b386"
+version = "0.1.1"
+source = "git+https://github.com/talaan-dev/talaan-metrics?tag=v0.1.1#b5bd01c6740ce709ee686c7a8b8c50a237309f47"
 dependencies = [
  "prometheus-client",
  "talaan-core",
@@ -2058,8 +2077,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-scim"
-version = "0.1.0"
-source = "git+https://github.com/talaan-dev/talaan-scim?tag=v0.1.0#b367701ce252fb08728783ce7d9abfbd1bf3e232"
+version = "0.1.1"
+source = "git+https://github.com/talaan-dev/talaan-scim?tag=v0.1.1#3a4e91181137c7350b50b11a33869e8771956bd8"
 dependencies = [
  "axum",
  "serde_json",
@@ -2070,8 +2089,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-store-redb"
-version = "0.1.0"
-source = "git+https://github.com/talaan-dev/talaan-store-redb?tag=v0.1.0#98a6705a498ee615fd87cdc7e4f05fb4585cdc37"
+version = "0.1.1"
+source = "git+https://github.com/talaan-dev/talaan-store-redb?tag=v0.1.1#fcf005f9c2fdd643eb2bab707bbd8532c57b411f"
 dependencies = [
  "redb",
  "serde",
@@ -2081,8 +2100,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-webhook"
-version = "0.1.0"
-source = "git+https://github.com/talaan-dev/talaan-webhook?tag=v0.1.0#03b4f6c9594e3c7db19ef671e6f68a4db8df3e26"
+version = "0.1.1"
+source = "git+https://github.com/talaan-dev/talaan-webhook?tag=v0.1.1#7d272578a083d7f82cd77263190ef3fde4669495"
 dependencies = [
  "hex",
  "hmac",

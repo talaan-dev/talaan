@@ -4,6 +4,11 @@ use std::process::ExitCode;
 use talaan::{config, ops, server};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
 
+// glibc malloc keeps freed Argon2 blocks (19 MiB each) and per-search buffers in per-thread
+// arenas, so RSS ratchets up under load; mimalloc hands memory back to the OS.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 /// Talaan: a lightweight LDAPv3 directory with a full change history.
 #[derive(Parser)]
 #[command(version, propagate_version = true)]

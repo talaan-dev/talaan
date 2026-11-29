@@ -104,6 +104,20 @@ talaan config show
 
 Any HTTP module also adds `/livez` and `/readyz`.
 
+## Monitoring
+
+Ready-made Grafana dashboard and Prometheus alerts, checked against a real Prometheus:
+
+- [deploy/monitoring/grafana/talaan-overview.json](deploy/monitoring/grafana/talaan-overview.json):
+  throughput, latency percentiles and heatmap, errors, failed binds, writes, webhooks, resources
+- [deploy/monitoring/prometheus/talaan-alerts.yaml](deploy/monitoring/prometheus/talaan-alerts.yaml):
+  down, error ratio, slow searches, bind-failure spikes, webhook failures
+
+On Kubernetes the Helm chart installs both (`grafanaDashboard.enabled`, `prometheusRule.enabled`).
+
+Talaan uses the mimalloc allocator. Where memory matters more than speed, set
+`MIMALLOC_PURGE_DELAY=0`: idle memory drops from about 34 MB to 13 MB, at some search throughput.
+
 ## Backup and restore
 
 The backup is the event log itself (JSON Lines, password hashes included, file mode 0600).

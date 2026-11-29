@@ -1,0 +1,54 @@
+# Prometheus alerting rules for Talaan. Load with `rule_files:` in prometheus.yml, or let the
+# Helm chart create a PrometheusRule (prometheusRule.enabled=true). Thresholds are starting
+# points; tune them to your traffic.
+groups:
+  - name: talaan
+    rules:
+      - alert: TalaanDown
+        expr: up{job=~".*talaan.*"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Talaan {{ $labels.instance }} is not being scraped"
+          description: "Prometheus has not reached /metrics for 2 minutes. LDAP logins against this instance are probably failing."
+
+      - alert: TalaanHighErrorRatio
+        expr: |
+          sum by (instance) (rate(talaan_ldap_operations_total{result!~"Success|CompareTrue|CompareFalse"}[5m]))
+            / sum by (instance) (rate(talaan_ldap_operations_total[5m])) > 0.05
+          and sum by (instance) (rate(talaan_ldap_operations_total[5m])) > 0.1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of LDAP operations fail on {{ $labels.instance }}"
+          description: "See the 'Non-success results' panel for which operation and result code."
+
+      - alert: TalaanSlowSearches
+        expr: |
+          histogram_quantile(0.99, sum by (le, instance) (rate(talaan_ldap_operation_duration_seconds_bucket{op="search"}[5m]))) > 0.25
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Search p99 above 250 ms on {{ $labels.instance }}"
+          description: "Searches scan every entry in v0.1; large directories or broad filters slow them down."
+
+      - alert: TalaanBindFailureSpike
+        expr: sum by (instance) (rate(talaan_ldap_operations_total{op="bind",result="InvalidCredentials"}[5m])) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 1 failed bind per second on {{ $labels.instance }}"
+          description: "A client with a wrong password, or someone guessing passwords. Talaan v0.1 has no bind rate limit."
+
+      - alert: TalaanWebhookDeliveryFailures
+        expr: sum by (instance) (rate(talaan_webhook_deliveries_total{outcome=~"failed|dropped"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Webhooks are failing or being dropped on {{ $labels.instance }}"
+          description: "Receivers miss changes. They can catch up from GET /api/v1/events?after=<last seq>."
