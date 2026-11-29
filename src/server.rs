@@ -34,8 +34,34 @@ pub fn open_store(cfg: &Config) -> Result<RedbStore, String> {
     RedbStore::open_with(&store_path(cfg), &attrs).map_err(|e| e.0)
 }
 
+/// How `talaan serve` was asked to start.
+#[derive(Debug, Default, Clone)]
+pub struct StartOptions {
+    /// Start a new cluster from an existing single server's data file (member 1 only).
+    pub seed_from: Option<std::path::PathBuf>,
+}
+
 /// Open the store, bootstrap the tree and start serving. Listeners run on spawned tasks.
 pub async fn start(cfg: &Config) -> Result<Running, String> {
+    start_with(cfg, &StartOptions::default()).await
+}
+
+/// The PROXY protocol trust for every listener (`[proxy]`).
+fn proxy_trust(cfg: &Config) -> Result<talaan_proxy::Trust, String> {
+    Ok(talaan_proxy::Trust {
+        proxies: cfg
+            .proxy
+            .trusted
+            .iter()
+            .map(|p| p.parse())
+            .collect::<Result<_, String>>()?,
+        timeout: humantime::parse_duration(&cfg.proxy.header_timeout)
+            .map_err(|e| format!("proxy.header_timeout: {e}"))?,
+    })
+}
+
+/// Like [`start`], with `talaan serve` options.
+pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, String> {
     let store: Arc<dyn EntryStore> = Arc::new(open_store(cfg)?);
     #[cfg(feature = "raft")]
     let cluster = match &cfg.cluster {
@@ -225,6 +251,30 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
         None => None,
     };
     #[cfg(feature = "raft")]
+    if let Some(path) = &start.seed_from {
+        let (Some((cl, id, _)), Some(c)) = (&cluster, &cfg.cluster) else {
+            return Err("--seed-from needs a [cluster] section".into());
+        };
+        let me = c
+            .members
+            .get(&id.to_string())
+            .ok_or("--seed-from: this member is not in cluster.members")?;
+        let source = RedbStore::open(path)
+            .map_err(|e| format!("--seed-from {}: {}", path.display(), e.0))?;
+        let me = talaan_raft::Member {
+            raft_url: me.raft_url.clone(),
+            ldap_url: me.ldap_url.clone(),
+            api_url: me.api_url.clone(),
+        };
+        // Before any client listener opens: a client write now would take a change number.
+        let n = talaan_raft::seed(cl, me, &source).await?;
+        tracing::info!(replayed = n, from = %path.display(), "seeded the cluster from an existing server");
+    }
+    #[cfg(not(feature = "raft"))]
+    if start.seed_from.is_some() {
+        return Err("--seed-from needs a build with the `raft` feature".into());
+    }
+    #[cfg(feature = "raft")]
     let clustered = cluster.is_some();
     #[cfg(not(feature = "raft"))]
     let clustered = false;
@@ -251,6 +301,7 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
         max_connections_per_ip: cfg.limits.max_connections_per_ip,
         #[cfg(feature = "ldaps")]
         starttls: tls.clone(),
+        proxy: proxy_trust(cfg)?,
     };
     let l = bind(&cfg.ldap.listen).await?;
     let ldap_addr = l.local_addr().map_err(|e| e.to_string())?;
@@ -341,27 +392,89 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
         if let (Some(r), Some((_, _, secret))) = (&raft, &cluster) {
             app = app.merge(talaan_raft::http::router(r.clone(), secret.clone()));
         }
+        #[cfg(feature = "web")]
+        if cfg.active("web") {
+            let session_secret = match &cfg.web.session_secret_file {
+                Some(p) => {
+                    Some(std::fs::read(p).map_err(|e| format!("web.session_secret_file: {e}"))?)
+                }
+                None => {
+                    tracing::warn!(
+                        "web: no session_secret_file; sessions end when this server restarts"
+                    );
+                    None
+                }
+            };
+            app = app.merge(talaan_web::router(
+                dir.clone(),
+                talaan_web::WebConfig {
+                    session_secret,
+                    secure_cookie: cfg.web.secure_cookie.unwrap_or(cfg.http.tls_cert.is_some()),
+                },
+            ));
+        }
+        #[cfg(feature = "mcp")]
+        if cfg.active("mcp") {
+            app = app.merge(talaan_mcp::router(
+                dir.clone(),
+                talaan_mcp::McpConfig {
+                    allow_writes: cfg.mcp.allow_writes,
+                },
+            ));
+        }
+        let https_on = cfg.http.tls_cert.is_some();
         // Tell the handlers who is calling (for lockout and rate limits); never from a header.
         let app = app.layer(axum::middleware::from_fn(
-            |ConnectInfo(peer): ConnectInfo<SocketAddr>,
-             mut req: axum::extract::Request,
-             next: axum::middleware::Next| async move {
+            move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                  mut req: axum::extract::Request,
+                  next: axum::middleware::Next| async move {
                 req.extensions_mut().insert(talaan_core::Client {
                     ip: Some(peer.ip()),
-                    tls: false,
+                    tls: https_on,
                 });
                 next.run(req).await
             },
         ));
         let h = bind(&cfg.http.listen).await?;
         let addr = h.local_addr().map_err(|e| e.to_string())?;
-        tokio::spawn(async move {
-            if let Err(e) =
-                axum::serve(h, app.into_make_service_with_connect_info::<SocketAddr>()).await
-            {
-                tracing::error!(error = %e, "http server stopped");
-            }
-        });
+        // HTTPS reuses the LDAPS TLS code (rustls), so it needs the `ldaps` feature.
+        #[cfg(feature = "ldaps")]
+        let https = match (&cfg.http.tls_cert, &cfg.http.tls_key) {
+            (Some(c), Some(k)) => Some(talaan_ldap::tls_acceptor(c, k, None)?),
+            _ => None,
+        };
+        #[cfg(not(feature = "ldaps"))]
+        if cfg.http.tls_cert.is_some() {
+            return Err("http.tls_cert needs a build with the `ldaps` feature".into());
+        }
+        let trust = proxy_trust(cfg)?;
+        // TCP, then PROXY protocol from trusted balancers, then TLS: each layer only if set.
+        let plain = !trust.proxies.is_empty();
+        #[cfg(feature = "ldaps")]
+        match (plain, https) {
+            (false, None) => spawn_http(h, app),
+            (true, None) => spawn_http(
+                talaan_proxy::Listener::new(h, trust).map_err(|e| e.to_string())?,
+                app,
+            ),
+            (false, Some(acc)) => spawn_http(TlsListener::new(h, acc), app),
+            (true, Some(acc)) => spawn_http(
+                TlsListener::new(
+                    talaan_proxy::Listener::new(h, trust).map_err(|e| e.to_string())?,
+                    acc,
+                ),
+                app,
+            ),
+        }
+        #[cfg(not(feature = "ldaps"))]
+        if plain {
+            spawn_http(
+                talaan_proxy::Listener::new(h, trust).map_err(|e| e.to_string())?,
+                app,
+            );
+        } else {
+            spawn_http(h, app);
+        }
         Some(addr)
     };
     #[cfg(not(feature = "http"))]
@@ -570,4 +683,83 @@ async fn refuse_if_cluster_exists(
         }
     }
     Ok(())
+}
+
+/// Serve `app` on `l` in the background.
+#[cfg(feature = "http")]
+fn spawn_http<L>(l: L, app: axum::Router)
+where
+    L: axum::serve::Listener<Addr = SocketAddr>,
+{
+    use axum::serve::ListenerExt;
+    // tap_io: ConnectInfo<SocketAddr> then works for any listener and carries the client.
+    let l = l.tap_io(|_| {});
+    tokio::spawn(async move {
+        if let Err(e) =
+            axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>()).await
+        {
+            tracing::error!(error = %e, "http server stopped");
+        }
+    });
+}
+
+/// HTTPS on top of any TCP listener (plain or PROXY protocol). Handshakes run in their own
+/// tasks with a time limit, so a slow or silent client never holds up the next one.
+#[cfg(all(feature = "http", feature = "ldaps"))]
+struct TlsListener {
+    local: std::io::Result<SocketAddr>,
+    rx: tokio::sync::mpsc::Receiver<(
+        tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+        SocketAddr,
+    )>,
+}
+
+#[cfg(all(feature = "http", feature = "ldaps"))]
+impl TlsListener {
+    fn new<L>(mut inner: L, acc: talaan_ldap::TlsAcceptor) -> Self
+    where
+        L: axum::serve::Listener<Io = tokio::net::TcpStream, Addr = SocketAddr>,
+    {
+        let local = inner.local_addr();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            loop {
+                let (io, peer) = inner.accept().await;
+                let (tx, acc) = (tx.clone(), acc.clone());
+                tokio::spawn(async move {
+                    match tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(io))
+                        .await
+                    {
+                        Ok(Ok(s)) => {
+                            let _ = tx.send((s, peer)).await;
+                        }
+                        Ok(Err(e)) => tracing::debug!(%peer, error = %e, "TLS handshake failed"),
+                        Err(_) => tracing::debug!(%peer, "TLS handshake timed out"),
+                    }
+                });
+            }
+        });
+        Self { local, rx }
+    }
+}
+
+#[cfg(all(feature = "http", feature = "ldaps"))]
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        match self.rx.recv().await {
+            Some(c) => c,
+            // The accept task only stops with the runtime.
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.local
+            .as_ref()
+            .map(|a| *a)
+            .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
+    }
 }
