@@ -76,7 +76,7 @@ image, pick modules: `docker build --build-arg FEATURES=ldaps,metrics .`
 
 ```sh
 kubectl create secret generic talaan --from-literal=admin-password='...' --from-literal=api-token="$(openssl rand -hex 32)"
-helm install talaan oci://ghcr.io/talaan-dev/charts/talaan --set suffix=dc=example,dc=org
+helm install talaan oci://ghcr.io/talaan-dev/charts/talaan --set suffix='dc=example\,dc=org'
 ```
 
 The chart lives in [talaan-dev/helm-charts](https://github.com/talaan-dev/helm-charts).
