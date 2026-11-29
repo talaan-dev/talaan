@@ -4,6 +4,15 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.3] - unreleased
+
+### Fixed (found in review by Carl)
+- The lost-founder guard treated a refused cluster secret (401/403) or any unreadable answer from a peer as "no
+  cluster yet", so a wiped founder with a wrong secret could form a second cluster. Now only an unreachable
+  peer counts as unknown; every other answer must be a readable status, or the member refuses to start.
+- A failed store read during the webhook resend after a leader change is logged instead of silently skipped.
+- `release.yml` can be re-run for a tag whose GitHub release already exists (files are replaced).
+
 ## [0.3.2] - 2026-11-30
 
 ### Fixed

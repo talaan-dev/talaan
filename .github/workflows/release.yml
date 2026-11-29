@@ -77,4 +77,9 @@ jobs:
           set -euo pipefail
           cp deploy/systemd/talaan.service deploy/talaan.toml dist/
           (cd dist && sha256sum -- * > SHA256SUMS)
-          gh release create "$TAG" dist/* --generate-notes
+          # Re-runnable: a release that already exists gets its files replaced.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --generate-notes
+          fi

@@ -506,7 +506,13 @@ async fn run_cluster(
                         h.inner.publish(&ev);
                     }
                 };
-                let head = d.store().head().unwrap_or(0);
+                let head = match d.store().head() {
+                    Ok(h) => h,
+                    Err(e) => {
+                        tracing::warn!(error = %e.0, "webhook resend after a leader change skipped");
+                        0
+                    }
+                };
                 send(head.saturating_sub(WEBHOOK_REPLAY), head);
                 h.leading.store(true, Ordering::SeqCst);
                 send(head, d.store().head().unwrap_or(head));
@@ -534,12 +540,27 @@ async fn refuse_if_cluster_exists(
         .map_err(|e| e.to_string())?;
     for (peer, m) in members.iter().filter(|(p, _)| **p != id) {
         let url = format!("{}/raft/status", m.raft_url.trim_end_matches('/'));
-        // An unreachable or uninitialized peer is a fresh install; keep going.
-        let Ok(r) = client.get(&url).bearer_auth(secret).send().await else {
-            continue;
+        // Only a peer we cannot reach at all is unknown (it may be starting too). Any answer
+        // must be a status we can read, or we cannot tell a fresh install from a lost founder.
+        let r = match client.get(&url).bearer_auth(secret).send().await {
+            Ok(r) => r,
+            Err(e) if e.is_connect() || e.is_timeout() => continue,
+            Err(e) => return Err(format!("asking member {peer} for its cluster status: {e}")),
         };
-        let Ok(st) = r.json::<talaan_raft::Status>().await else {
-            continue;
+        let status = r.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(format!(
+                "member {peer} refused the cluster secret: every member needs the same cluster.secret"
+            ));
+        }
+        let st = match r.json::<talaan_raft::Status>().await {
+            Ok(st) if status.is_success() => st,
+            _ => {
+                return Err(format!(
+                    "member {peer} answered {status} to /raft/status; refusing to form a cluster \
+                     without knowing whether one exists"
+                ));
+            }
         };
         if !st.voters.is_empty() {
             return Err(format!(
