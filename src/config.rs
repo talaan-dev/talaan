@@ -227,7 +227,7 @@ pub struct Modules {
     pub scim: bool,
     pub metrics: bool,
     pub webhooks: bool,
-    /// Forward-auth endpoint for API gateways (`/gateway/auth`).
+    /// Forward-auth endpoint for API gateways (`/gateway/auth`). Off unless turned on.
     pub gateway: bool,
     /// OTLP trace export. Also switched on by `OTEL_EXPORTER_OTLP_ENDPOINT`.
     pub otlp: bool,
@@ -296,7 +296,7 @@ impl Default for Modules {
             scim: true,
             metrics: true,
             webhooks: true,
-            gateway: true,
+            gateway: false,
             otlp: false,
         }
     }

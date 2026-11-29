@@ -24,6 +24,14 @@ scim = true
 metrics = true
 webhooks = true
 otlp = false                                      # OTLP/HTTP traces; uses the standard OTEL_* variables
+gateway = false                                   # /gateway/auth forward-auth for API gateways (build feature `gateway`)
+
+# [gateway]
+# cache_ttl = "30s"                               # reuse a decision this long; "0s" turns the cache off
+# trusted_proxies = ["10.0.0.0/8"]                # whose X-Forwarded-For names the real client
+
+# [schema]
+# enforce = true                                  # required attributes and syntax of standard classes
 
 # [[webhooks]]
 # url = "https://hooks.example.org/talaan"
