@@ -200,6 +200,13 @@ pub enum Auth {
 
 /// Rebuild an empty data directory from a backup, optionally only up to a point in time.
 pub fn restore(cfg: &Config, file: &Path, until: Option<&str>) -> Result<(u64, u64), String> {
+    if cfg.cluster.is_some() {
+        return Err(
+            "restoring into a cluster is not supported yet: restore into a single server \
+             (remove [cluster]); see \"Where we are now\" in the docs"
+                .into(),
+        );
+    }
     let until = until
         .map(|u| {
             AsOf::parse(u)
@@ -285,6 +292,10 @@ mod tests {
 /// Remove history before a point (`talaan compact`). Irreversible: take a backup first.
 /// `before` is a sequence number, or an RFC 3339 time (history at or before it goes).
 pub fn compact(cfg: &Config, before: &str) -> Result<(u64, u64), String> {
+    if cfg.cluster.is_some() {
+        // Members must hold identical logs; compacting one alone would break that.
+        return Err("compact is not available for a cluster member yet".into());
+    }
     let store =
         crate::server::open_store(cfg).map_err(|e| format!("{e} (stop the server first)"))?;
     let cutoff = match AsOf::parse(before) {
@@ -389,4 +400,50 @@ mod login_tests {
         }
         assert!(matches!(l.auth(), Some(Auth::Token(_))));
     }
+}
+
+/// Call a member's `/raft/*` route with the cluster secret. A membership change sent to a
+/// follower is answered 409 with the leader; follow it once.
+#[cfg(feature = "raft")]
+pub async fn cluster_call(
+    base: &str,
+    secret: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<talaan_raft::Status, String> {
+    use talaan_raft::MemberError;
+    // Adding a member waits while it copies the directory.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut base = base.trim_end_matches('/').to_string();
+    for first in [true, false] {
+        let mut req = client
+            .request(method.clone(), format!("{base}{path}"))
+            .bearer_auth(secret);
+        if let Some(b) = &body {
+            req = req.json(b);
+        }
+        let r = req.send().await.map_err(|e| format!("{base}: {e}"))?;
+        let status = r.status();
+        if status.is_success() {
+            return r.json().await.map_err(|e| format!("{base}: {e}"));
+        }
+        let text = r.text().await.unwrap_or_default();
+        match serde_json::from_str::<MemberError>(&text) {
+            Ok(MemberError::NotLeader(Some(m)))
+                if first && status == reqwest::StatusCode::CONFLICT =>
+            {
+                base = m.raft_url.trim_end_matches('/').to_string();
+            }
+            Ok(e) => return Err(format!("{status}: {e}")),
+            Err(_) if status == reqwest::StatusCode::UNAUTHORIZED => {
+                return Err(format!("{base}: the cluster secret was refused"));
+            }
+            Err(_) => return Err(format!("{base}: {status} {text}")),
+        }
+    }
+    Err("the leader changed while asking; try again".into())
 }

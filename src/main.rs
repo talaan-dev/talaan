@@ -37,6 +37,47 @@ enum Cmd {
     Login(LoginArgs),
     /// Forget the saved login.
     Logout,
+    /// Inspect or change a Raft cluster (uses `[cluster]` from the config for the secret).
+    #[cfg(feature = "raft")]
+    #[command(subcommand)]
+    Cluster(ClusterCmd),
+}
+
+#[cfg(feature = "raft")]
+#[derive(Subcommand)]
+enum ClusterCmd {
+    /// Show this member's view: leader, term, voters, members.
+    Status(ClusterTarget),
+    /// Add a member. It copies the directory as a learner first, then votes (unless --learner).
+    /// Never re-add a removed id with empty data: give it a new id.
+    Add {
+        id: u64,
+        #[arg(long)]
+        raft_url: String,
+        #[arg(long)]
+        ldap_url: String,
+        #[arg(long)]
+        api_url: String,
+        /// Keep it as a read replica that never votes.
+        #[arg(long)]
+        learner: bool,
+        #[command(flatten)]
+        target: ClusterTarget,
+    },
+    /// Remove a member (not the last voter).
+    Remove {
+        id: u64,
+        #[command(flatten)]
+        target: ClusterTarget,
+    },
+}
+
+#[cfg(feature = "raft")]
+#[derive(Args)]
+struct ClusterTarget {
+    /// A member's HTTP URL (default: this member's raft_url). Changes go to the leader.
+    #[arg(long)]
+    url: Option<String>,
 }
 
 #[derive(Args)]
@@ -137,6 +178,8 @@ fn main() -> ExitCode {
             }
         }
         Cmd::Login(l) => login(l),
+        #[cfg(feature = "raft")]
+        Cmd::Cluster(c) => cluster_cmd(c, path.as_deref()),
         Cmd::Logout => {
             let p = ops::credentials_path();
             match std::fs::remove_file(&p) {
@@ -338,4 +381,77 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     let _ = ctrl_c.await;
+}
+
+#[cfg(feature = "raft")]
+fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
+    let cfg = match config::Config::read(path) {
+        Ok(cfg) => cfg,
+        Err(e) => return fail(e),
+    };
+    let Some(cl) = &cfg.cluster else {
+        return fail("this config has no [cluster] section");
+    };
+    let secret = cl.secret.clone().unwrap_or_default();
+    let own = cl
+        .members
+        .get(&cl.id.unwrap_or_default().to_string())
+        .map(|m| m.raft_url.clone())
+        .unwrap_or_default();
+    let base = |t: &ClusterTarget| t.url.clone().unwrap_or_else(|| own.clone());
+    let call = match &c {
+        ClusterCmd::Status(t) => (
+            base(t),
+            reqwest::Method::GET,
+            "/raft/status".to_string(),
+            None,
+        ),
+        ClusterCmd::Add {
+            id,
+            raft_url,
+            ldap_url,
+            api_url,
+            learner,
+            target,
+        } => (
+            base(target),
+            reqwest::Method::POST,
+            "/raft/members".to_string(),
+            Some(serde_json::json!({
+                "id": id,
+                "member": { "raft_url": raft_url, "ldap_url": ldap_url, "api_url": api_url },
+                "voter": !learner,
+            })),
+        ),
+        ClusterCmd::Remove { id, target } => (
+            base(target),
+            reqwest::Method::DELETE,
+            format!("/raft/members/{id}"),
+            None,
+        ),
+    };
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    match rt.block_on(ops::cluster_call(&call.0, &secret, call.1, &call.2, call.3)) {
+        Ok(st) => {
+            println!(
+                "member {} is {}; leader {}; term {}; applied {}",
+                st.id,
+                st.state,
+                st.leader.map_or("none".into(), |l| l.to_string()),
+                st.term,
+                st.last_applied.map_or("-".into(), |a| a.to_string())
+            );
+            println!("voters: {:?}", st.voters);
+            for (id, m) in &st.members {
+                let role = if st.voters.contains(id) {
+                    "voter"
+                } else {
+                    "learner"
+                };
+                println!("  {id}  {role:7}  {}  {}", m.raft_url, m.ldap_url);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
 }

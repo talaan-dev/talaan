@@ -37,6 +37,34 @@ pub fn open_store(cfg: &Config) -> Result<RedbStore, String> {
 /// Open the store, bootstrap the tree and start serving. Listeners run on spawned tasks.
 pub async fn start(cfg: &Config) -> Result<Running, String> {
     let store: Arc<dyn EntryStore> = Arc::new(open_store(cfg)?);
+    #[cfg(feature = "raft")]
+    let cluster = match &cfg.cluster {
+        Some(c) => {
+            // A v1 cluster starts from empty data; anything else is restored through the leader.
+            if store.head().map_err(|e| e.0)? > 0 && !cfg.data_dir.join("raft.redb").exists() {
+                return Err(format!(
+                    "{} holds data but no raft.redb: a cluster member starts from an empty data \
+                     directory (restore into the cluster through its leader)",
+                    cfg.data_dir.display()
+                ));
+            }
+            let id = c.id.expect("checked by Config::read");
+            let mut cl = talaan_raft::Cluster::new(id);
+            if let Some(n) = c.snapshot_every {
+                cl = cl.with_snapshot_every(n);
+            }
+            Some((
+                Arc::new(cl),
+                id,
+                c.secret.clone().expect("checked by Config::read"),
+            ))
+        }
+        None => None,
+    };
+    // Webhooks in a cluster are sent by the leader only (see LeaderOnly).
+    #[cfg(feature = "raft")]
+    #[allow(unused_mut)]
+    let mut leader_only: Option<Arc<LeaderOnly>> = None;
     // Mutated only when optional modules are compiled in.
     #[allow(unused_mut)]
     let mut sinks: Vec<Arc<dyn EventSink>> = vec![];
@@ -81,15 +109,28 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
                 secret: w.secret.clone(),
             })
             .collect();
-        let source = format!(
-            "talaan://{}",
-            std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into())
-        );
-        sinks.push(talaan_webhook::Webhooks::start(
-            targets,
-            source,
-            observer.clone(),
-        ));
+        // One source for the whole cluster, so (source, id) names a change, not a member.
+        let source = match &cfg.cluster {
+            Some(_) => format!("talaan://cluster/{}", cfg.suffix),
+            None => format!(
+                "talaan://{}",
+                std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into())
+            ),
+        };
+        let hooks = talaan_webhook::Webhooks::start(targets, source, observer.clone());
+        #[cfg(feature = "raft")]
+        let hooks: Arc<dyn EventSink> = match &cluster {
+            Some(_) => {
+                let l = Arc::new(LeaderOnly {
+                    inner: hooks,
+                    leading: Default::default(),
+                });
+                leader_only = Some(l.clone());
+                l
+            }
+            None => hooks,
+        };
+        sinks.push(hooks);
     }
 
     // TLS: LDAPS and StartTLS share the certificate.
@@ -158,8 +199,36 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
             dir = dir.with_failure_reporter(Arc::new(talaan_replica::PrimaryReporter::new(rc)));
         }
     }
+    #[cfg(feature = "raft")]
+    if let Some((cl, _, _)) = &cluster {
+        let c = cl.clone();
+        dir = dir
+            .with_consensus(cl.consensus())
+            .with_failure_reporter(Arc::new(talaan_replica::PrimaryReporter::following(
+                Arc::new(move || c.leader().map(|m| m.api_url)),
+                talaan_replica::Auth::Token(cfg.api_token.clone().unwrap_or_default()),
+            )));
+    }
     let dir = Arc::new(dir);
-    if cfg.is_replica() {
+    #[cfg(feature = "raft")]
+    let raft = match &cluster {
+        Some((cl, _, secret)) => Some(
+            cl.start(
+                dir.clone(),
+                &cfg.data_dir,
+                talaan_raft::http::HttpNetwork::new(secret.clone()),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    #[cfg(feature = "raft")]
+    let clustered = cluster.is_some();
+    #[cfg(not(feature = "raft"))]
+    let clustered = false;
+    if clustered {
+        // Formed and bootstrapped once the HTTP listener is up (below).
+    } else if cfg.is_replica() {
         // A replica's log must be an exact copy of the primary's: it never writes its own.
         #[cfg(feature = "replica")]
         if let Some(rc) = replica {
@@ -266,6 +335,10 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
                 },
             ));
         }
+        #[cfg(feature = "raft")]
+        if let (Some(r), Some((_, _, secret))) = (&raft, &cluster) {
+            app = app.merge(talaan_raft::http::router(r.clone(), secret.clone()));
+        }
         // Tell the handlers who is calling (for lockout and rate limits); never from a header.
         let app = app.layer(axum::middleware::from_fn(
             |ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -291,6 +364,35 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
     };
     #[cfg(not(feature = "http"))]
     let http_addr = None;
+
+    #[cfg(feature = "raft")]
+    if let (Some((cl, id, _)), Some(raft), Some(c)) = (cluster, raft, &cfg.cluster) {
+        let members = c
+            .members
+            .iter()
+            .map(|(k, m)| {
+                (
+                    k.parse::<u64>().expect("checked by Config::read"),
+                    talaan_raft::Member {
+                        raft_url: m.raft_url.clone(),
+                        ldap_url: m.ldap_url.clone(),
+                        api_url: m.api_url.clone(),
+                    },
+                )
+            })
+            .collect();
+        let mut all = vec![cfg.suffix.clone()];
+        all.extend(cfg.additional_suffixes.iter().cloned());
+        tokio::spawn(run_cluster(
+            cl,
+            raft,
+            id,
+            members,
+            dir.clone(),
+            all,
+            leader_only,
+        ));
+    }
 
     let modules: Vec<&str> = crate::config::MODULES
         .iter()
@@ -319,4 +421,81 @@ fn replica_config(cfg: &Config) -> Result<talaan_replica::Config, String> {
         batch: 1000,
         long_poll: std::time::Duration::from_secs(r.long_poll_seconds.min(30)),
     })
+}
+
+/// Webhooks for a cluster: every member applies every change, but only the leader sends it.
+#[cfg(feature = "raft")]
+struct LeaderOnly {
+    inner: Arc<dyn EventSink>,
+    leading: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(feature = "raft")]
+impl EventSink for LeaderOnly {
+    fn publish(&self, ev: &talaan_core::DirectoryEvent) {
+        if self.leading.load(std::sync::atomic::Ordering::SeqCst) {
+            self.inner.publish(ev);
+        }
+    }
+}
+
+/// Events a new leader sends again: the old one may have died before sending them.
+#[cfg(feature = "raft")]
+const WEBHOOK_REPLAY: u64 = 1000;
+
+/// Form the cluster, bootstrap the tree through whichever member leads, and keep webhooks
+/// following the leadership.
+#[cfg(feature = "raft")]
+async fn run_cluster(
+    cl: Arc<talaan_raft::Cluster>,
+    raft: talaan_raft::TalaanRaft,
+    id: u64,
+    members: std::collections::BTreeMap<u64, talaan_raft::Member>,
+    dir: Arc<Directory>,
+    suffixes: Vec<String>,
+    hooks: Option<Arc<LeaderOnly>>,
+) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    // Every member forms with the same list at every start; once the cluster exists it is a no-op.
+    while let Err(e) = cl.form(members.clone()).await {
+        tracing::warn!(error = %e, "forming the cluster; retrying");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    // Only the leader can write the base entries; the others get them through the log.
+    // bootstrap() writes nothing once they exist, so every member stops once they arrive.
+    loop {
+        let (d, s) = (dir.clone(), suffixes.clone());
+        match tokio::task::spawn_blocking(move || d.bootstrap(&s)).await {
+            Ok(Ok(())) => break,
+            Ok(Err(talaan_core::DirError::Referral(_) | talaan_core::DirError::Unavailable(_))) => {
+            }
+            Ok(Err(e)) => tracing::warn!(error = %e, "cluster bootstrap"),
+            Err(e) => tracing::warn!(error = %e, "cluster bootstrap task"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    tracing::info!(id, "cluster member ready");
+    let Some(hooks) = hooks else { return };
+    loop {
+        let leading = talaan_raft::status(&raft).leader == Some(id);
+        let was = hooks.leading.swap(leading, Ordering::SeqCst);
+        if leading && !was {
+            // At-least-once: resend recent events; receivers dedupe by the CloudEvent id.
+            let (d, h) = (dir.clone(), hooks.clone());
+            let _ = tokio::task::spawn_blocking(move || {
+                let head = d.store().head().unwrap_or(0);
+                for ev in d
+                    .store()
+                    .events_after(head.saturating_sub(WEBHOOK_REPLAY), WEBHOOK_REPLAY as usize)
+                    .unwrap_or_default()
+                {
+                    h.inner.publish(&ev);
+                }
+            })
+            .await;
+            tracing::info!(id, "leading: sending webhooks");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }

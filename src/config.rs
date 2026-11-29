@@ -34,6 +34,34 @@ pub struct Config {
     pub acl: Vec<AclRuleConfig>,
     pub schema: SchemaConfig,
     pub gateway: GatewayConfig,
+    /// Raft cluster with automatic failover (feature `raft`). Absent: a single server or replicas.
+    pub cluster: Option<ClusterConfig>,
+}
+
+/// `[cluster]`: every member has the same `members` list; `id` picks this one.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterConfig {
+    /// Unique, never reused for a member that starts from empty data. Unset: taken from the
+    /// host name's StatefulSet ordinal (`talaan-2` is id 3).
+    pub id: Option<u64>,
+    pub secret: Option<String>,
+    pub secret_file: Option<PathBuf>,
+    /// Raft log entries between snapshots (default 10 000).
+    pub snapshot_every: Option<u64>,
+    /// id -> how to reach that member.
+    pub members: std::collections::BTreeMap<String, ClusterMember>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClusterMember {
+    /// Where peers send Raft messages: this member's HTTP listener.
+    pub raft_url: String,
+    /// Sent to clients as the referral while this member leads.
+    pub ldap_url: String,
+    /// This member's HTTP API (failed logins are reported to the leader's).
+    pub api_url: String,
 }
 
 /// Forward-auth for API gateways (module `gateway`).
@@ -265,6 +293,7 @@ impl Default for Config {
             acl: vec![],
             schema: SchemaConfig::default(),
             gateway: GatewayConfig::default(),
+            cluster: None,
         }
     }
 }
@@ -310,6 +339,7 @@ pub const MODULES: &[(&str, bool)] = &[
     ("webhooks", cfg!(feature = "webhooks")),
     ("otlp", cfg!(feature = "otlp")),
     ("gateway", cfg!(feature = "gateway")),
+    ("raft", cfg!(feature = "raft")),
 ];
 
 /// Compiled-in capabilities that are not `[modules]` switches.
@@ -468,6 +498,52 @@ impl Config {
                 "replica".into()
             };
         }
+        if let Some(c) = &mut self.cluster {
+            if !cfg!(feature = "raft") {
+                return Err("[cluster] needs a build with the `raft` feature".into());
+            }
+            match self.replication.role.as_str() {
+                // The cluster elects its own leader; replicas follow a fixed primary instead.
+                "primary" | "auto" => self.replication.role = "primary".into(),
+                _ => {
+                    return Err(
+                        "[cluster] and replication.role = replica cannot be combined".into(),
+                    );
+                }
+            }
+            if let Some(p) = &c.secret_file {
+                c.secret = Some(read_secret(p)?);
+            }
+            if c.secret.as_deref().is_none_or(|s| s.len() < 32) {
+                return Err(
+                    "cluster.secret or secret_file is required (at least 32 characters)".into(),
+                );
+            }
+            if self.api_token.is_none() {
+                return Err(
+                    "[cluster] needs api_token: members report failed logins to the leader with it"
+                        .into(),
+                );
+            }
+            if c.id.is_none() {
+                let host = std::env::var("HOSTNAME").unwrap_or_default();
+                c.id = host
+                    .rsplit_once('-')
+                    .and_then(|(_, n)| n.parse::<u64>().ok())
+                    .map(|n| n + 1);
+            }
+            let id =
+                c.id.ok_or("cluster.id is required (or a host name ending in -<ordinal>)")?;
+            for k in c.members.keys() {
+                k.parse::<u64>()
+                    .map_err(|_| format!("cluster.members: `{k}` is not a member id"))?;
+            }
+            if !c.members.contains_key(&id.to_string()) {
+                return Err(format!(
+                    "cluster.members has no entry for this member (id {id})"
+                ));
+            }
+        }
         match self.replication.role.as_str() {
             "primary" => {}
             "replica" => {
@@ -529,6 +605,7 @@ impl Config {
             "webhooks" => m.webhooks,
             "otlp" => m.otlp,
             "gateway" => m.gateway,
+            "raft" => self.cluster.is_some(),
             _ => false,
         }
     }
