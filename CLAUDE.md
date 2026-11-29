@@ -6,7 +6,8 @@ in by git tag (see Cargo.toml). Local clones live in ~/talaan-dev/<repo>. Plan: 
 ## Commands
 
 - Build: `cargo build -j2` (WSL has ~5 GB free; keep -j2)
-- Test: `cargo test -j2`
+- Test: `cargo test -j2` (unit tests); end-to-end and load tests live in
+  ~/talaan-dev/talaan-e2e (patch it to this checkout, see its README)
 - Lint: `cargo fmt --check && cargo clippy -j2 --all-targets -- -D warnings`
 - Every module alone (CI does this): `cargo clippy -j2 --no-default-features --features <f> -- -D warnings`
 - Run: `TALAAN_ADMIN_PASSWORD=... cargo run`
@@ -34,3 +35,7 @@ in by git tag (see Cargo.toml). Local clones live in ~/talaan-dev/<repo>. Plan: 
 - Write each test assertion from the spec, not from a guess at current behaviour
   (an early e2e test asserted 409 for deleting a leaf user; correct is 204).
 - `cargo fmt` rewrites files: re-read before editing with exact-match tools.
+- Never put a cargo target dir in /tmp: on this machine it is a 5.9 GB RAM-backed tmpfs and
+  filling it stops every command.
+- Measure before fixing performance: the first guess (Argon2 concurrency) for the memory
+  growth was wrong; per-phase RSS showed the allocator was the cause.

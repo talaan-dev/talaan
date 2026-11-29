@@ -33,7 +33,7 @@ is a log sequence number or an RFC 3339 time:
 
 ```sh
 ldapsearch -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -W \
-  -b dc=example,dc=org -e '2.25.203361157072571637504597907948600948491=2026-11-29T10:00:00Z' \
+  -b dc=example,dc=org -e '2.25.203361157072571637504597907948600948491=:2026-11-29T10:00:00Z' \
   '(uid=juan)'
 ```
 
@@ -180,6 +180,8 @@ Talaan is a set of small crates, one repository each, linked by git tags:
 | [talaan-webhook](https://github.com/talaan-dev/talaan-webhook) | CloudEvents webhooks |
 | [talaan-otel](https://github.com/talaan-dev/talaan-otel) | OTLP traces |
 | [helm-charts](https://github.com/talaan-dev/helm-charts) | the Helm chart |
+| [talaan-e2e](https://github.com/talaan-dev/talaan-e2e) | end-to-end tests and the load test |
+| [docs](https://github.com/talaan-dev/docs) | the documentation (GitBook) |
 
 To work on a module and the server together, point Cargo at your local checkout without
 editing `Cargo.toml`, in `.cargo/config.toml` (not committed):

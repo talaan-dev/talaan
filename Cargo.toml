@@ -39,11 +39,9 @@ toml_edit = "0.25.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
 mimalloc = { version = "0.1.52", default-features = false }
+humantime = "2.4.0"
 
 [dev-dependencies]
-talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.1.1" }
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
-ldap3 = { version = "0.12.1", default-features = false }
 tempfile = "3.27.0"
 
 [profile.release]

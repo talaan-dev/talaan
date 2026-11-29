@@ -101,6 +101,21 @@ pub fn show(cfg: &Config) -> String {
     out
 }
 
+/// A directory means "a new file in there": `talaan-<UTC time>.jsonl`, so scheduled backups
+/// never collide and never need a shell to name the file.
+pub fn resolve_output(path: &Path) -> std::path::PathBuf {
+    if path.is_dir() {
+        let ts: String = humantime::format_rfc3339_seconds(std::time::SystemTime::now())
+            .to_string()
+            .chars()
+            .filter(|c| *c != '-' && *c != ':')
+            .collect();
+        path.join(format!("talaan-{ts}.jsonl"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn open_output(path: &Path) -> Result<Box<dyn Write>, String> {
     if path == Path::new("-") {
         return Ok(Box::new(std::io::stdout().lock()));
@@ -228,6 +243,19 @@ pub fn restore(cfg: &Config, file: &Path, until: Option<&str>) -> Result<(u64, u
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_into_a_directory_gets_a_timestamped_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = resolve_output(dir.path());
+        let name = p.file_name().unwrap().to_str().unwrap();
+        assert!(p.starts_with(dir.path()));
+        assert!(
+            name.starts_with("talaan-2") && name.ends_with("Z.jsonl") && !name.contains(':'),
+            "{name}"
+        );
+        assert_eq!(resolve_output(Path::new("x.jsonl")), Path::new("x.jsonl"));
+    }
 
     #[test]
     fn module_words() {

@@ -47,7 +47,7 @@ enum ConfigCmd {
 
 #[derive(Args)]
 struct BackupArgs {
-    /// Output file, or `-` for stdout.
+    /// Output file, a directory (gets talaan-<UTC time>.jsonl), or `-` for stdout.
     #[arg(short, long)]
     output: PathBuf,
     /// Back up a running server over HTTP instead of reading the data directory.
@@ -134,6 +134,7 @@ fn toggle(path: &Path, words: &[String], on: bool) -> Result<String, String> {
 }
 
 fn backup(b: BackupArgs, path: Option<&Path>) -> ExitCode {
+    let out = ops::resolve_output(&b.output);
     let result = match &b.url {
         #[cfg(feature = "api")]
         Some(url) => {
@@ -143,15 +144,15 @@ fn backup(b: BackupArgs, path: Option<&Path>) -> ExitCode {
                 _ => return fail("--url needs --token, or --user and --password"),
             };
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            rt.block_on(ops::backup_online(url, auth, &b.output))
+            rt.block_on(ops::backup_online(url, auth, &out))
         }
         #[cfg(not(feature = "api"))]
         Some(_) => return fail("this build has no `api` feature; use an offline backup"),
-        None => config::Config::read(path).and_then(|cfg| ops::backup_offline(&cfg, &b.output)),
+        None => config::Config::read(path).and_then(|cfg| ops::backup_offline(&cfg, &out)),
     };
     match result {
         Ok(n) => {
-            eprintln!("backed up {n} events to {}", b.output.display());
+            eprintln!("backed up {n} events to {}", out.display());
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),
