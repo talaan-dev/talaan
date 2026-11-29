@@ -49,7 +49,12 @@ pub struct ClusterConfig {
     pub secret_file: Option<PathBuf>,
     /// Raft log entries between snapshots (default 10 000).
     pub snapshot_every: Option<u64>,
-    /// id -> how to reach that member.
+    /// A member added later (`talaan cluster add`): start and wait to be added instead of
+    /// forming the cluster. Never set it to false on a member that was not in the first list.
+    #[serde(default)]
+    pub join: bool,
+    /// id -> how to reach that member: the founding members (not needed with `join`).
+    #[serde(default)]
     pub members: std::collections::BTreeMap<String, ClusterMember>,
 }
 
@@ -538,7 +543,7 @@ impl Config {
                 k.parse::<u64>()
                     .map_err(|_| format!("cluster.members: `{k}` is not a member id"))?;
             }
-            if !c.members.contains_key(&id.to_string()) {
+            if !c.join && !c.members.contains_key(&id.to_string()) {
                 return Err(format!(
                     "cluster.members has no entry for this member (id {id})"
                 ));

@@ -4,10 +4,11 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.0] - unreleased
+## [0.3.0] - 2026-11-30
 
 ### Added
-- Raft cluster (`[cluster]`, feature `raft`): automatic failover, `talaan cluster status|add|remove`; webhooks
+- Raft cluster (`[cluster]`, feature `raft`): automatic failover, `talaan cluster status|add|remove` (a new member
+  starts with `join = true`); webhooks
   from the leader only (at least once); a member with data but no raft.redb refuses to start.
 - API gateway forward auth (module `gateway`, off by default; `[gateway] cache_ttl`, `trusted_proxies`).
 - Streaming replicas (`replication.long_poll_seconds`), failed logins reported to the primary.

@@ -387,7 +387,7 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
             cl,
             raft,
             id,
-            members,
+            (!c.join).then_some(members),
             dir.clone(),
             all,
             leader_only,
@@ -450,15 +450,19 @@ async fn run_cluster(
     cl: Arc<talaan_raft::Cluster>,
     raft: talaan_raft::TalaanRaft,
     id: u64,
-    members: std::collections::BTreeMap<u64, talaan_raft::Member>,
+    // None: a joining member, which waits for `talaan cluster add` instead of forming.
+    members: Option<std::collections::BTreeMap<u64, talaan_raft::Member>>,
     dir: Arc<Directory>,
     suffixes: Vec<String>,
     hooks: Option<Arc<LeaderOnly>>,
 ) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
-    // Every member forms with the same list at every start; once the cluster exists it is a no-op.
-    while let Err(e) = cl.form(members.clone()).await {
+    // Every founding member forms with the same list at every start; once the cluster exists it
+    // is a no-op. A joining member waits for `talaan cluster add` instead.
+    while let Some(m) = &members
+        && let Err(e) = cl.form(m.clone()).await
+    {
         tracing::warn!(error = %e, "forming the cluster; retrying");
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
