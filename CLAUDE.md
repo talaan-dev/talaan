@@ -44,3 +44,7 @@ in by git tag (see Cargo.toml). Local clones live in ~/talaan-dev/<repo>. Plan: 
   parse the result with the real tool (helm template + talaan config, actionlint).
 - Keep one test-server per port: a leftover server from an earlier run answered a later
   benchmark with the wrong password. Check `ss -ltnp` before blaming the code.
+- Before every tag, run the per-feature clippy loop from ci.yml (`--no-default-features --features <each>`), not
+  only the full build: 0.3.1 shipped a `let` that lost its `#[cfg(feature = "raft")]` when a line was inserted
+  between the attribute and the statement, and only the minimal build caught it. Insert new lines ABOVE an
+  existing `#[cfg]`, never between it and its item.

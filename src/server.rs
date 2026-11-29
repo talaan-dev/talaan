@@ -211,8 +211,8 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
     }
     let dir = Arc::new(dir);
     #[cfg(feature = "raft")]
-    #[cfg(feature = "raft")]
     let raft_was_new = !cfg.data_dir.join("raft.redb").exists();
+    #[cfg(feature = "raft")]
     let raft = match &cluster {
         Some((cl, _, secret)) => Some(
             cl.start(

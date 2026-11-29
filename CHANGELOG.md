@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.2] - 2026-11-30
+
+### Fixed
+- 0.3.1 did not build without the `raft` feature (for example the LDAP-only binary), so its GitHub release and
+  container image were not produced. The crates.io 0.3.1 builds with the default features only.
+
 ## [0.3.1] - 2026-11-30
 
 ### Fixed (found in review by Carl)
