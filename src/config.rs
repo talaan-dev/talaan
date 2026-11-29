@@ -23,6 +23,142 @@ pub struct Config {
     pub http: HttpConfig,
     pub modules: Modules,
     pub webhooks: Vec<WebhookConfig>,
+    /// More naming contexts served besides `suffix` (another domain, or a child domain).
+    pub additional_suffixes: Vec<String>,
+    pub index: IndexConfig,
+    pub security: SecurityConfig,
+    pub limits: LimitsConfig,
+    pub replication: ReplicationConfig,
+    pub access: AccessConfig,
+    /// Access rules, added to the built-in ones unless `access.keep_default_rules = false`.
+    pub acl: Vec<AclRuleConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IndexConfig {
+    /// Attributes to index for fast searches. Unset: Talaan's default list.
+    pub attributes: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityConfig {
+    /// Refuse password binds on unencrypted LDAP connections.
+    pub require_tls_for_bind: bool,
+    /// Failed binds within `failure_window_seconds` that lock an account (0 = never).
+    pub account_lockout_failures: u32,
+    pub account_lockout_seconds: u64,
+    /// Failed binds from one client IP that lock that IP (0 = never).
+    pub ip_lockout_failures: u32,
+    pub ip_lockout_seconds: u64,
+    pub failure_window_seconds: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// Operations per second per client IP, LDAP and HTTP together (0 = unlimited).
+    pub requests_per_second_per_ip: f64,
+    /// Short bursts above the rate (default: twice the rate).
+    pub burst: f64,
+    /// Open LDAP connections in total / per client IP (0 = unlimited).
+    pub max_connections: usize,
+    pub max_connections_per_ip: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReplicationConfig {
+    /// `primary` (default), `replica`, or `auto`: replica unless the host name ends in `-0`
+    /// (the first pod of a Kubernetes StatefulSet).
+    pub role: String,
+    /// The primary's HTTP URL, for replicas, e.g. `http://talaan-0.talaan:8080`.
+    pub primary_url: Option<String>,
+    /// The primary's LDAP URL, sent as a referral for writes. Default: derived from `primary_url`.
+    pub primary_ldap_url: Option<String>,
+    /// The primary's API token, for replicas.
+    pub token: Option<String>,
+    pub token_file: Option<PathBuf>,
+    pub poll_interval_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccessConfig {
+    /// Keep the built-in rules: logged-in users read everything (never secrets) and may change
+    /// their own password.
+    pub keep_default_rules: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclRuleConfig {
+    /// Base DN the rule covers, with everything below it.
+    pub subtree: String,
+    /// `anyone`, `anonymous`, `users`, `self`, `dn:<dn>` or `group:<dn>`.
+    pub who: String,
+    /// Any of `read`, `write`, `add`, `delete`.
+    pub allow: Vec<String>,
+    /// Limit the rule to these attributes (read and write); omit for all.
+    pub attributes: Option<Vec<String>>,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            require_tls_for_bind: false,
+            account_lockout_failures: 5,
+            account_lockout_seconds: 300,
+            ip_lockout_failures: 20,
+            ip_lockout_seconds: 900,
+            failure_window_seconds: 300,
+        }
+    }
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            requests_per_second_per_ip: 0.0,
+            burst: 0.0,
+            max_connections: 4096,
+            max_connections_per_ip: 0,
+        }
+    }
+}
+
+impl Default for ReplicationConfig {
+    fn default() -> Self {
+        Self {
+            role: "primary".into(),
+            primary_url: None,
+            primary_ldap_url: None,
+            token: None,
+            token_file: None,
+            poll_interval_ms: 1000,
+        }
+    }
+}
+
+impl Default for AccessConfig {
+    fn default() -> Self {
+        Self {
+            keep_default_rules: true,
+        }
+    }
+}
+
+impl AclRuleConfig {
+    pub fn to_rule(&self) -> Result<talaan_core::AclRule, String> {
+        let allow: Vec<&str> = self.allow.iter().map(String::as_str).collect();
+        let attrs: Option<Vec<&str>> = self
+            .attributes
+            .as_ref()
+            .map(|a| a.iter().map(String::as_str).collect());
+        talaan_core::AclRule::new(&self.subtree, &self.who, &allow, attrs.as_deref())
+            .map_err(|e| format!("acl rule for `{}` / `{}`: {e}", self.subtree, self.who))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -78,6 +214,13 @@ impl Default for Config {
             http: HttpConfig::default(),
             modules: Modules::default(),
             webhooks: vec![],
+            additional_suffixes: vec![],
+            index: IndexConfig::default(),
+            security: SecurityConfig::default(),
+            limits: LimitsConfig::default(),
+            replication: ReplicationConfig::default(),
+            access: AccessConfig::default(),
+            acl: vec![],
         }
     }
 }
@@ -121,6 +264,9 @@ pub const MODULES: &[(&str, bool)] = &[
     ("webhooks", cfg!(feature = "webhooks")),
     ("otlp", cfg!(feature = "otlp")),
 ];
+
+/// Compiled-in capabilities that are not `[modules]` switches.
+pub const REPLICA_BUILT: bool = cfg!(feature = "replica");
 
 fn read_secret(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path)
@@ -194,11 +340,46 @@ impl Config {
                 secret: get("TALAAN_WEBHOOK_SECRET"),
             });
         }
+        if let Some(v) = get("TALAAN_ADDITIONAL_SUFFIXES") {
+            self.additional_suffixes = v
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+        }
+        if let Some(v) = get("TALAAN_REQUIRE_TLS_FOR_BIND") {
+            self.security.require_tls_for_bind = matches!(v.as_str(), "1" | "true" | "yes");
+        }
+        if let Some(v) = get("TALAAN_RATE_LIMIT").and_then(|v| v.parse().ok()) {
+            self.limits.requests_per_second_per_ip = v;
+        }
+        if let Some(v) = get("TALAAN_MAX_CONNECTIONS_PER_IP").and_then(|v| v.parse().ok()) {
+            self.limits.max_connections_per_ip = v;
+        }
+        set(&mut self.replication.role, "TALAAN_REPLICATION_ROLE");
+        opt(
+            &mut self.replication.primary_url,
+            "TALAAN_REPLICATION_PRIMARY_URL",
+        );
+        opt(
+            &mut self.replication.primary_ldap_url,
+            "TALAAN_REPLICATION_PRIMARY_LDAP_URL",
+        );
+        opt(&mut self.replication.token, "TALAAN_REPLICATION_TOKEN");
+        path(
+            &mut self.replication.token_file,
+            "TALAAN_REPLICATION_TOKEN_FILE",
+        );
         if get("OTEL_EXPORTER_OTLP_ENDPOINT").is_some()
             || get("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT").is_some()
         {
             self.modules.otlp = true;
         }
+    }
+
+    pub fn is_replica(&self) -> bool {
+        self.replication.role == "replica"
     }
 
     /// Read secret files and check what must be present.
@@ -227,6 +408,58 @@ impl Config {
             && (self.ldap.tls_cert.is_none() || self.ldap.tls_key.is_none())
         {
             return Err("ldaps_listen needs tls_cert and tls_key".into());
+        }
+        if let Some(p) = &self.replication.token_file {
+            self.replication.token = Some(read_secret(p)?);
+        }
+        if self.replication.role == "auto" {
+            let host = std::env::var("HOSTNAME").unwrap_or_default();
+            self.replication.role = if host.ends_with("-0") {
+                "primary".into()
+            } else {
+                "replica".into()
+            };
+        }
+        match self.replication.role.as_str() {
+            "primary" => {}
+            "replica" => {
+                if !cfg!(feature = "replica") {
+                    return Err(
+                        "replication.role = replica needs a build with the `replica` feature"
+                            .into(),
+                    );
+                }
+                let Some(url) = &self.replication.primary_url else {
+                    return Err(
+                        "a replica needs replication.primary_url (the primary's HTTP URL)".into(),
+                    );
+                };
+                if self.replication.token.is_none() {
+                    return Err(
+                        "a replica needs replication.token or token_file (the primary's API token)"
+                            .into(),
+                    );
+                }
+                if self.replication.primary_ldap_url.is_none() {
+                    // http://host:8080 -> ldap://host:3389
+                    let host = url
+                        .split("://")
+                        .nth(1)
+                        .unwrap_or(url)
+                        .split(['/', ':'])
+                        .next()
+                        .unwrap_or("");
+                    self.replication.primary_ldap_url = Some(format!("ldap://{host}:3389"));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "replication.role must be primary, replica or auto, not `{other}`"
+                ));
+            }
+        }
+        for r in &self.acl {
+            r.to_rule()?;
         }
         for (name, compiled) in MODULES {
             if self.module(name) && !compiled {

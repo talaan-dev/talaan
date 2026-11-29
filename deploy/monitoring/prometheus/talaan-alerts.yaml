@@ -52,3 +52,30 @@ groups:
         annotations:
           summary: "Webhooks are failing or being dropped on {{ $labels.instance }}"
           description: "Receivers miss changes. They can catch up from GET /api/v1/events?after=<last seq>."
+
+      - alert: TalaanLoginLockouts
+        expr: sum by (instance) (increase(talaan_throttled_total{reason=~"account_locked|ip_locked"}[15m])) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Many login lockouts on {{ $labels.instance }}"
+          description: "Accounts or addresses are being locked after repeated failed binds: a misconfigured client or password guessing."
+
+      - alert: TalaanReplicaLagging
+        expr: max by (instance) (talaan_replication_lag_events) > 100
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Replica {{ $labels.instance }} is more than 100 changes behind"
+          description: "It serves stale data. Check its connection to the primary and the primary's load."
+
+      - alert: TalaanReplicaStale
+        expr: time() - max by (instance) (talaan_replication_last_success_timestamp_seconds > 0) > 120
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Replica {{ $labels.instance }} has not reached the primary for 2 minutes"
+          description: "Check the primary URL and API token, and the replica's logs. A replica that reports a diverged log stops on purpose."

@@ -4,7 +4,6 @@ use crate::config::{Config, MODULES};
 use std::io::{BufRead, Write};
 use std::path::Path;
 use talaan_core::{AsOf, DirectoryEvent, EntryStore};
-use talaan_store_redb::RedbStore;
 
 pub const EXAMPLE_CONFIG: &str = include_str!("../talaan.example.toml");
 
@@ -132,12 +131,8 @@ fn open_output(path: &Path) -> Result<Box<dyn Write>, String> {
 
 /// Offline backup: read the log straight from the data directory (server stopped).
 pub fn backup_offline(cfg: &Config, out: &Path) -> Result<u64, String> {
-    let store = RedbStore::open(&crate::server::store_path(cfg)).map_err(|e| {
-        format!(
-            "{} (is the server running? use --url for an online backup)",
-            e.0
-        )
-    })?;
+    let store = crate::server::open_store(cfg)
+        .map_err(|e| format!("{e} (is the server running? use --url for an online backup)"))?;
     let mut w = open_output(out)?;
     let (mut after, mut n) = (0, 0);
     loop {
@@ -210,7 +205,7 @@ pub fn restore(cfg: &Config, file: &Path, until: Option<&str>) -> Result<(u64, u
                 .ok_or_else(|| "--until must be a sequence number or RFC 3339 time".to_string())
         })
         .transpose()?;
-    let store = RedbStore::open(&crate::server::store_path(cfg)).map_err(|e| e.0)?;
+    let store = crate::server::open_store(cfg)?;
     if store.head().map_err(|e| e.0)? != 0 {
         return Err(format!(
             "{} is not empty; restore into a fresh data_dir",

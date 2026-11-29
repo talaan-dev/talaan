@@ -39,3 +39,8 @@ in by git tag (see Cargo.toml). Local clones live in ~/talaan-dev/<repo>. Plan: 
   filling it stops every command.
 - Measure before fixing performance: the first guess (Argon2 concurrency) for the memory
   growth was wrong; per-phase RSS showed the allocator was the cause.
+- Scripted edits: never let a whitespace-insensitive pattern's *leading* whitespace consume
+  the previous newline (it joined YAML/TOML lines twice). After any scripted edit, render or
+  parse the result with the real tool (helm template + talaan config, actionlint).
+- Keep one test-server per port: a leftover server from an earlier run answered a later
+  benchmark with the wrong password. Check `ss -ltnp` before blaming the code.

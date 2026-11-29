@@ -5,10 +5,13 @@ that remembers everything. Every change is kept in an append-only log, so you ca
 directory what it looked like at any moment, see who changed an entry and when, and
 restore to any point in time.
 
-- **Small:** one binary of 9.5 MB (3.6 MB LDAP-only, 7.1 MB with LDAPS), about 8 MB of memory at idle, no
-  database or runtime to install.
-- **Real LDAP:** bind, search, add, modify, delete, compare, WhoAmI, LDAPS, read and write.
-  Works with `ldapsearch`, SSSD and applications that log in over LDAP.
+- **Small:** one binary of 10 MB (3.6 MB LDAP-only, 7.1 MB with LDAPS), about 33 MB of
+  memory at idle (13 MB with `MIMALLOC_PURGE_DELAY=0`), no database or runtime to install.
+- **Real LDAP:** bind (simple, SASL PLAIN), search with indexes and paged results, add,
+  modify, delete, rename, compare, WhoAmI, Password Modify, LDAPS and StartTLS.
+- **Fast:** about 45,000 searches/s on a 4-core desktop, the same at 1,000 or 10,000 users.
+- **Grows with you:** read replicas, several domains, access rules, login lockout and
+  rate limits.
 - **SCIM 2.0 on the same data:** a user created over SCIM logs in over LDAP right away.
 - **Modular:** each feature is a separate crate, picked at build time and switched on or
   off in the config.
@@ -151,11 +154,12 @@ A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
 HTTP clients authenticate with `Authorization: Bearer <api token>` or HTTP Basic with a
 directory login (`admin`, a `uid`, or a full DN).
 
-## Access rules (v0.1)
+## Security and access
 
-Anonymous clients may bind and read the root DSE. Bound users may read the directory
-(`userPassword` is never returned) and change their own password. The admin may do
-everything.
+Access rules per subtree, subject and attribute; login lockout per account and per address;
+per-IP rate limits and connection caps; StartTLS and require-TLS-for-passwords. Without
+rules, logged-in users read everything (never secrets) and change their own password.
+See the [documentation](https://talaan-dev.github.io/docs/).
 
 ## Standards
 
@@ -191,11 +195,11 @@ editing `Cargo.toml`, in `.cargo/config.toml` (not committed):
 talaan-core = { path = "../talaan-core" }
 ```
 
-## Not yet
+## Documentation and status
 
-Renaming entries (modrdn), StartTLS, SASL, a schema and ACL language, SCIM PATCH, search
-indexes (search is a scan, fine to about 100k entries), replication (Raft) with
-`talaan cluster`, a web UI, and an MCP server. See [docs/PLAN.md](docs/PLAN.md).
+Full documentation, including integrations (Keycloak, Entra ID, Okta, Grafana, SSSD, ...),
+replication, speed tests and every known issue with its plan:
+<https://talaan-dev.github.io/docs/>. Changes: [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

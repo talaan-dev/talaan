@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -1972,6 +1972,7 @@ dependencies = [
  "talaan-ldap",
  "talaan-metrics",
  "talaan-otel",
+ "talaan-replica",
  "talaan-scim",
  "talaan-store-redb",
  "talaan-webhook",
@@ -1985,8 +1986,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-api"
-version = "0.1.1"
-source = "git+https://github.com/talaan-dev/talaan-api?tag=v0.1.1#31cef3f43a61ea4eb503b4dc6362cf38a7d1b0c4"
+version = "0.2.0"
+source = "git+https://github.com/talaan-dev/talaan-api?tag=v0.2.0#a8d4905dac849c6701cedec6838d5649681880f6"
 dependencies = [
  "axum",
  "serde_json",
@@ -1997,8 +1998,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.1.1"
-source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.1.1#f8c836b9ab2d92edad77eab036f2bab0efc03ad0"
+version = "0.2.0"
+source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.2.0#751376f9ab56b7206f8e03b39018a499f7069060"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2010,8 +2011,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-ldap"
-version = "0.1.1"
-source = "git+https://github.com/talaan-dev/talaan-ldap?tag=v0.1.1#c861b322bab10d98d94693ca5cfc42f02ab7d133"
+version = "0.2.0"
+source = "git+https://github.com/talaan-dev/talaan-ldap?tag=v0.2.0#7554455ee394fd629ddff6eb4aba2965eabb2f7f"
 dependencies = [
  "futures",
  "ldap3_proto",
@@ -2024,8 +2025,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-metrics"
-version = "0.1.1"
-source = "git+https://github.com/talaan-dev/talaan-metrics?tag=v0.1.1#b5bd01c6740ce709ee686c7a8b8c50a237309f47"
+version = "0.2.0"
+source = "git+https://github.com/talaan-dev/talaan-metrics?tag=v0.2.0#56725d6590b957bf9b1887bab779f0a4dcf10a52"
 dependencies = [
  "prometheus-client",
  "talaan-core",
@@ -2033,8 +2034,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-otel"
-version = "0.1.0"
-source = "git+https://github.com/talaan-dev/talaan-otel?tag=v0.1.0#a0283a4ae12668f3698384d60e8d155abac9dd89"
+version = "0.2.0"
+source = "git+https://github.com/talaan-dev/talaan-otel?tag=v0.2.0#e4bae78a8357d7f795b970b713ebbf1bc6a8fde8"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2045,9 +2046,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "talaan-replica"
+version = "0.2.0"
+source = "git+https://github.com/talaan-dev/talaan-replica?tag=v0.2.0#24a4b589d7578750f91b217b8f59d279c1cc9e0e"
+dependencies = [
+ "reqwest",
+ "serde_json",
+ "talaan-core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "talaan-scim"
-version = "0.1.1"
-source = "git+https://github.com/talaan-dev/talaan-scim?tag=v0.1.1#3a4e91181137c7350b50b11a33869e8771956bd8"
+version = "0.2.0"
+source = "git+https://github.com/talaan-dev/talaan-scim?tag=v0.2.0#1610b12c0f8f33fcb5549e1dd58c31a6682180ae"
 dependencies = [
  "axum",
  "serde_json",
@@ -2058,8 +2071,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-store-redb"
-version = "0.1.1"
-source = "git+https://github.com/talaan-dev/talaan-store-redb?tag=v0.1.1#fcf005f9c2fdd643eb2bab707bbd8532c57b411f"
+version = "0.2.0"
+source = "git+https://github.com/talaan-dev/talaan-store-redb?tag=v0.2.0#9cb167df3b5a501e9c865bf1df86ef472d8e1079"
 dependencies = [
  "redb",
  "serde",
@@ -2069,8 +2082,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-webhook"
-version = "0.1.1"
-source = "git+https://github.com/talaan-dev/talaan-webhook?tag=v0.1.1#7d272578a083d7f82cd77263190ef3fde4669495"
+version = "0.2.0"
+source = "git+https://github.com/talaan-dev/talaan-webhook?tag=v0.2.0#92a933a275893b713bbe1a6904e2e478cec52645"
 dependencies = [
  "hex",
  "hmac",
