@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.3] - unreleased
+## [0.3.3] - 2026-11-30
 
 ### Fixed (found in review by Carl)
 - The lost-founder guard treated a refused cluster secret (401/403) or any unreadable answer from a peer as "no
