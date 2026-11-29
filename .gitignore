@@ -2,6 +2,6 @@
 /data
 *.redb
 *.toml.tmp
-talaan.toml
+/talaan.toml
 backup*.jsonl
 /.cargo

@@ -1,0 +1,30 @@
+# Talaan configuration. Every setting can be overridden with a TALAAN_* environment
+# variable (see README). Secrets are best passed as files: admin_password_file, api_token_file.
+
+suffix = "dc=example,dc=org"
+data_dir = "/var/lib/talaan"
+# admin_dn = "cn=admin,dc=example,dc=org"        # default: cn=admin,<suffix>
+admin_password_file = "/etc/talaan/admin-password"
+# api_token_file = "/etc/talaan/api-token"        # Bearer token for the API and SCIM (>= 32 chars)
+log_format = "json"                               # json | text
+
+[ldap]
+listen = "0.0.0.0:3389"
+# ldaps_listen = "0.0.0.0:3636"
+# tls_cert = "/etc/talaan/tls.crt"
+# tls_key = "/etc/talaan/tls.key"
+
+[http]
+listen = "0.0.0.0:8080"                           # /livez /readyz /metrics /api/v1 /scim/v2
+
+# Switch with `talaan config enable|disable <module>`; restart to apply.
+[modules]
+api = true
+scim = true
+metrics = true
+webhooks = true
+otlp = false                                      # OTLP/HTTP traces; uses the standard OTEL_* variables
+
+# [[webhooks]]
+# url = "https://hooks.example.org/talaan"
+# secret = "change-me"                            # signs X-Talaan-Signature: sha256=<hex>
