@@ -1,0 +1,220 @@
+use clap::{Args, Parser, Subcommand};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use talaan::{config, ops, server};
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+
+/// Talaan: a lightweight LDAPv3 directory with a full change history.
+#[derive(Parser)]
+#[command(version, propagate_version = true)]
+struct Cli {
+    /// TOML config file (default: ./talaan.toml if present). TALAAN_* variables override it.
+    #[arg(short, long, env = "TALAAN_CONFIG", global = true)]
+    config: Option<PathBuf>,
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the server (the default).
+    Serve,
+    /// Create, inspect or change the config file.
+    #[command(subcommand)]
+    Config(ConfigCmd),
+    /// Write the event log to a file (JSON Lines, includes password hashes).
+    Backup(BackupArgs),
+    /// Rebuild an empty data directory from a backup.
+    Restore(RestoreArgs),
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Write an example config file.
+    Init,
+    /// Print the effective configuration, without secrets.
+    Show,
+    /// Enable a module, e.g. `enable monitoring metrics`, `enable api`.
+    Enable { module: Vec<String> },
+    /// Disable a module, e.g. `disable monitoring otlp`.
+    Disable { module: Vec<String> },
+}
+
+#[derive(Args)]
+struct BackupArgs {
+    /// Output file, or `-` for stdout.
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Back up a running server over HTTP instead of reading the data directory.
+    #[arg(long, env = "TALAAN_URL")]
+    url: Option<String>,
+    /// Login name (`admin`, a uid, or a full DN) for --url.
+    #[arg(short, long)]
+    user: Option<String>,
+    /// Password for --user.
+    #[arg(short, long, env = "TALAAN_PASSWORD", hide_env_values = true)]
+    password: Option<String>,
+    /// API token for --url, instead of --user/--password.
+    #[arg(long, env = "TALAAN_API_TOKEN", hide_env_values = true)]
+    token: Option<String>,
+}
+
+#[derive(Args)]
+struct RestoreArgs {
+    /// Backup file made by `talaan backup`.
+    #[arg(long)]
+    backup_file: PathBuf,
+    /// Stop at this sequence number or RFC 3339 time (point-in-time restore).
+    #[arg(long)]
+    until: Option<String>,
+}
+
+fn fail(msg: impl std::fmt::Display) -> ExitCode {
+    eprintln!("talaan: {msg}");
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let path = config::default_path(cli.config.as_deref());
+    match cli.cmd.unwrap_or(Cmd::Serve) {
+        Cmd::Serve => serve(path.as_deref()),
+        Cmd::Config(c) => config_cmd(c, cli.config.as_deref().unwrap_or(Path::new("talaan.toml"))),
+        Cmd::Backup(b) => backup(b, path.as_deref()),
+        Cmd::Restore(r) => match config::Config::read(path.as_deref())
+            .and_then(|cfg| ops::restore(&cfg, &r.backup_file, r.until.as_deref()))
+        {
+            Ok((n, head)) => {
+                println!("restored {n} events; log head is now {head}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
+    }
+}
+
+fn config_cmd(c: ConfigCmd, path: &Path) -> ExitCode {
+    let result = match c {
+        ConfigCmd::Init => ops::init_config(path).map(|_| format!("wrote {}", path.display())),
+        ConfigCmd::Show => {
+            config::Config::read(Some(path).filter(|p| p.exists())).map(|c| ops::show(&c))
+        }
+        ConfigCmd::Enable { module } => toggle(path, &module, true),
+        ConfigCmd::Disable { module } => toggle(path, &module, false),
+    };
+    match result {
+        Ok(msg) => {
+            println!("{}", msg.trim_end());
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn toggle(path: &Path, words: &[String], on: bool) -> Result<String, String> {
+    let name = ops::module_name(words)?;
+    ops::set_module(path, name, on)?;
+    let compiled = config::MODULES.iter().any(|(n, c)| *n == name && *c);
+    let mut msg = format!(
+        "{name} {} in {}; restart talaan to apply",
+        if on { "enabled" } else { "disabled" },
+        path.display()
+    );
+    if on && !compiled {
+        msg.push_str(&format!(
+            "\nnote: this build does not include `{name}`; rebuild with --features {name}"
+        ));
+    }
+    Ok(msg)
+}
+
+fn backup(b: BackupArgs, path: Option<&Path>) -> ExitCode {
+    let result = match &b.url {
+        #[cfg(feature = "api")]
+        Some(url) => {
+            let auth = match (b.token, b.user, b.password) {
+                (_, Some(u), Some(p)) => ops::Auth::Login(u, p),
+                (Some(t), None, _) => ops::Auth::Token(t),
+                _ => return fail("--url needs --token, or --user and --password"),
+            };
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(ops::backup_online(url, auth, &b.output))
+        }
+        #[cfg(not(feature = "api"))]
+        Some(_) => return fail("this build has no `api` feature; use an offline backup"),
+        None => config::Config::read(path).and_then(|cfg| ops::backup_offline(&cfg, &b.output)),
+    };
+    match result {
+        Ok(n) => {
+            eprintln!("backed up {n} events to {}", b.output.display());
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}
+
+fn serve(path: Option<&Path>) -> ExitCode {
+    let cfg = match config::Config::load(path) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    // Telemetry before the runtime: the OTLP exporter uses a blocking HTTP client.
+    let filter = EnvFilter::try_from_env("TALAAN_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
+    let (json, text) = if cfg.log_format == "text" {
+        (None, Some(tracing_subscriber::fmt::layer()))
+    } else {
+        (Some(tracing_subscriber::fmt::layer().json()), None)
+    };
+    let registry = tracing_subscriber::registry()
+        .with(filter)
+        .with(json)
+        .with(text);
+    #[cfg(feature = "otlp")]
+    let provider = if cfg.active("otlp") {
+        match talaan_otel::layer("talaan") {
+            Ok((layer, provider)) => {
+                registry.with(layer).init();
+                Some(provider)
+            }
+            Err(e) => return fail(e),
+        }
+    } else {
+        registry.init();
+        None
+    };
+    #[cfg(not(feature = "otlp"))]
+    registry.init();
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let code = rt.block_on(async {
+        if let Err(e) = server::start(&cfg).await {
+            tracing::error!(error = %e, "startup failed");
+            return ExitCode::FAILURE;
+        }
+        shutdown_signal().await;
+        tracing::info!("shutting down");
+        ExitCode::SUCCESS
+    });
+    #[cfg(feature = "otlp")]
+    if let Some(p) = provider {
+        let _ = p.shutdown();
+    }
+    code
+}
+
+/// SIGTERM (Kubernetes, systemd) or Ctrl-C. Every write is already committed, so stopping
+/// at any point is safe.
+async fn shutdown_signal() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = term.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = ctrl_c.await;
+}

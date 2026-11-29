@@ -1,0 +1,52 @@
+[package]
+name = "talaan"
+description = "Talaan: a lightweight LDAPv3 directory with a full change history"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/talaan-dev/talaan"
+readme = "README.md"
+keywords = ["ldap", "directory", "talaan"]
+
+[features]
+default = ["ldaps", "api", "scim", "metrics", "webhooks", "otlp"]
+ldaps = ["talaan-ldap/tls"]
+http = ["dep:axum"]
+api = ["http", "dep:talaan-api", "dep:reqwest"]
+scim = ["http", "dep:talaan-scim"]
+metrics = ["http", "dep:talaan-metrics"]
+webhooks = ["dep:talaan-webhook"]
+otlp = ["dep:talaan-otel"]
+
+[dependencies]
+talaan-core = { git = "https://github.com/talaan-dev/talaan-core", tag = "v0.1.0" }
+talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.1.0" }
+talaan-ldap = { git = "https://github.com/talaan-dev/talaan-ldap", tag = "v0.1.0", default-features = false }
+talaan-api = { git = "https://github.com/talaan-dev/talaan-api", tag = "v0.1.0", optional = true }
+talaan-scim = { git = "https://github.com/talaan-dev/talaan-scim", tag = "v0.1.0", optional = true }
+talaan-metrics = { git = "https://github.com/talaan-dev/talaan-metrics", tag = "v0.1.0", optional = true }
+talaan-webhook = { git = "https://github.com/talaan-dev/talaan-webhook", tag = "v0.1.0", optional = true }
+talaan-otel = { git = "https://github.com/talaan-dev/talaan-otel", tag = "v0.1.0", optional = true }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"], optional = true }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+toml = "1.2.3"
+toml_edit = "0.25.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter"] }
+
+[dev-dependencies]
+talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.1.0" }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "query"] }
+ldap3 = { version = "0.12.1", default-features = false }
+tempfile = "3.27.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,6 @@
+/target
+/data
+*.redb
+*.toml.tmp
+talaan.toml
+backup*.jsonl

@@ -1,0 +1,259 @@
+//! Operator commands: `config`, `backup`, `restore`.
+
+use crate::config::{Config, MODULES};
+use std::io::{BufRead, Write};
+use std::path::Path;
+use talaan_core::{AsOf, DirectoryEvent, EntryStore};
+use talaan_store_redb::RedbStore;
+
+pub const EXAMPLE_CONFIG: &str = include_str!("../talaan.example.toml");
+
+/// `monitoring metrics` -> `metrics`. Planned modules get a clear answer instead of a stub.
+pub fn module_name(words: &[String]) -> Result<&'static str, String> {
+    let w: Vec<String> = words
+        .iter()
+        .map(|s| s.to_lowercase())
+        .filter(|s| s != "monitoring")
+        .collect();
+    let [one] = w.as_slice() else {
+        return Err("name one module, e.g. `talaan config enable monitoring metrics`".into());
+    };
+    Ok(match one.as_str() {
+        "metrics" | "prometheus" => "metrics",
+        "otlp" | "oltp" | "otel" | "opentelemetry" => "otlp",
+        "webhooks" | "webhook" => "webhooks",
+        "api" => "api",
+        "scim" => "scim",
+        "cluster" | "web" | "mcp" => {
+            return Err(format!("`{one}` is planned but not available yet"));
+        }
+        other => {
+            let names: Vec<&str> = MODULES.iter().map(|(n, _)| *n).collect();
+            return Err(format!(
+                "unknown module `{other}`; modules: {}",
+                names.join(", ")
+            ));
+        }
+    })
+}
+
+/// Switch a module in the config file, keeping its comments and layout.
+pub fn set_module(path: &Path, name: &str, on: bool) -> Result<(), String> {
+    let text = if path.exists() {
+        std::fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?
+    } else {
+        String::new()
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if !doc.contains_table("modules") {
+        doc["modules"] = toml_edit::table();
+    }
+    // Replace the value in place so a trailing comment on the line survives.
+    match doc["modules"].get_mut(name).and_then(|i| i.as_value_mut()) {
+        Some(v) => {
+            let decor = v.decor().clone();
+            *v = toml_edit::Value::from(on);
+            *v.decor_mut() = decor;
+        }
+        None => doc["modules"][name] = toml_edit::value(on),
+    }
+    // Validate before writing, so a bad edit never replaces a good file.
+    toml::from_str::<Config>(&doc.to_string())
+        .map_err(|e| format!("resulting config is invalid: {e}"))?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, doc.to_string()).map_err(|e| format!("writing {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("replacing {}: {e}", path.display()))
+}
+
+pub fn init_config(path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return Err(format!("{} already exists", path.display()));
+    }
+    std::fs::write(path, EXAMPLE_CONFIG).map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+pub fn show(cfg: &Config) -> String {
+    let mut out = format!(
+        "suffix      {}\ndata_dir    {}\nldap        {}\nldaps       {}\nhttp        {}\napi_token   {}\nwebhooks    {} target(s)\nmodules:\n",
+        cfg.suffix,
+        cfg.data_dir.display(),
+        cfg.ldap.listen,
+        cfg.ldap.ldaps_listen.as_deref().unwrap_or("off"),
+        cfg.http.listen,
+        if cfg.api_token.is_some() || cfg.api_token_file.is_some() {
+            "set"
+        } else {
+            "not set"
+        },
+        cfg.webhooks.len(),
+    );
+    for (name, compiled) in MODULES {
+        let state = match (cfg.module(name), compiled) {
+            (true, true) => "enabled",
+            (false, true) => "disabled",
+            (true, false) => "enabled, but not compiled into this build",
+            (false, false) => "not compiled into this build",
+        };
+        out.push_str(&format!("  {name:<10}{state}\n"));
+    }
+    out
+}
+
+fn open_output(path: &Path) -> Result<Box<dyn Write>, String> {
+    if path == Path::new("-") {
+        return Ok(Box::new(std::io::stdout().lock()));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600); // holds password hashes
+    let f = opts
+        .open(path)
+        .map_err(|e| format!("creating {}: {e}", path.display()))?;
+    Ok(Box::new(std::io::BufWriter::new(f)))
+}
+
+/// Offline backup: read the log straight from the data directory (server stopped).
+pub fn backup_offline(cfg: &Config, out: &Path) -> Result<u64, String> {
+    let store = RedbStore::open(&crate::server::store_path(cfg)).map_err(|e| {
+        format!(
+            "{} (is the server running? use --url for an online backup)",
+            e.0
+        )
+    })?;
+    let mut w = open_output(out)?;
+    let (mut after, mut n) = (0, 0);
+    loop {
+        let page = store.events_after(after, 1000).map_err(|e| e.0)?;
+        let Some(last) = page.last() else { break };
+        after = last.seq;
+        for ev in &page {
+            writeln!(
+                w,
+                "{}",
+                serde_json::to_string(ev).map_err(|e| e.to_string())?
+            )
+            .map_err(|e| e.to_string())?;
+            n += 1;
+        }
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+/// Online backup through `/api/v1/backup` with a token or a login.
+#[cfg(feature = "api")]
+pub async fn backup_online(url: &str, auth: Auth, out: &Path) -> Result<u64, String> {
+    let client = reqwest::Client::new();
+    let mut w = open_output(out)?;
+    let (mut after, mut n) = (0u64, 0u64);
+    loop {
+        let req = client
+            .get(format!("{}/api/v1/backup", url.trim_end_matches('/')))
+            .query(&[("after", after), ("limit", 1000)]);
+        let req = match &auth {
+            Auth::Token(t) => req.bearer_auth(t),
+            Auth::Login(u, p) => req.basic_auth(u, Some(p)),
+        };
+        let resp = req.send().await.map_err(|e| format!("{url}: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "{url}: {} {}",
+                resp.status(),
+                resp.text().await.unwrap_or_default()
+            ));
+        }
+        let page: Vec<DirectoryEvent> = resp.json().await.map_err(|e| e.to_string())?;
+        let Some(last) = page.last() else { break };
+        after = last.seq;
+        for ev in &page {
+            writeln!(
+                w,
+                "{}",
+                serde_json::to_string(ev).map_err(|e| e.to_string())?
+            )
+            .map_err(|e| e.to_string())?;
+            n += 1;
+        }
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(n)
+}
+
+pub enum Auth {
+    Token(String),
+    Login(String, String),
+}
+
+/// Rebuild an empty data directory from a backup, optionally only up to a point in time.
+pub fn restore(cfg: &Config, file: &Path, until: Option<&str>) -> Result<(u64, u64), String> {
+    let until = until
+        .map(|u| {
+            AsOf::parse(u)
+                .ok_or_else(|| "--until must be a sequence number or RFC 3339 time".to_string())
+        })
+        .transpose()?;
+    let store = RedbStore::open(&crate::server::store_path(cfg)).map_err(|e| e.0)?;
+    if store.head().map_err(|e| e.0)? != 0 {
+        return Err(format!(
+            "{} is not empty; restore into a fresh data_dir",
+            cfg.data_dir.display()
+        ));
+    }
+    let f = std::fs::File::open(file).map_err(|e| format!("opening {}: {e}", file.display()))?;
+    let mut n = 0;
+    for (i, line) in std::io::BufReader::new(f).lines().enumerate() {
+        let line = line.map_err(|e| e.to_string())?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let ev: DirectoryEvent = serde_json::from_str(&line)
+            .map_err(|e| format!("{}:{}: {e}", file.display(), i + 1))?;
+        let past = match until {
+            Some(AsOf::Seq(s)) => ev.seq > s,
+            Some(AsOf::TimeMs(t)) => ev.at_ms > t,
+            None => false,
+        };
+        if past {
+            break;
+        }
+        store.import(&ev).map_err(|e| e.0)?;
+        n += 1;
+    }
+    Ok((n, store.head().map_err(|e| e.0)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_words() {
+        let w = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        assert_eq!(module_name(&w("monitoring metrics")).unwrap(), "metrics");
+        assert_eq!(module_name(&w("monitoring oltp")).unwrap(), "otlp");
+        assert_eq!(module_name(&w("api")).unwrap(), "api");
+        assert!(module_name(&w("mcp")).unwrap_err().contains("planned"));
+        assert!(module_name(&w("monitoring")).is_err());
+    }
+
+    #[test]
+    fn set_module_keeps_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("talaan.toml");
+        std::fs::write(
+            &p,
+            "# my notes\nsuffix = \"dc=x\"\n[modules]\notlp = false # traces\n",
+        )
+        .unwrap();
+        set_module(&p, "scim", false).unwrap();
+        set_module(&p, "otlp", true).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains("# my notes"));
+        assert!(text.contains("otlp = true # traces"), "{text}");
+        let c: Config = toml::from_str(&text).unwrap();
+        assert!(!c.modules.scim && c.modules.otlp && c.modules.api);
+    }
+}

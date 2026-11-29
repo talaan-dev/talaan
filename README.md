@@ -1,0 +1,186 @@
+# Talaan
+
+*Talaan* (Tagalog: a register, a record book) is a lightweight LDAPv3 directory server
+that remembers everything. Every change is kept in an append-only log, so you can ask the
+directory what it looked like at any moment, see who changed an entry and when, and
+restore to any point in time.
+
+- **Small:** one binary of 9 MB (3.4 MB LDAP-only), about 8 MB of memory at idle, no
+  database or runtime to install.
+- **Real LDAP:** bind, search, add, modify, delete, compare, WhoAmI, LDAPS, read and write.
+  Works with `ldapsearch`, SSSD and applications that log in over LDAP.
+- **SCIM 2.0 on the same data:** a user created over SCIM logs in over LDAP right away.
+- **Modular:** each feature is a separate crate, picked at build time and switched on or
+  off in the config.
+
+## What other directories do not do
+
+| | Talaan | OpenLDAP / 389 DS | lldap | Kanidm |
+|---|---|---|---|---|
+| Search the directory **as of a past time**, from any LDAP client | yes | no | no | no |
+| Per-entry change history (who, when, what) | built in | add-on (accesslog, retro changelog) | no | not exposed |
+| Point-in-time restore from the change log | yes | no | no | no |
+| LDAP writes with arbitrary attributes | yes | yes | partial (users, groups) | no (LDAP is read-only) |
+| SCIM and LDAP served from one store | yes | no | no | yes (LDAP read-only) |
+| Memory-safe implementation | Rust | C | Rust | Rust |
+
+*Based on the projects' public documentation as of November 2026; corrections welcome.*
+
+### Time travel from a normal LDAP client
+
+Talaan registers a search control, `2.25.203361157072571637504597907948600948491`. Its value
+is a log sequence number or an RFC 3339 time:
+
+```sh
+ldapsearch -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -W \
+  -b dc=example,dc=org -e '2.25.203361157072571637504597907948600948491=2026-11-29T10:00:00Z' \
+  '(uid=juan)'
+```
+
+Or over HTTP: `GET /api/v1/search?filter=(uid=juan)&asOf=2026-11-29T10:00:00Z`.
+
+## Quick start
+
+```sh
+cargo build --release
+export TALAAN_ADMIN_PASSWORD='a-long-admin-passphrase'
+./target/release/talaan            # LDAP on :3389, HTTP on :8080, data in ./data
+ldapwhoami -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -w "$TALAAN_ADMIN_PASSWORD"
+```
+
+On first start Talaan creates the suffix entry and `ou=people` and `ou=groups` under it.
+
+## Deploy
+
+**Host (systemd).** Download a release binary (or build it), copy it to `/usr/local/bin/talaan`,
+[deploy/talaan.toml](deploy/talaan.toml) to `/etc/talaan/talaan.toml`, put the admin password
+in `/etc/talaan/admin-password` (mode 0600), then install
+[deploy/systemd/talaan.service](deploy/systemd/talaan.service). The unit runs as a dynamic
+user, gets the password through `LoadCredential`, and is sandboxed.
+
+**Container.**
+
+```sh
+docker run -p 3389:3389 -p 8080:8080 -v talaan:/var/lib/talaan \
+  -e TALAAN_ADMIN_PASSWORD='a-long-admin-passphrase' ghcr.io/talaan-dev/talaan
+```
+
+The image is distroless and runs as non-root. Images built in CI carry an SPDX SBOM and
+SLSA provenance attestations and are signed with Sigstore (`cosign verify`). For a smaller
+image, pick modules: `docker build --build-arg FEATURES=ldaps,metrics .`
+
+**Kubernetes (Helm).**
+
+```sh
+kubectl create secret generic talaan --from-literal=admin-password='...' --from-literal=api-token="$(openssl rand -hex 32)"
+helm install talaan oci://ghcr.io/talaan-dev/charts/talaan --set suffix=dc=example,dc=org
+```
+
+The chart lives in [talaan-dev/helm-charts](https://github.com/talaan-dev/helm-charts).
+
+The chart has a StatefulSet with a volume, HTTP probes, a restricted security context, and an
+optional Prometheus Operator `ServiceMonitor`.
+
+## Modules
+
+Pick modules at build time with Cargo features, switch them at run time in `[modules]`:
+
+```sh
+cargo build --release --no-default-features --features ldaps,metrics
+talaan config enable monitoring metrics
+talaan config disable scim
+talaan config show
+```
+
+| Module | Crate | What it adds |
+|---|---|---|
+| (always) | `talaan-core`, `talaan-store-redb`, `talaan-ldap` | the directory, its log, LDAP |
+| `ldaps` | `talaan-ldap` (tls) | LDAPS listener (rustls) |
+| `api` | `talaan-api` | `/api/v1/search`, `/history`, `/events`, `/backup` |
+| `scim` | `talaan-scim` | `/scim/v2/Users`, `/Groups` |
+| `metrics` | `talaan-metrics` | `/metrics` (OpenMetrics, Prometheus) |
+| `webhooks` | `talaan-webhook` | CloudEvents 1.0 webhooks, HMAC-SHA256 signed |
+| `otlp` | `talaan-otel` | OpenTelemetry traces over OTLP/HTTP |
+
+Any HTTP module also adds `/livez` and `/readyz`.
+
+## Backup and restore
+
+The backup is the event log itself (JSON Lines, password hashes included, file mode 0600).
+
+```sh
+talaan backup -o backup.jsonl                                   # offline, server stopped
+talaan backup -o backup.jsonl --url http://talaan:8080 -u admin -p '...'   # online
+talaan restore --backup-file backup.jsonl                       # into an empty data_dir
+talaan restore --backup-file backup.jsonl --until 2026-11-29T10:00:00Z     # point in time
+```
+
+## Configuration
+
+A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
+
+| Variable | Setting |
+|---|---|
+| `TALAAN_CONFIG` | config file path (default `./talaan.toml` if present) |
+| `TALAAN_SUFFIX` | `suffix` |
+| `TALAAN_DATA_DIR` | `data_dir` |
+| `TALAAN_ADMIN_DN` | `admin_dn` (default `cn=admin,<suffix>`) |
+| `TALAAN_ADMIN_PASSWORD`, `TALAAN_ADMIN_PASSWORD_FILE` | admin password, at least 12 characters |
+| `TALAAN_API_TOKEN`, `TALAAN_API_TOKEN_FILE` | Bearer token for API/SCIM, at least 32 characters |
+| `TALAAN_LDAP_LISTEN`, `TALAAN_LDAPS_LISTEN` | listeners |
+| `TALAAN_TLS_CERT`, `TALAAN_TLS_KEY` | PEM files for LDAPS |
+| `TALAAN_HTTP_LISTEN` | HTTP listener |
+| `TALAAN_WEBHOOK_URL`, `TALAAN_WEBHOOK_SECRET` | one webhook target |
+| `TALAAN_LOG`, `TALAAN_LOG_FORMAT` | log filter (`info`, `debug`…), `json` or `text` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` and other `OTEL_*` | OTLP export; setting the endpoint enables it |
+
+HTTP clients authenticate with `Authorization: Bearer <api token>` or HTTP Basic with a
+directory login (`admin`, a `uid`, or a full DN).
+
+## Access rules (v0.1)
+
+Anonymous clients may bind and read the root DSE. Bound users may read the directory
+(`userPassword` is never returned) and change their own password. The admin may do
+everything.
+
+## Standards
+
+LDAPv3 (RFC 4510–4519), LDAP filters (RFC 4515), WhoAmI (RFC 4532), SCIM 2.0
+(RFC 7643/7644), HTTP problem details (RFC 9457), HTTP Basic (RFC 7617), OpenMetrics,
+OpenTelemetry OTLP, CloudEvents 1.0, OCI images, Helm, systemd, SPDX SBOM, SLSA provenance,
+Sigstore, OpenSSF Scorecard.
+
+## Repositories
+
+Talaan is a set of small crates, one repository each, linked by git tags:
+
+| Repository | What it is |
+|---|---|
+| [talaan](https://github.com/talaan-dev/talaan) | this repo: the server binary, CLI, Dockerfile, systemd unit |
+| [talaan-core](https://github.com/talaan-dev/talaan-core) | domain model and use cases (no I/O) |
+| [talaan-store-redb](https://github.com/talaan-dev/talaan-store-redb) | event log + current entries on redb |
+| [talaan-ldap](https://github.com/talaan-dev/talaan-ldap) | LDAPv3 wire protocol |
+| [talaan-api](https://github.com/talaan-dev/talaan-api) | history, change feed, time-travel search, backup |
+| [talaan-scim](https://github.com/talaan-dev/talaan-scim) | SCIM 2.0 |
+| [talaan-metrics](https://github.com/talaan-dev/talaan-metrics) | Prometheus / OpenMetrics |
+| [talaan-webhook](https://github.com/talaan-dev/talaan-webhook) | CloudEvents webhooks |
+| [talaan-otel](https://github.com/talaan-dev/talaan-otel) | OTLP traces |
+| [helm-charts](https://github.com/talaan-dev/helm-charts) | the Helm chart |
+
+To work on a module and the server together, point Cargo at your local checkout without
+editing `Cargo.toml`, in `.cargo/config.toml` (not committed):
+
+```toml
+[patch."https://github.com/talaan-dev/talaan-core"]
+talaan-core = { path = "../talaan-core" }
+```
+
+## Not yet
+
+Renaming entries (modrdn), StartTLS, SASL, a schema and ACL language, SCIM PATCH, search
+indexes (search is a scan, fine to about 100k entries), replication (Raft) with
+`talaan cluster`, a web UI, and an MCP server. See [docs/PLAN.md](docs/PLAN.md).
+
+## License
+
+Apache-2.0

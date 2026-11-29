@@ -1,0 +1,36 @@
+# Talaan
+
+Talaan's server binary. The modules are separate repos under github.com/talaan-dev, pulled
+in by git tag (see Cargo.toml). Local clones live in ~/talaan-dev/<repo>. Plan: docs/PLAN.md.
+
+## Commands
+
+- Build: `cargo build -j2` (WSL has ~5 GB free; keep -j2)
+- Test: `cargo test -j2`
+- Lint: `cargo fmt --check && cargo clippy -j2 --all-targets -- -D warnings`
+- Every module alone (CI does this): `cargo clippy -j2 --no-default-features --features <f> -- -D warnings`
+- Run: `TALAAN_ADMIN_PASSWORD=... cargo run`
+- Workflows: `actionlint`
+- Changing a module: edit its repo, tag a new version there, then bump the `tag` here for
+  every talaan-* dependency that depends on it (all must agree on talaan-core's tag, or
+  Cargo builds two copies and the types will not match). For local work use a `[patch]`
+  in `.cargo/config.toml` (see README), never a committed path dependency.
+
+## Rules
+
+- `talaan-core` has no I/O and no protocol crates. Adapters depend on core, never on each
+  other: shared needs go into core as a port (`Observer`, `EventSink`, `EntryStore`).
+- Every change goes through `talaan_core::Directory` and emits a `DirectoryEvent`.
+  Never write to the store from an adapter (restore uses `RedbStore::import`, nothing else).
+- Never return or log `userPassword`; redact events before they leave the server.
+  The only exception is the admin-only backup export.
+- New optional functionality is a crate plus a Cargo feature plus a `[modules]` switch.
+  Code behind a feature must build alone (`--no-default-features --features <f>`).
+- No stubs for planned features (cluster, web, mcp); the CLI says "planned" instead.
+- Run the full test + clippy before every commit.
+
+## Mistakes to avoid (add one each time Claude gets something wrong here)
+
+- Write each test assertion from the spec, not from a guess at current behaviour
+  (an early e2e test asserted 409 for deleting a leaf user; correct is 204).
+- `cargo fmt` rewrites files: re-read before editing with exact-match tools.
