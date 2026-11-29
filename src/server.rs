@@ -47,7 +47,10 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
 }
 
 /// The PROXY protocol trust for every listener (`[proxy]`).
-fn proxy_trust(cfg: &Config) -> Result<talaan_proxy::Trust, String> {
+fn proxy_trust(cfg: &Config, listener: &str) -> Result<talaan_proxy::Trust, String> {
+    if !cfg.proxy.listeners.iter().any(|l| l == listener) {
+        return Ok(talaan_proxy::Trust::default());
+    }
     Ok(talaan_proxy::Trust {
         proxies: cfg
             .proxy
@@ -269,6 +272,15 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         // Before any client listener opens: a client write now would take a change number.
         let n = talaan_raft::seed(cl, me, &source).await?;
         tracing::info!(replayed = n, from = %path.display(), "seeded the cluster from an existing server");
+        // seed() forms a cluster of one; the other members join only when added.
+        for (k, m) in c.members.iter().filter(|(k, _)| **k != id.to_string()) {
+            tracing::warn!(
+                "add member {k} now: talaan cluster add {k} --raft-url {} --ldap-url {} --api-url {}",
+                m.raft_url,
+                m.ldap_url,
+                m.api_url
+            );
+        }
     }
     #[cfg(not(feature = "raft"))]
     if start.seed_from.is_some() {
@@ -301,7 +313,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         max_connections_per_ip: cfg.limits.max_connections_per_ip,
         #[cfg(feature = "ldaps")]
         starttls: tls.clone(),
-        proxy: proxy_trust(cfg)?,
+        proxy: proxy_trust(cfg, "ldap")?,
     };
     let l = bind(&cfg.ldap.listen).await?;
     let ldap_addr = l.local_addr().map_err(|e| e.to_string())?;
@@ -447,9 +459,23 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         if cfg.http.tls_cert.is_some() {
             return Err("http.tls_cert needs a build with the `ldaps` feature".into());
         }
-        let trust = proxy_trust(cfg)?;
+        let trust = proxy_trust(cfg, "http")?;
+        if !trust.proxies.is_empty() && cfg.cluster.is_some() {
+            tracing::warn!(
+                "proxy: the HTTP port also carries Raft and the probes, which send no PROXY header; \
+                 make sure proxy.trusted does not cover the members or the kubelet"
+            );
+        }
         // TCP, then PROXY protocol from trusted balancers, then TLS: each layer only if set.
         let plain = !trust.proxies.is_empty();
+        // TLS handshakes in progress, capped like LDAP connections (0 = unlimited).
+        #[cfg(feature = "ldaps")]
+        let handshakes = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            match cfg.limits.max_connections {
+                0 => tokio::sync::Semaphore::MAX_PERMITS,
+                n => n,
+            },
+        ));
         #[cfg(feature = "ldaps")]
         match (plain, https) {
             (false, None) => spawn_http(h, app),
@@ -457,11 +483,12 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 talaan_proxy::Listener::new(h, trust).map_err(|e| e.to_string())?,
                 app,
             ),
-            (false, Some(acc)) => spawn_http(TlsListener::new(h, acc), app),
+            (false, Some(acc)) => spawn_http(TlsListener::new(h, acc, handshakes), app),
             (true, Some(acc)) => spawn_http(
                 TlsListener::new(
                     talaan_proxy::Listener::new(h, trust).map_err(|e| e.to_string())?,
                     acc,
+                    handshakes,
                 ),
                 app,
             ),
@@ -716,7 +743,11 @@ struct TlsListener {
 
 #[cfg(all(feature = "http", feature = "ldaps"))]
 impl TlsListener {
-    fn new<L>(mut inner: L, acc: talaan_ldap::TlsAcceptor) -> Self
+    fn new<L>(
+        mut inner: L,
+        acc: talaan_ldap::TlsAcceptor,
+        limit: std::sync::Arc<tokio::sync::Semaphore>,
+    ) -> Self
     where
         L: axum::serve::Listener<Io = tokio::net::TcpStream, Addr = SocketAddr>,
     {
@@ -725,8 +756,14 @@ impl TlsListener {
         tokio::spawn(async move {
             loop {
                 let (io, peer) = inner.accept().await;
+                // Over the cap: drop the connection rather than queue unbounded handshakes.
+                let Ok(permit) = limit.clone().try_acquire_owned() else {
+                    tracing::debug!(%peer, "too many TLS handshakes; connection dropped");
+                    continue;
+                };
                 let (tx, acc) = (tx.clone(), acc.clone());
                 tokio::spawn(async move {
+                    let _permit = permit;
                     match tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(io))
                         .await
                     {

@@ -289,6 +289,9 @@ pub struct ProxyConfig {
     pub trusted: Vec<String>,
     /// How long a trusted balancer may take to send the header.
     pub header_timeout: String,
+    /// Listeners that read the header: "ldap" (LDAP and LDAPS) and "http". HTTP is opt-in: it also
+    /// carries probes and, in a cluster, Raft between members, which never send a header.
+    pub listeners: Vec<String>,
 }
 
 impl Default for ProxyConfig {
@@ -296,6 +299,7 @@ impl Default for ProxyConfig {
         Self {
             trusted: vec![],
             header_timeout: "5s".into(),
+            listeners: vec!["ldap".into()],
         }
     }
 }
@@ -564,6 +568,14 @@ impl Config {
         }
         humantime::parse_duration(&self.proxy.header_timeout)
             .map_err(|e| format!("proxy.header_timeout: {e}"))?;
+        if let Some(l) = self
+            .proxy
+            .listeners
+            .iter()
+            .find(|l| !["ldap", "http"].contains(&l.as_str()))
+        {
+            return Err(format!("proxy.listeners: `{l}` is not ldap or http"));
+        }
         if self.ldap.ldaps_listen.is_some()
             && (self.ldap.tls_cert.is_none() || self.ldap.tls_key.is_none())
         {
@@ -619,6 +631,29 @@ impl Config {
             for k in c.members.keys() {
                 k.parse::<u64>()
                     .map_err(|_| format!("cluster.members: `{k}` is not a member id"))?;
+            }
+            // Two pods must never take the same id (two members voting as one).
+            let mut ids = std::collections::BTreeMap::new();
+            for (ord, new) in &c.ordinal_ids {
+                ord.parse::<u64>()
+                    .map_err(|_| format!("cluster.ordinal_ids: `{ord}` is not a pod ordinal"))?;
+                if let Some(other) = ids.insert(*new, ord.clone()) {
+                    return Err(format!(
+                        "cluster.ordinal_ids: ordinals {other} and {ord} both map to id {new}"
+                    ));
+                }
+            }
+            for (new, ord) in &ids {
+                // An unmapped pod keeps ordinal + 1; a mapped id must not be one of those.
+                let clash = new
+                    .checked_sub(1)
+                    .map(|o| o.to_string())
+                    .filter(|o| o != ord && !c.ordinal_ids.contains_key(o));
+                if let Some(o) = clash {
+                    return Err(format!(
+                        "cluster.ordinal_ids: ordinal {ord} maps to id {new}, which pod {o} already has; pick an id no pod uses"
+                    ));
+                }
             }
             for (k, m) in &c.members {
                 let ok = |u: &str, schemes: &[&str]| {
@@ -746,5 +781,60 @@ mod tests {
         };
         assert!(weak.resolve().is_err());
         assert!(toml::from_str::<Config>("bogus = 1").is_err());
+    }
+
+    #[test]
+    fn ordinal_ids_never_give_two_pods_one_id() {
+        let base = |ids: &[(&str, u64)]| {
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                api_token: Some("x".repeat(32)),
+                ..Config::default()
+            };
+            let m = |n: u64| ClusterMember {
+                raft_url: format!("http://t-{n}:8080"),
+                ldap_url: format!("ldap://t-{n}:3389"),
+                api_url: format!("http://t-{n}:8080"),
+            };
+            c.cluster = Some(ClusterConfig {
+                id: Some(2),
+                secret: Some("s".repeat(32)),
+                secret_file: None,
+                snapshot_every: None,
+                join: false,
+                ordinal_ids: ids.iter().map(|(o, i)| (o.to_string(), *i)).collect(),
+                members: [2, 3, 7]
+                    .into_iter()
+                    .map(|n| (n.to_string(), m(n)))
+                    .collect(),
+            });
+            c
+        };
+        if !cfg!(feature = "raft") {
+            return;
+        }
+        assert!(
+            base(&[("0", 7)]).resolve().is_ok(),
+            "pod 0 replaced as member 7"
+        );
+        let e = base(&[("0", 2)]).resolve().unwrap_err();
+        assert!(e.contains("pod 1 already has id 2"), "{e}");
+        let e = base(&[("0", 7), ("1", 7)]).resolve().unwrap_err();
+        assert!(e.contains("both map to id 7"), "{e}");
+    }
+
+    #[test]
+    fn proxy_listeners_are_checked() {
+        let mut c = Config {
+            admin_password: Some("long-enough-pass".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            c.proxy.listeners,
+            vec!["ldap".to_string()],
+            "HTTP is opt-in"
+        );
+        c.proxy.listeners = vec!["ldap".into(), "smtp".into()];
+        assert!(c.resolve().unwrap_err().contains("`smtp`"));
     }
 }
