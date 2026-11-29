@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - unreleased
+
+### Added
+- Raft cluster (`[cluster]`, feature `raft`): automatic failover, `talaan cluster status|add|remove`; webhooks
+  from the leader only (at least once); a member with data but no raft.redb refuses to start.
+- API gateway forward auth (module `gateway`, off by default; `[gateway] cache_ttl`, `trusted_proxies`).
+- Streaming replicas (`replication.long_poll_seconds`), failed logins reported to the primary.
+- `[schema] enforce`, `ldap.client_ca` / `TALAAN_CLIENT_CA` (SASL EXTERNAL).
+- `talaan compact --before`, `talaan login` / `logout`, `backup --offline`.
+- Release binaries for Windows x86_64 and macOS arm64/x86_64; CI tests both.
+
+### Fixed
+- The container image was built without the `replica` feature, so read replicas did not start. It now
+  includes every default feature, and CI checks that it does.
+
+### Changed
+- Publishing to crates.io retries only while a dependency is not indexed yet; rust-version 1.90.
+
 ## [0.2.0] - 2026-11-29
 
 ### Changes
