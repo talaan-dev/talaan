@@ -543,6 +543,25 @@ impl Config {
                 k.parse::<u64>()
                     .map_err(|_| format!("cluster.members: `{k}` is not a member id"))?;
             }
+            for (k, m) in &c.members {
+                let ok = |u: &str, schemes: &[&str]| {
+                    schemes.iter().any(|s| {
+                        u.strip_prefix(s)
+                            .and_then(|r| r.strip_prefix("://"))
+                            .is_some_and(|h| !h.is_empty())
+                    })
+                };
+                if !ok(&m.raft_url, &["http", "https"]) || !ok(&m.api_url, &["http", "https"]) {
+                    return Err(format!(
+                        "cluster.members.{k}: raft_url and api_url must be http:// or https:// URLs"
+                    ));
+                }
+                if !ok(&m.ldap_url, &["ldap", "ldaps"]) {
+                    return Err(format!(
+                        "cluster.members.{k}: ldap_url must be an ldap:// or ldaps:// URL"
+                    ));
+                }
+            }
             if !c.join && !c.members.contains_key(&id.to_string()) {
                 return Err(format!(
                     "cluster.members has no entry for this member (id {id})"

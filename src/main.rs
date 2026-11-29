@@ -385,7 +385,8 @@ async fn shutdown_signal() {
 
 #[cfg(feature = "raft")]
 fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
-    let cfg = match config::Config::read(path) {
+    // load(), as `serve` does: it reads secret_file and takes the id from the host name.
+    let cfg = match config::Config::load(path) {
         Ok(cfg) => cfg,
         Err(e) => return fail(e),
     };
@@ -393,11 +394,14 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
         return fail("this config has no [cluster] section");
     };
     let secret = cl.secret.clone().unwrap_or_default();
-    let own = cl
-        .members
-        .get(&cl.id.unwrap_or_default().to_string())
-        .map(|m| m.raft_url.clone())
-        .unwrap_or_default();
+    // This member's own HTTP listener, which also serves /raft/*.
+    let own = format!(
+        "http://{}",
+        cfg.http
+            .listen
+            .replace("0.0.0.0", "127.0.0.1")
+            .replace("[::]", "[::1]")
+    );
     let base = |t: &ClusterTarget| t.url.clone().unwrap_or_else(|| own.clone());
     let call = match &c {
         ClusterCmd::Status(t) => (

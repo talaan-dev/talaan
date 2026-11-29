@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-11-30
+
+### Fixed (found in review by Carl)
+- `talaan cluster status|add|remove` sent an empty secret when it came from `secret_file` (the Helm chart's
+  case), and did not take the member id from the host name; it now loads the config like `serve` does and talks
+  to this member's own HTTP listener by default.
+- Split-brain guard: only the founding member (the lowest id) forms the cluster, and it refuses to start if its
+  Raft state is new while another member already has a cluster (it lost its data and must get a new id).
+- Webhooks after a leader change are sent in order: recent events first, then live ones, then the gap between.
+- Member URLs are checked at startup (`http(s)://` for raft/api, `ldap(s)://` for ldap).
+- The release workflow builds the Intel macOS binary on Apple silicon (GitHub retired the Intel runners).
+
 ## [0.3.0] - 2026-11-30
 
 ### Added

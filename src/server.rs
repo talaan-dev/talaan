@@ -211,6 +211,8 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
     }
     let dir = Arc::new(dir);
     #[cfg(feature = "raft")]
+    #[cfg(feature = "raft")]
+    let raft_was_new = !cfg.data_dir.join("raft.redb").exists();
     let raft = match &cluster {
         Some((cl, _, secret)) => Some(
             cl.start(
@@ -367,7 +369,7 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
 
     #[cfg(feature = "raft")]
     if let (Some((cl, id, _)), Some(raft), Some(c)) = (cluster, raft, &cfg.cluster) {
-        let members = c
+        let members: std::collections::BTreeMap<u64, talaan_raft::Member> = c
             .members
             .iter()
             .map(|(k, m)| {
@@ -383,11 +385,17 @@ pub async fn start(cfg: &Config) -> Result<Running, String> {
             .collect();
         let mut all = vec![cfg.suffix.clone()];
         all.extend(cfg.additional_suffixes.iter().cloned());
+        // Only the founder (lowest id) forms the cluster; the others are in its list and are
+        // brought in by it. So a member that lost its data never forms a second cluster.
+        let founder = !c.join && members.keys().next() == Some(&id);
+        if founder && raft_was_new {
+            refuse_if_cluster_exists(&members, id, c.secret.as_deref().unwrap_or_default()).await?;
+        }
         tokio::spawn(run_cluster(
             cl,
             raft,
             id,
-            (!c.join).then_some(members),
+            founder.then_some(members),
             dir.clone(),
             all,
             leader_only,
@@ -458,8 +466,8 @@ async fn run_cluster(
 ) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
-    // Every founding member forms with the same list at every start; once the cluster exists it
-    // is a no-op. A joining member waits for `talaan cluster add` instead.
+    // The founder forms with the same list at every start; once the cluster exists it is a
+    // no-op. Every other member waits for the leader to reach it.
     while let Some(m) = &members
         && let Err(e) = cl.form(m.clone()).await
     {
@@ -483,23 +491,62 @@ async fn run_cluster(
     let Some(hooks) = hooks else { return };
     loop {
         let leading = talaan_raft::status(&raft).leader == Some(id);
-        let was = hooks.leading.swap(leading, Ordering::SeqCst);
+        let was = hooks.leading.load(Ordering::SeqCst);
         if leading && !was {
-            // At-least-once: resend recent events; receivers dedupe by the CloudEvent id.
+            // At-least-once and in order: resend recent events, go live, then resend what was
+            // written meanwhile. Receivers drop duplicates by the CloudEvent id.
             let (d, h) = (dir.clone(), hooks.clone());
             let _ = tokio::task::spawn_blocking(move || {
+                let send = |after: u64, upto: u64| {
+                    for ev in d
+                        .store()
+                        .events_after(after, (upto - after) as usize)
+                        .unwrap_or_default()
+                    {
+                        h.inner.publish(&ev);
+                    }
+                };
                 let head = d.store().head().unwrap_or(0);
-                for ev in d
-                    .store()
-                    .events_after(head.saturating_sub(WEBHOOK_REPLAY), WEBHOOK_REPLAY as usize)
-                    .unwrap_or_default()
-                {
-                    h.inner.publish(&ev);
-                }
+                send(head.saturating_sub(WEBHOOK_REPLAY), head);
+                h.leading.store(true, Ordering::SeqCst);
+                send(head, d.store().head().unwrap_or(head));
             })
             .await;
             tracing::info!(id, "leading: sending webhooks");
+        } else if !leading && was {
+            hooks.leading.store(false, Ordering::SeqCst);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// A founder whose Raft state is new must not form a cluster that already exists: that means it
+/// lost its data, and with its old id it could vote twice in one term (split brain).
+#[cfg(feature = "raft")]
+async fn refuse_if_cluster_exists(
+    members: &std::collections::BTreeMap<u64, talaan_raft::Member>,
+    id: u64,
+    secret: &str,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+    for (peer, m) in members.iter().filter(|(p, _)| **p != id) {
+        let url = format!("{}/raft/status", m.raft_url.trim_end_matches('/'));
+        // An unreachable or uninitialized peer is a fresh install; keep going.
+        let Ok(r) = client.get(&url).bearer_auth(secret).send().await else {
+            continue;
+        };
+        let Ok(st) = r.json::<talaan_raft::Status>().await else {
+            continue;
+        };
+        if !st.voters.is_empty() {
+            return Err(format!(
+                "member {peer} already belongs to a cluster, but this member's Raft state is \
+                 new: it lost its data. Give it a new id and add it with `talaan cluster add`"
+            ));
+        }
+    }
+    Ok(())
 }
