@@ -17,7 +17,7 @@ All notable changes to this project are documented here. The format follows
   starts) now counts as not answered yet, so a parallel start waits instead of exiting; the wait between rounds is
   capped at the time left (from lazy-carl's review of #12).
 - The founder asks all members at once, so a round takes one request timeout (0.5 s to 3 s) for any member count
-  and the whole check stays under the startup probe. A member that answers `2xx` with a status that cannot be read
+  and the whole check stays under the liveness probe (~30 s). A member that answers `2xx` with a status that cannot be read
   (e.g. version skew, or a proxy's HTML page) is a hard error that names the status, not a reason to wait; a `2xx`
   whose body stalls past the timeout counts as not answered yet (from lazy-carl's reviews of #14 and #15).
 
