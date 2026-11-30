@@ -159,7 +159,7 @@ A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
 | `TALAAN_TLS_CERT`, `TALAAN_TLS_KEY` | PEM files for LDAPS |
 | `TALAAN_HTTP_TLS_CERT`, `TALAAN_HTTP_TLS_KEY` | PEM files for HTTPS on the HTTP port |
 | `TALAAN_CLIENT_CA` | CA for client certificates (SASL EXTERNAL) |
-| `TALAAN_WEB_SESSION_SECRET_FILE` | key that signs web UI sessions |
+| `TALAAN_WEB_SESSION_SECRET_FILE` | key that signs web UI sessions: at least 16 bytes from 0.5.1 (32 recommended; 0.6.0 requires 32) |
 | `TALAAN_HTTP_LISTEN` | HTTP listener |
 | `TALAAN_WEBHOOK_URL`, `TALAAN_WEBHOOK_SECRET` | one webhook target |
 | `TALAAN_LOG`, `TALAAN_LOG_FORMAT` | log filter (`info`, `debug`…), `json` or `text` |
@@ -172,7 +172,11 @@ directory login (`admin`, a `uid`, or a full DN).
 
 Access rules per subtree, subject and attribute; login lockout per account and per address;
 per-IP rate limits and connection caps; StartTLS and require-TLS-for-passwords. Without
-rules, logged-in users read everything (never secrets) and change their own password.
+rules, logged-in users read everything (never secrets) and change their own password (with
+Password Modify and the current password; a plain modify of your own `userPassword` is refused
+from 0.5.1). From 0.5.1, at most a few password checks run at once (Argon2id, 19 MiB each), and
+[search limits](https://talaan-dev.github.io/docs/guides/configuration.html#limits-051) (off by
+default) can bound what one search returns.
 See the [documentation](https://talaan-dev.github.io/docs/).
 
 ## Standards
