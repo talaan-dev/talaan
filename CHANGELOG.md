@@ -13,8 +13,8 @@ All notable changes to this project are documented here. The format follows
   if the key file ends with a newline (as `echo` writes it), existing web logins end once after the upgrade.
 - Raft in plain HTTP on the HTTP port (a `[cluster]` with neither `raft_listen` nor `http.tls_cert`) now warns that
   it also carries forwarded passwords, and that 0.6.0 refuses it unless `cluster.legacy_raft_on_http_port = true`.
-  The new flag is accepted from 0.5.1 (it silences the warning; the traffic stays unencrypted), so a cluster can set it before upgrading to 0.6.0
-  (found by Patrick).
+  The new flag is accepted from 0.5.1 (it silences the warning; the traffic stays unencrypted), so a cluster can
+  set it before upgrading to 0.6.0 (found by Patrick).
 
 ### Added
 - Alerts `TalaanPasswordCheckBusy` (password checks turned away for 5 min because the gate was full: LDAP 51 / HTTP 429), `TalaanPasswordCheckTimeouts` (checks timing out in the queue for 10 min) and `TalaanForwardedWritesFailing` (a member cannot reach the Raft leader for forwarded writes for 5 min), in deploy/monitoring and the chart's PrometheusRule. The two password-check alerts need Talaan 0.5.1 metrics and never fire on older servers; the forwarding alert needs 0.5.0. (Mia)
