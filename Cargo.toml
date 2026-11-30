@@ -1,7 +1,7 @@
 [package]
 name = "talaan"
 description = "Talaan: a lightweight LDAPv3 directory with a full change history"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -34,7 +34,7 @@ mcp = ["http", "dep:talaan-mcp"]
 legacy-hashes = ["talaan-core/legacy-hashes"]
 
 [dependencies]
-talaan-core = { version = "0.4.4" }
+talaan-core = { version = "0.4.7" }
 talaan-store-redb = { version = "0.4.0" }
 talaan-ldap = { version = "0.4.1", default-features = false }
 talaan-api = { version = "0.4.1", optional = true }
