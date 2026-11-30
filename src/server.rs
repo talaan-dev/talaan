@@ -242,6 +242,17 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     let dir = Arc::new(dir);
     #[cfg(feature = "raft")]
     let raft_was_new = !cfg.data_dir.join("raft.redb").exists();
+    // The lost-founder check runs BEFORE Raft opens raft.redb: a refused start must leave no
+    // raft.redb behind, or the restart would see "not new", skip the check and rejoin empty
+    // under the old id (found by Carl's cluster test).
+    #[cfg(feature = "raft")]
+    if let (Some((_, id, _)), Some(c)) = (&cluster, &cfg.cluster) {
+        let members = cluster_members(c);
+        if raft_was_new && !c.join && members.keys().next() == Some(id) {
+            refuse_if_cluster_exists(&members, *id, c.secret.as_deref().unwrap_or_default())
+                .await?;
+        }
+    }
     #[cfg(feature = "raft")]
     let raft = match &cluster {
         Some((cl, _, secret)) => Some(
@@ -510,28 +521,12 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
 
     #[cfg(feature = "raft")]
     if let (Some((cl, id, _)), Some(raft), Some(c)) = (cluster, raft, &cfg.cluster) {
-        let members: std::collections::BTreeMap<u64, talaan_raft::Member> = c
-            .members
-            .iter()
-            .map(|(k, m)| {
-                (
-                    k.parse::<u64>().expect("checked by Config::read"),
-                    talaan_raft::Member {
-                        raft_url: m.raft_url.clone(),
-                        ldap_url: m.ldap_url.clone(),
-                        api_url: m.api_url.clone(),
-                    },
-                )
-            })
-            .collect();
+        let members = cluster_members(c);
         let mut all = vec![cfg.suffix.clone()];
         all.extend(cfg.additional_suffixes.iter().cloned());
         // Only the founder (lowest id) forms the cluster; the others are in its list and are
         // brought in by it. So a member that lost its data never forms a second cluster.
         let founder = !c.join && members.keys().next() == Some(&id);
-        if founder && raft_was_new {
-            refuse_if_cluster_exists(&members, id, c.secret.as_deref().unwrap_or_default()).await?;
-        }
         tokio::spawn(run_cluster(
             cl,
             raft,
@@ -665,6 +660,26 @@ async fn run_cluster(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// `[cluster.members]` as Raft members.
+#[cfg(feature = "raft")]
+fn cluster_members(
+    c: &crate::config::ClusterConfig,
+) -> std::collections::BTreeMap<u64, talaan_raft::Member> {
+    c.members
+        .iter()
+        .map(|(k, m)| {
+            (
+                k.parse::<u64>().expect("checked by Config::read"),
+                talaan_raft::Member {
+                    raft_url: m.raft_url.clone(),
+                    ldap_url: m.ldap_url.clone(),
+                    api_url: m.api_url.clone(),
+                },
+            )
+        })
+        .collect()
 }
 
 /// A founder whose Raft state is new must not form a cluster that already exists: that means it

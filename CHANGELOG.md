@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (0.4.2)
+
+### Fixed
+- **Safety:** a cluster founder that lost its data was refused only on its FIRST start. The refused start left a
+  new `raft.redb` behind, so the crash-loop restart skipped the check and rejoined under its old id with empty
+  data (it could vote again and take a partial log). The check now runs before Raft opens its state, so every
+  restart refuses. Found by Carl's cluster test.
+
 ## [0.4.1] - 2026-11-30
 
 ### Security
