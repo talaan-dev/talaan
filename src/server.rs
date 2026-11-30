@@ -206,8 +206,19 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     let sec = &cfg.security;
     let admin_dn = cfg.admin_dn.clone().unwrap_or_default();
     let admin_pw = cfg.admin_password.clone().unwrap_or_default();
+    // Before the first password is hashed (Directory::new hashes the admin password).
+    let lim = &cfg.limits;
+    if !talaan_core::domain::password::configure_gate(talaan_core::domain::password::GateLimits {
+        max_concurrent: lim.max_concurrent_hashes,
+        wait: std::time::Duration::from_millis(lim.hash_wait_ms),
+        ..Default::default()
+    }) {
+        tracing::warn!("limits: the password-check limits were already set; using those");
+    }
     let mut dir = Directory::new(store, sinks, &cfg.suffix, &admin_dn, &admin_pw)
         .map_err(|e| e.to_string())?
+        // The root DSE's vendorVersion: this server's version, not talaan-core's.
+        .with_vendor_version(env!("CARGO_PKG_VERSION"))
         .with_api_token(cfg.api_token.clone())
         .with_observer(observer.clone())
         .with_suffixes(&cfg.additional_suffixes)
@@ -223,6 +234,12 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             window_ms: sec.failure_window_seconds * 1000,
         })
         .with_rate_limit(cfg.limits.requests_per_second_per_ip, cfg.limits.burst)
+        .with_search_limits(talaan_core::SearchLimits {
+            max_entries: lim.max_search_entries,
+            max_paged_entries: lim.max_paged_entries,
+            time_limit_ms: lim.search_time_limit_ms,
+            exempt: lim.exempt.clone(),
+        })
         .with_root_dse(extras);
     #[cfg(feature = "replica")]
     let replica = cfg.is_replica().then(|| replica_config(cfg)).transpose()?;
@@ -485,16 +502,19 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             // On the HTTP port unless Raft has its own (or while moving there).
             if c.raft_listen.is_none() || c.raft_on_http_port {
                 app = app
-                    .merge(talaan_raft::http::router(r.clone(), secret.clone()))
+                    .merge(talaan_raft::http::router_with_body_limit(
+                        r.clone(),
+                        secret.clone(),
+                        c.max_message_bytes(),
+                    ))
                     .merge(talaan_raft::forward::router(dir.clone(), secret.clone()));
             }
         }
         #[cfg(feature = "web")]
         if cfg.active("web") {
-            let session_secret = match &cfg.web.session_secret_file {
-                Some(p) => {
-                    Some(std::fs::read(p).map_err(|e| format!("web.session_secret_file: {e}"))?)
-                }
+            // Read, trimmed and checked (at least 16 bytes) by Config::resolve.
+            let session_secret = match &cfg.web.session_secret {
+                Some(k) => Some(k.clone()),
                 None => {
                     tracing::warn!(
                         "web: no session_secret_file; sessions end when this server restarts"
@@ -601,8 +621,12 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             let l = c.raft_listen.as_deref().unwrap_or_default();
             let listener = bind(l).await?;
             let addr = listener.local_addr().map_err(|e| e.to_string())?;
-            let app = talaan_raft::http::router(r.clone(), secret.clone())
-                .merge(talaan_raft::forward::router(dir.clone(), secret.clone()));
+            let app = talaan_raft::http::router_with_body_limit(
+                r.clone(),
+                secret.clone(),
+                c.max_message_bytes(),
+            )
+            .merge(talaan_raft::forward::router(dir.clone(), secret.clone()));
             match raft_cert(cfg, c) {
                 #[cfg(feature = "ldaps")]
                 Some((cert, key)) => {
@@ -707,11 +731,22 @@ fn check_raft_security(
     };
     let (https, port) = crate::config::url_scheme_port(&me.raft_url);
     if !https {
-        if c.raft_listen.is_none() {
+        // The flag acknowledges the 0.4 layout (0.6.0 requires it): one plain line instead of the
+        // warning, so the start-up log still says Raft is unencrypted.
+        if c.raft_listen.is_none() && c.legacy_raft_on_http_port {
+            tracing::info!(
+                raft_url = %me.raft_url,
+                "Raft on the plain-HTTP port (cluster.legacy_raft_on_http_port): unencrypted, \
+                 including password hashes and the cluster secret"
+            );
+        }
+        if c.raft_listen.is_none() && !c.legacy_raft_on_http_port {
             tracing::warn!(
                 raft_url = %me.raft_url,
                 "Raft between members is plain HTTP on the HTTP port (directory data, password \
-                 hashes, the cluster secret): move it to cluster.raft_listen with TLS"
+                 hashes, forwarded passwords, the cluster secret): move it to cluster.raft_listen \
+                 with TLS. Deprecated: Talaan 0.6.0 refuses this layout unless \
+                 cluster.legacy_raft_on_http_port = true (which silences this warning; the traffic stays unencrypted)"
             );
         }
         return Ok(());
@@ -1353,6 +1388,114 @@ mod founder_tests {
                 .await
                 .is_ok(),
             "a single server forms"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_root_dse_names_this_servers_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            suffix: "dc=example,dc=org".into(),
+            data_dir: tmp.path().into(),
+            admin_password: Some("long-enough-pass".into()),
+            ..Config::default()
+        };
+        cfg.ldap.listen = "127.0.0.1:0".into();
+        cfg.http.listen = "127.0.0.1:0".into();
+        cfg.resolve().unwrap();
+        let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
+        let dse = r.directory.root_dse();
+        assert_eq!(dse.first("vendorVersion"), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(dse.first("vendorName"), Some("Talaan"));
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// The status line answering a POST of `len` body bytes (spaces: not valid Raft JSON) to
+    /// `path`. The server may answer 413 and close before the whole body is sent.
+    async fn post_status(addr: SocketAddr, path: &str, len: usize) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nhost: x\r\ncontent-type: application/json\r\n\
+             authorization: Bearer {}\r\ncontent-length: {len}\r\n\r\n",
+            "s".repeat(32)
+        );
+        c.write_all(head.as_bytes()).await.unwrap();
+        let _ = c.write_all(&vec![b' '; len]).await;
+        let mut buf = [0u8; 128];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(10), c.read(&mut buf))
+            .await
+            .expect("an answer")
+            .unwrap();
+        String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    /// A one-member cluster with `[cluster] max_message_mib = 1`: Raft on its own port, or (the
+    /// 0.4 layout) on the HTTP port.
+    async fn one_member(own_port: bool) -> (Running, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (http, raft) = (free_port(), free_port());
+        let raft_url = if own_port {
+            format!("http://127.0.0.1:{raft}")
+        } else {
+            format!("http://127.0.0.1:{http}")
+        };
+        let own = if own_port {
+            format!("raft_listen = \"127.0.0.1:{raft}\"\ninsecure_raft = true\n")
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
+             api_token = \"{token}\"\n[ldap]\nlisten = \"127.0.0.1:0\"\n\
+             [http]\nlisten = \"127.0.0.1:{http}\"\n[cluster]\nid = 1\nsecret = \"{secret}\"\n\
+             max_message_mib = 1\n{own}[cluster.members]\n1 = {{ raft_url = \"{raft_url}\", \
+             ldap_url = \"ldap://127.0.0.1:389\", api_url = \"http://127.0.0.1:{http}\" }}\n",
+            token = "t".repeat(48),
+            secret = "s".repeat(32),
+        );
+        let mut cfg: Config = toml::from_str(&text).unwrap();
+        cfg.data_dir = tmp.path().into();
+        cfg.resolve().unwrap();
+        (
+            start_with(&cfg, &StartOptions::default()).await.unwrap(),
+            tmp,
+        )
+    }
+
+    #[cfg(feature = "raft")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn max_message_mib_is_enforced_on_both_raft_routers() {
+        // Raft on its own port.
+        let (r, _t) = one_member(true).await;
+        let a = r.raft_addr.expect("raft_listen");
+        let big = post_status(a, "/raft/snapshot", 2 * 1024 * 1024).await;
+        assert!(big.contains(" 413 "), "over the 1 MiB limit: {big}");
+        let small = post_status(a, "/raft/snapshot", 512 * 1024).await;
+        assert!(!small.contains(" 413 "), "under the limit: {small}");
+        // The 0.4 layout: Raft on the HTTP port.
+        let (r, _t) = one_member(false).await;
+        let a = r.http_addr.expect("http");
+        let big = post_status(a, "/raft/snapshot", 2 * 1024 * 1024).await;
+        assert!(
+            big.contains(" 413 "),
+            "over the limit on the HTTP port: {big}"
         );
     }
 }

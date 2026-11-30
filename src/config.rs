@@ -52,6 +52,11 @@ pub struct ClusterConfig {
     pub secret_file: Option<PathBuf>,
     /// Raft log entries between snapshots (default 10 000).
     pub snapshot_every: Option<u64>,
+    /// The largest Raft message (a snapshot, or a batch of log entries) a member accepts, in MiB
+    /// (default 64, 1 to 4096). A late or lagging member gets the whole event log as one
+    /// snapshot and holds it about three times in memory while installing it: raise the memory
+    /// with it. Past it the leader logs an error and that member stays behind.
+    pub max_message_mib: Option<u64>,
     /// A member added later (`talaan cluster add`): start and wait to be added instead of
     /// forming the cluster. Never set it to false on a member that was not in the first list.
     #[serde(default)]
@@ -96,6 +101,13 @@ pub struct ClusterConfig {
     /// to `raft_listen` (`talaan cluster move`); turn it off afterwards.
     #[serde(default)]
     pub raft_on_http_port: bool,
+    /// Keep Raft on the plain-HTTP port (the 0.4 layout) of a cluster that already runs it.
+    /// 0.5.x accepts that layout without it, with a warning that this flag silences (the traffic
+    /// stays unencrypted); 0.6.0 will
+    /// require it: Raft and forwarded writes carry password hashes, passwords and the cluster
+    /// secret.
+    #[serde(default)]
+    pub legacy_raft_on_http_port: bool,
     /// id -> how to reach that member: the founding members (not needed with `join`).
     #[serde(default)]
     pub members: std::collections::BTreeMap<String, ClusterMember>,
@@ -195,6 +207,20 @@ pub struct LimitsConfig {
     /// Open LDAP connections in total / per client IP (0 = unlimited).
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
+    /// 0.5.1: entries one search by anyone but the admin returns (0 = unlimited, the default in
+    /// 0.5.x; recommended 5000); past it, the first ones and sizeLimitExceeded.
+    pub max_search_entries: usize,
+    /// 0.5.1: entries a paged search returns in all (0 = unlimited).
+    pub max_paged_entries: usize,
+    /// 0.5.1: how long one search may run (0 = unlimited); past it, timeLimitExceeded.
+    pub search_time_limit_ms: u64,
+    /// 0.5.1: DNs, and groups whose members, the search limits don't apply to (sync accounts
+    /// such as Keycloak, Authentik or SSSD). Limits only: access rules still apply.
+    pub exempt: Vec<String>,
+    /// 0.5.1: password checks (Argon2id, 19 MiB each) running at once; 0 = the CPUs, at most 4.
+    pub max_concurrent_hashes: usize,
+    /// 0.5.1: how long a password check may wait for a slot before "busy" (LDAP 51, HTTP 429).
+    pub hash_wait_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -257,6 +283,13 @@ impl Default for LimitsConfig {
             burst: 0.0,
             max_connections: 4096,
             max_connections_per_ip: 0,
+            // Off in 0.5.x (on from 0.6.0); recommended: 5000 / 50000 / 10000, sync accounts exempt.
+            max_search_entries: 0,
+            max_paged_entries: 0,
+            search_time_limit_ms: 0,
+            exempt: vec![],
+            max_concurrent_hashes: 0,
+            hash_wait_ms: 2_000,
         }
     }
 }
@@ -326,6 +359,10 @@ pub struct WebUiConfig {
     pub session_secret_file: Option<PathBuf>,
     /// Mark cookies Secure (HTTPS only). Default: on when this server serves HTTPS.
     pub secure_cookie: Option<bool>,
+    /// The key read from `session_secret_file` by `resolve`: trimmed, at least 16 bytes (16 to 31
+    /// warn in 0.5.x; 0.6.0 refuses under 32).
+    #[serde(skip)]
+    pub session_secret: Option<Vec<u8>>,
 }
 
 /// `[mcp]`: the MCP server (module `mcp`) at `/mcp`.
@@ -485,6 +522,13 @@ pub fn default_path(given: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| Some(PathBuf::from("talaan.toml")).filter(|p| p.exists()))
 }
 
+impl ClusterConfig {
+    /// `max_message_mib` in bytes (default 64 MiB).
+    pub fn max_message_bytes(&self) -> usize {
+        (self.max_message_mib.unwrap_or(64) as usize) * 1024 * 1024
+    }
+}
+
 impl Config {
     /// Parse the file and apply the environment, without checking secrets.
     pub fn read(path: Option<&Path>) -> Result<Config, String> {
@@ -601,6 +645,36 @@ impl Config {
         if let Some(p) = &self.api_token_file {
             self.api_token = Some(read_secret(p)?);
         }
+        for d in &self.limits.exempt {
+            talaan_core::domain::dn::normalize(d)
+                .map_err(|_| format!("limits.exempt: {d:?} is not a DN"))?;
+        }
+        if let Some(p) = &self.web.session_secret_file {
+            // Raw bytes: a key from `head -c 48 /dev/urandom` is not text. It signs session
+            // cookies: an empty key lets anyone forge an admin session, and a short one can be
+            // guessed offline from one captured cookie.
+            let raw = std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
+            let key = raw.trim_ascii();
+            if key.len() < 16 {
+                return Err(format!(
+                    "web.session_secret_file {} holds {} bytes: it signs login sessions, and a key \
+                     under 16 bytes can be guessed from one captured cookie. Put at least 32 random \
+                     characters in it (`openssl rand -base64 48`)",
+                    p.display(),
+                    key.len()
+                ));
+            }
+            if key.len() < 32 {
+                tracing::warn!(
+                    file = %p.display(),
+                    length = key.len(),
+                    "web.session_secret_file is shorter than 32 bytes: a short key can be guessed \
+                     from one captured session cookie. Use `openssl rand -base64 48`; Talaan 0.6.0 \
+                     refuses keys under 32 bytes"
+                );
+            }
+            self.web.session_secret = Some(key.to_vec());
+        }
         match &self.admin_password {
             Some(p) if p.len() >= 12 => {}
             _ => {
@@ -651,6 +725,13 @@ impl Config {
         if let Some(c) = &mut self.cluster {
             if !cfg!(feature = "raft") {
                 return Err("[cluster] needs a build with the `raft` feature".into());
+            }
+            if let Some(m) = c.max_message_mib
+                && !(1..=4096).contains(&m)
+            {
+                return Err(format!(
+                    "cluster.max_message_mib = {m}: give 1 to 4096 (MiB); the default is 64"
+                ));
             }
             match self.replication.role.as_str() {
                 // The cluster elects its own leader; replicas follow a fixed primary instead.
@@ -812,6 +893,11 @@ impl Config {
                     "cluster.raft_on_http_port needs cluster.raft_listen (the port to move to)"
                         .into(),
                 );
+            }
+            if c.legacy_raft_on_http_port && c.raft_listen.is_some() {
+                return Err("cluster.legacy_raft_on_http_port is for clusters without \
+                            cluster.raft_listen; while moving, use cluster.raft_on_http_port"
+                    .into());
             }
             // Each founding member's raft_url must match how that port speaks: the Raft port is
             // https:// unless insecure_raft; the HTTP port is https:// once http.tls_cert is set
@@ -1000,6 +1086,7 @@ mod tests {
                 secret: Some("s".repeat(32)),
                 secret_file: None,
                 snapshot_every: None,
+                max_message_mib: None,
                 join: false,
                 ordinal_ids: ids.iter().map(|(o, i)| (o.to_string(), *i)).collect(),
                 ordinal_ids_file: None,
@@ -1011,6 +1098,7 @@ mod tests {
                 insecure_raft: false,
                 forward_writes: true,
                 raft_on_http_port: false,
+                legacy_raft_on_http_port: true,
                 members: [2, 3, 7]
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
@@ -1071,6 +1159,74 @@ mod tests {
     }
 
     #[test]
+    fn max_message_mib_defaults_to_64_and_is_bounded() {
+        let c: ClusterConfig = toml::from_str("").unwrap();
+        assert_eq!(c.max_message_bytes(), 64 * 1024 * 1024);
+        let c: ClusterConfig = toml::from_str("max_message_mib = 256").unwrap();
+        assert_eq!(c.max_message_bytes(), 256 * 1024 * 1024);
+        for bad in [0, 4097] {
+            let mut cfg = Config {
+                admin_password: Some("long-enough-pass".into()),
+                ..Config::default()
+            };
+            cfg.cluster = Some(
+                toml::from_str(&format!(
+                    "max_message_mib = {bad}\nsecret = \"{}\"",
+                    "s".repeat(32)
+                ))
+                .unwrap(),
+            );
+            let e = cfg.resolve().unwrap_err();
+            assert!(e.contains("max_message_mib"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn web_session_secret_must_not_be_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |content: &[u8]| {
+            let f = dir.path().join("web.key");
+            std::fs::write(&f, content).unwrap();
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                ..Config::default()
+            };
+            c.web.session_secret_file = Some(f);
+            c.resolve().map(|_| c.web.session_secret.unwrap())
+        };
+        // Empty, whitespace-only or under 16 bytes: guessable from one cookie, refused.
+        let k15 = "k".repeat(15);
+        for weak in [&b""[..], b"\n", b"   \r\n", k15.as_bytes()] {
+            let e = with(weak).unwrap_err();
+            assert!(e.contains("under 16 bytes"), "{weak:?}: {e}");
+        }
+        // 16 to 31 only warn in 0.5.x (refused from 0.6.0), and are used trimmed.
+        let short = format!("  {}  \n", "k".repeat(16));
+        assert_eq!(with(short.as_bytes()).unwrap(), "k".repeat(16).as_bytes());
+        // Trimmed, so a trailing newline from `echo` or an editor doesn't change the key.
+        let k32 = format!("{}\n", "k".repeat(32));
+        assert_eq!(with(k32.as_bytes()).unwrap(), "k".repeat(32).as_bytes());
+        // Raw random bytes (not UTF-8), as `head -c 48 /dev/urandom` writes, are a valid key.
+        let raw: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(37) | 0x80).collect();
+        assert_eq!(with(&raw).unwrap(), raw);
+    }
+
+    #[test]
+    fn limits_parse_and_exempt_must_be_dns() {
+        let mut c: Config = toml::from_str(
+            "suffix = \"dc=a\"\n[limits]\nmax_search_entries = 0\nexempt = [\"cn=sync,dc=a\"]",
+        )
+        .unwrap();
+        c.admin_password = Some("long-enough-pass".into());
+        c.resolve().unwrap();
+        assert_eq!(c.limits.max_search_entries, 0, "0 = unlimited");
+        assert_eq!(c.limits.max_paged_entries, 0, "off by default in 0.5.x");
+        assert_eq!(c.limits.hash_wait_ms, 2_000);
+        c.limits.exempt = vec!["not a dn".into()];
+        assert!(c.resolve().unwrap_err().contains("limits.exempt"));
+    }
+
+    #[test]
     fn raft_listen_tls_and_https_in_a_cluster() {
         if !cfg!(feature = "raft") {
             return;
@@ -1083,6 +1239,7 @@ mod tests {
             http_tls: bool,
             raft_cert: bool,
             insecure: bool,
+            legacy: bool,
             raft_url: &'a str,
         }
         let cfg = |s: S| {
@@ -1107,6 +1264,7 @@ mod tests {
                 secret: Some("s".repeat(32)),
                 secret_file: None,
                 snapshot_every: None,
+                max_message_mib: None,
                 join: false,
                 ordinal_ids: Default::default(),
                 ordinal_ids_file: None,
@@ -1118,6 +1276,7 @@ mod tests {
                 insecure_raft: s.insecure,
                 forward_writes: true,
                 raft_on_http_port: s.on_http,
+                legacy_raft_on_http_port: s.legacy,
                 members: [1, 2, 3]
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
@@ -1133,6 +1292,7 @@ mod tests {
             http_tls: true,
             raft_cert: false,
             insecure: false,
+            legacy: false,
             raft_url: "https://t-{n}:7946",
         };
         // The 0.5 target: HTTPS, Raft over TLS on its own port with the same certificate.
@@ -1151,13 +1311,26 @@ mod tests {
             raft_url: "http://t-{n}:8080",
             ..tls
         });
-        // 0.4 style: Raft on the plain HTTP port; or over HTTPS on it.
-        ok(S {
+        // 0.4 style: Raft on the plain HTTP port still starts in 0.5.x (with a warning), with or
+        // without the legacy flag; over HTTPS on it too.
+        let plain = S {
             raft_listen: None,
             http_tls: false,
             raft_url: "http://t-{n}:8080",
             ..tls
+        };
+        ok(plain);
+        ok(S {
+            legacy: true,
+            ..plain
         });
+        assert!(
+            err(S {
+                legacy: true,
+                ..tls
+            })
+            .contains("is for clusters without")
+        );
         ok(S {
             raft_listen: None,
             raft_url: "https://t-{n}:8080",
