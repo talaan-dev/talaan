@@ -798,7 +798,8 @@ async fn refuse_if_cluster_exists(
             }
             Verdict::Wait(_) => {
                 tracing::info!("waiting for a majority of the members to answer before forming");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                tokio::time::sleep(left.min(std::time::Duration::from_secs(2))).await;
             }
         }
     }
@@ -830,18 +831,18 @@ async fn ask_peer(
             "member {peer} refused the cluster secret: every member needs the same cluster.secret"
         ));
     }
-    // Any answer must be a status we can read, or we cannot tell a fresh install from a lost
-    // founder.
+    // Anything but a readable status (503 while it starts, a proxy's error page) is not an
+    // answer: it can't vouch for "no cluster", so it counts like an unreachable member.
     match r.json::<talaan_raft::Status>().await {
         Ok(st) if status.is_success() => Ok(if st.voters.is_empty() {
             PeerAnswer::NoCluster
         } else {
             PeerAnswer::InCluster
         }),
-        _ => Err(format!(
-            "member {peer} answered {status} to /raft/status; refusing to form a cluster without \
-             knowing whether one exists"
-        )),
+        _ => {
+            tracing::info!(peer, %status, "member did not answer with its cluster status yet");
+            Ok(PeerAnswer::Unreachable)
+        }
     }
 }
 
@@ -1036,6 +1037,27 @@ mod founder_tests {
             t.elapsed()
         );
         drop(silent);
+        // A peer that answers, but not with a status (503 while it starts): not an answer.
+        let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut c, _)) = busy.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf).await;
+                let _ = c
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let three = std::collections::BTreeMap::from([(1, m(1)), (2, m(busy_port)), (3, m(19))]);
+        let e = super::refuse_if_cluster_exists(&three, 1, "s", std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("only 1 of 3 members"),
+            "a 503 waits, it does not abort: {e}"
+        );
         let alone = std::collections::BTreeMap::from([(1, m(1))]);
         assert!(
             super::refuse_if_cluster_exists(&alone, 1, "s", std::time::Duration::ZERO)

@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows
   no cluster yet (a running cluster always keeps a majority that holds its state). Any member in a cluster still
   means "lost its data, refuse". With too few answers it waits up to 20 s, then exits with the reason, and the
   restart asks again. A single server, and a fresh install whose pods start together, form as before (by Carl).
+- A member that answers the founder's check with something other than its cluster status (e.g. `503` while it
+  starts) now counts as not answered yet, so a parallel start waits instead of exiting; the wait between rounds is
+  capped at the time left (from lazy-carl's review of #12).
 
 ## [0.4.2] - 2026-11-30
 
