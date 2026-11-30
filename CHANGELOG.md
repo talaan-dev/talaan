@@ -21,6 +21,9 @@ All notable changes to this project are documented here. The format follows
   not have applied (an answer lost in flight) is reported as such (LDAP `unavailable`, HTTP 503) and never
   retried; with no leader reachable the answer comes within ~3 s. false: referrals (LDAP) and 503 (HTTP), as in 0.4
   (talaan-core 0.4.3 and talaan-raft 0.5, by Franco and Carl).
+- `TALAAN_SEED_FROM` (as well as `--seed-from`): seed a new cluster from an existing server's data file without
+  changing the command line, e.g. on Kubernetes. It only acts on the founder of a cluster with no Raft state yet,
+  and is ignored (logged) on every other member and restart, so it is safe to leave set.
 - `[cluster] insecure_raft = true`: `raft_listen` without TLS, for local tests only (warned at start).
 - `[cluster] raft_on_http_port`: while moving a running cluster to `raft_listen`, serve Raft on both ports.
 - `talaan cluster move <id> --raft-url ... [--ldap-url ...] [--api-url ...]`: give an existing member new addresses

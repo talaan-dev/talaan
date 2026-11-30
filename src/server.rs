@@ -41,6 +41,9 @@ pub fn open_store(cfg: &Config) -> Result<RedbStore, String> {
 pub struct StartOptions {
     /// Start a new cluster from an existing single server's data file (member 1 only).
     pub seed_from: Option<std::path::PathBuf>,
+    /// `seed_from` came from TALAAN_SEED_FROM: safe to leave set, so it only acts on the founder
+    /// of a cluster with no Raft state yet, and is ignored (logged) everywhere else.
+    pub seed_from_env: bool,
 }
 
 /// Open the store, bootstrap the tree and start serving. Listeners run on spawned tasks.
@@ -320,7 +323,18 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         None => None,
     };
     #[cfg(feature = "raft")]
-    if let Some(path) = &start.seed_from {
+    let seed_from = match &start.seed_from {
+        Some(p) if start.seed_from_env && !(raft_was_new && founder) => {
+            tracing::info!(
+                path = %p.display(),
+                "TALAAN_SEED_FROM ignored: only the founder of a cluster with no Raft state seeds it"
+            );
+            None
+        }
+        other => other.clone(),
+    };
+    #[cfg(feature = "raft")]
+    if let Some(path) = &seed_from {
         let (Some((cl, id, _)), Some(c)) = (&cluster, &cfg.cluster) else {
             return Err("--seed-from needs a [cluster] section".into());
         };

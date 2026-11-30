@@ -97,6 +97,8 @@ struct ClusterTarget {
 struct ServeArgs {
     /// Start a NEW cluster from an existing server's talaan.redb (copied aside first), keeping
     /// every change and its history. Member 1 only, with empty data; add the others afterwards.
+    /// Also TALAAN_SEED_FROM (for Kubernetes): then it only acts on the founder of a cluster with
+    /// no Raft state yet, so it is safe to leave set.
     #[arg(long)]
     seed_from: Option<PathBuf>,
 }
@@ -375,7 +377,11 @@ fn serve(path: Option<&Path>, args: ServeArgs) -> ExitCode {
         if let Err(e) = server::start_with(
             &cfg,
             &server::StartOptions {
-                seed_from: args.seed_from,
+                seed_from_env: args.seed_from.is_none()
+                    && std::env::var_os("TALAAN_SEED_FROM").is_some(),
+                seed_from: args
+                    .seed_from
+                    .or_else(|| std::env::var_os("TALAAN_SEED_FROM").map(PathBuf::from)),
             },
         )
         .await
