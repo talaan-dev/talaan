@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] (0.5.0)
+## [0.5.0] - 2026-11-30
 
 ### Added
 - **Raft on its own port, over TLS:** `[cluster] raft_listen` (e.g. `"0.0.0.0:7946"`) serves Raft to the members
@@ -42,6 +42,10 @@ All notable changes to this project are documented here. The format follows
   (seeding needs a gapless log), so compacting a member stays refused until cluster compaction (0.6.0).
 - Founding members' `raft_url` must match their port: `https://` on `raft_listen` (unless `insecure_raft`);
   never `http://` on an HTTPS HTTP port, whatever `raft_listen` says; not the HTTP port once a move is done.
+
+### Dependencies
+- talaan-raft 0.5.0, talaan-core 0.4.3, talaan-metrics 0.4.1 (`talaan_forwarded_writes_total`), talaan-web 0.4.1
+  (the history's change numbers, by Carl).
 
 ## [0.4.4] - 2026-11-30
 
