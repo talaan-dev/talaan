@@ -5,9 +5,6 @@ that remembers everything. Every change is kept in an append-only log, so you ca
 directory what it looked like at any moment, see who changed an entry and when, and
 restore to any point in time.
 
-How it compares with OpenLDAP, 389 DS / FreeIPA, Active Directory, lldap, Kanidm, glauth and
-ApacheDS: [Why Talaan](https://talaan-dev.github.io/docs/about/what-makes-us-different.html).
-
 - **Small:** one binary of 14.1 MiB with every module (7.7 MiB LDAP and LDAPS only), 29–34 MiB
   of memory at idle, no database or runtime to install.
 - **Real LDAP:** bind (simple, SASL PLAIN and EXTERNAL), search with indexes and paged results,
@@ -25,27 +22,24 @@ ApacheDS: [Why Talaan](https://talaan-dev.github.io/docs/about/what-makes-us-dif
 - **Modular:** each feature is a separate crate, picked at build time and switched on or
   off in the config.
 
-## What other directories do not do
+## How it compares
 
-| | Talaan | OpenLDAP / 389 DS | lldap | Kanidm |
-|---|---|---|---|---|
-| Search the directory **as of a past time**, from any LDAP client | yes | no | no | no |
-| Per-entry change history (who, when, what) | built in | add-on (accesslog, retro changelog) | no | not exposed |
-| Point-in-time restore from the change log | yes | no | no | no |
-| LDAP writes with arbitrary attributes | yes | yes | partial (users, groups) | no (LDAP is read-only) |
-| SCIM and LDAP served from one store | yes | no | no | yes (LDAP read-only) |
-| Memory-safe implementation | Rust | C | Rust | Rust |
-
-*Based on the projects' public documentation as of November 2026; corrections welcome.*
+Talaan keeps every change: an LDAP client that can send a control searches the live directory as
+of a past time; you can read an entry's history and restore to a point in time. A side-by-side
+comparison with OpenLDAP,
+389 DS / FreeIPA, Active Directory, lldap, Kanidm, glauth and ApacheDS, each claim linked to that
+project's own documentation, is in
+[Why Talaan](https://talaan-dev.github.io/docs/about/what-makes-us-different.html).
 
 ### Time travel from a normal LDAP client
 
 Talaan registers a search control, `2.25.203361157072571637504597907948600948491`. Its value
-is a log sequence number or an RFC 3339 time:
+is a log sequence number or an RFC 3339 time. OpenLDAP's `ldapsearch` base64-decodes the value
+of `-e`, so encode it:
 
 ```sh
 ldapsearch -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -W \
-  -b dc=example,dc=org -e '2.25.203361157072571637504597907948600948491=:2026-11-29T10:00:00Z' \
+  -b dc=example,dc=org -e "2.25.203361157072571637504597907948600948491=$(printf %s 2026-11-29T10:00:00Z | base64)" \
   '(uid=juan)'
 ```
 
