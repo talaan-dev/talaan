@@ -748,7 +748,7 @@ fn check_raft_security(
 }
 
 /// The host of an http(s) URL, without brackets around an IPv6 address.
-#[cfg(feature = "raft")]
+#[cfg(all(feature = "raft", feature = "ldaps"))]
 fn host_of(u: &str) -> &str {
     let rest = u.split_once("://").map_or(u, |(_, r)| r);
     let hostport = rest.split(['/', '?']).next().unwrap_or_default();

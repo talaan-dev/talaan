@@ -37,6 +37,9 @@ All notable changes to this project are documented here. The format follows
   upgrade guide). From 0.6.0 it is refused unless `insecure_raft = true`.
 
 ### Changed
+- `talaan compact` and `talaan restore` on a cluster member say what to do instead: restore into a single server
+  and start a new cluster from it with `--seed-from` / `cluster.seedFrom`. A compacted store can't seed a cluster
+  (seeding needs a gapless log), so compacting a member stays refused until cluster compaction (0.6.0).
 - Founding members' `raft_url` must match their port: `https://` on `raft_listen` (unless `insecure_raft`);
   never `http://` on an HTTPS HTTP port, whatever `raft_listen` says; not the HTTP port once a move is done.
 

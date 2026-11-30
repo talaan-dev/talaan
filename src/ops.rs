@@ -203,7 +203,8 @@ pub fn restore(cfg: &Config, file: &Path, until: Option<&str>) -> Result<(u64, u
     if cfg.cluster.is_some() {
         return Err(
             "restoring into a cluster is not supported yet: restore into a single server \
-             (remove [cluster]); see \"Where we are now\" in the docs"
+             (remove [cluster]), then start a new cluster from it with --seed-from \
+             (Kubernetes: cluster.seedFrom); see \"Replication\" in the docs"
                 .into(),
         );
     }
@@ -289,12 +290,18 @@ mod tests {
     }
 }
 
+const COMPACT_IN_CLUSTER: &str = "compact is not available on a cluster member: members must keep \
+    identical logs, and a compacted store can't seed a new cluster. To roll a cluster back, restore \
+    a backup into a single server and start a new cluster from it with --seed-from (see \
+    \"Replication\" in the docs); cluster compaction is planned for 0.6.0";
+
 /// Remove history before a point (`talaan compact`). Irreversible: take a backup first.
 /// `before` is a sequence number, or an RFC 3339 time (history at or before it goes).
 pub fn compact(cfg: &Config, before: &str) -> Result<(u64, u64), String> {
     if cfg.cluster.is_some() {
-        // Members must hold identical logs; compacting one alone would break that.
-        return Err("compact is not available for a cluster member yet".into());
+        // Members must hold identical logs; compacting one alone would break that, and a
+        // compacted store can no longer seed a cluster (seeding needs a gapless log).
+        return Err(COMPACT_IN_CLUSTER.into());
     }
     let store =
         crate::server::open_store(cfg).map_err(|e| format!("{e} (stop the server first)"))?;
@@ -377,6 +384,25 @@ pub async fn check_login(url: &str, auth: &Auth) -> Result<(), String> {
 
 #[cfg(test)]
 mod login_tests {
+
+    #[test]
+    fn compact_and_restore_refuse_a_cluster_member_and_name_the_way_out() {
+        let c = crate::config::Config {
+            cluster: Some(toml::from_str("id = 1").unwrap()),
+            ..Default::default()
+        };
+        let e = super::compact(&c, "1").unwrap_err();
+        assert!(
+            e.contains("cluster member") && e.contains("--seed-from"),
+            "{e}"
+        );
+        let e = super::restore(&c, std::path::Path::new("/nonexistent"), None).unwrap_err();
+        assert!(
+            e.contains("single server") && e.contains("--seed-from"),
+            "{e}"
+        );
+    }
+
     use super::*;
 
     #[test]
