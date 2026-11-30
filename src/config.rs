@@ -96,6 +96,11 @@ pub struct ClusterConfig {
     /// to `raft_listen` (`talaan cluster move`); turn it off afterwards.
     #[serde(default)]
     pub raft_on_http_port: bool,
+    /// Keep Raft on the plain-HTTP port (the 0.4 layout) of a cluster that already runs it.
+    /// Without it, a cluster with neither `raft_listen` nor `http.tls_cert` refuses to start:
+    /// Raft and forwarded writes carry password hashes, passwords and the cluster secret.
+    #[serde(default)]
+    pub legacy_raft_on_http_port: bool,
     /// id -> how to reach that member: the founding members (not needed with `join`).
     #[serde(default)]
     pub members: std::collections::BTreeMap<String, ClusterMember>,
@@ -326,6 +331,9 @@ pub struct WebUiConfig {
     pub session_secret_file: Option<PathBuf>,
     /// Mark cookies Secure (HTTPS only). Default: on when this server serves HTTPS.
     pub secure_cookie: Option<bool>,
+    /// The key read from `session_secret_file` by `resolve` (at least 32 bytes).
+    #[serde(skip)]
+    pub session_secret: Option<Vec<u8>>,
 }
 
 /// `[mcp]`: the MCP server (module `mcp`) at `/mcp`.
@@ -601,6 +609,19 @@ impl Config {
         if let Some(p) = &self.api_token_file {
             self.api_token = Some(read_secret(p)?);
         }
+        if let Some(p) = &self.web.session_secret_file {
+            // It signs session cookies: a short or empty key lets anyone forge an admin session.
+            let s = read_secret(p)?;
+            let s = s.trim();
+            if s.len() < 32 {
+                return Err(format!(
+                    "web.session_secret_file {}: at least 32 characters are required (it signs \
+                     login sessions; e.g. `openssl rand -base64 48`)",
+                    p.display()
+                ));
+            }
+            self.web.session_secret = Some(s.as_bytes().to_vec());
+        }
         match &self.admin_password {
             Some(p) if p.len() >= 12 => {}
             _ => {
@@ -813,6 +834,26 @@ impl Config {
                         .into(),
                 );
             }
+            if c.raft_listen.is_none()
+                && self.http.tls_cert.is_none()
+                && !c.legacy_raft_on_http_port
+            {
+                return Err(
+                    "[cluster] needs Raft on its own port: set cluster.raft_listen (e.g. \
+                     \"0.0.0.0:7946\") with cluster.raft_tls_cert/raft_tls_key, or \
+                     cluster.insecure_raft = true for local tests only. Without it, Raft (password \
+                     hashes, forwarded passwords, the cluster secret) goes in plain HTTP on the HTTP \
+                     port. A cluster that already runs that way: set \
+                     cluster.legacy_raft_on_http_port = true, then move (docs: \"Moving a running \
+                     0.4 cluster\")"
+                        .into(),
+                );
+            }
+            if c.legacy_raft_on_http_port && c.raft_listen.is_some() {
+                return Err("cluster.legacy_raft_on_http_port is for clusters without \
+                            cluster.raft_listen; while moving, use cluster.raft_on_http_port"
+                    .into());
+            }
             // Each founding member's raft_url must match how that port speaks: the Raft port is
             // https:// unless insecure_raft; the HTTP port is https:// once http.tls_cert is set
             // (whatever raft_listen says), and serves Raft only without raft_listen or while moving.
@@ -1011,6 +1052,7 @@ mod tests {
                 insecure_raft: false,
                 forward_writes: true,
                 raft_on_http_port: false,
+                legacy_raft_on_http_port: true,
                 members: [2, 3, 7]
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
@@ -1071,6 +1113,38 @@ mod tests {
     }
 
     #[test]
+    fn web_session_secret_needs_32_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |content: &str| {
+            let f = dir.path().join("web.key");
+            std::fs::write(&f, content).unwrap();
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                ..Config::default()
+            };
+            c.web.session_secret_file = Some(f);
+            c.resolve().map(|_| c.web.session_secret.unwrap())
+        };
+        // Empty, whitespace-only and short keys would let anyone forge a session cookie.
+        for weak in [
+            "",
+            "\n",
+            "   \n",
+            &"k".repeat(31),
+            &format!("  {}  \n", "k".repeat(31)),
+        ] {
+            let e = with(weak).unwrap_err();
+            assert!(e.contains("at least 32 characters"), "{weak:?}: {e}");
+        }
+        // Trimmed, so a trailing newline from `echo` or an editor doesn't change the key.
+        assert_eq!(
+            with(&format!("{}\n", "k".repeat(32))).unwrap(),
+            "k".repeat(32).as_bytes()
+        );
+        assert_eq!(with(&"k".repeat(64)).unwrap().len(), 64);
+    }
+
+    #[test]
     fn raft_listen_tls_and_https_in_a_cluster() {
         if !cfg!(feature = "raft") {
             return;
@@ -1083,6 +1157,7 @@ mod tests {
             http_tls: bool,
             raft_cert: bool,
             insecure: bool,
+            legacy: bool,
             raft_url: &'a str,
         }
         let cfg = |s: S| {
@@ -1118,6 +1193,7 @@ mod tests {
                 insecure_raft: s.insecure,
                 forward_writes: true,
                 raft_on_http_port: s.on_http,
+                legacy_raft_on_http_port: s.legacy,
                 members: [1, 2, 3]
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
@@ -1133,6 +1209,7 @@ mod tests {
             http_tls: true,
             raft_cert: false,
             insecure: false,
+            legacy: false,
             raft_url: "https://t-{n}:7946",
         };
         // The 0.5 target: HTTPS, Raft over TLS on its own port with the same certificate.
@@ -1151,13 +1228,26 @@ mod tests {
             raft_url: "http://t-{n}:8080",
             ..tls
         });
-        // 0.4 style: Raft on the plain HTTP port; or over HTTPS on it.
-        ok(S {
+        // 0.4 style: Raft on the plain HTTP port only with the legacy flag (0.5.1); over HTTPS
+        // on it, no flag needed.
+        let plain = S {
             raft_listen: None,
             http_tls: false,
             raft_url: "http://t-{n}:8080",
             ..tls
+        };
+        assert!(err(plain).contains("legacy_raft_on_http_port = true"));
+        ok(S {
+            legacy: true,
+            ..plain
         });
+        assert!(
+            err(S {
+                legacy: true,
+                ..tls
+            })
+            .contains("is for clusters without")
+        );
         ok(S {
             raft_listen: None,
             raft_url: "https://t-{n}:8080",

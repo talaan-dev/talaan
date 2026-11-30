@@ -491,10 +491,9 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         }
         #[cfg(feature = "web")]
         if cfg.active("web") {
-            let session_secret = match &cfg.web.session_secret_file {
-                Some(p) => {
-                    Some(std::fs::read(p).map_err(|e| format!("web.session_secret_file: {e}"))?)
-                }
+            // Read and checked (at least 32 characters) by Config::resolve.
+            let session_secret = match &cfg.web.session_secret {
+                Some(k) => Some(k.clone()),
                 None => {
                     tracing::warn!(
                         "web: no session_secret_file; sessions end when this server restarts"

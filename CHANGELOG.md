@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (0.5.1)
+
+### Security
+- `[web] session_secret_file` must hold at least 32 characters (trimmed); the server refuses to start otherwise.
+  It signs login sessions, and an empty or short key let anyone forge one, an administrator's included (found by
+  Patrick). A trailing newline no longer counts as part of the key, so sessions signed before the upgrade end once.
+- A `[cluster]` with neither `raft_listen` nor `http.tls_cert` refuses to start: Raft and forwarded writes would
+  carry password hashes, passwords and the cluster secret in plain HTTP (found by Patrick). A cluster that already
+  runs that way sets `cluster.legacy_raft_on_http_port = true` until it moves to `raft_listen`.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added
