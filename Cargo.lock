@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "axum",
  "clap",
@@ -2537,9 +2537,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-raft"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6e5b9ee9ea7fa7223f2dd0402922f83fa851781dd74a584c3dce8678bfed38d"
+checksum = "98d35fe06a8cc48edc6020a96e9147b50c4b1f5925483ee8d972fd6884e6d665"
 dependencies = [
  "axum",
  "futures-util",
