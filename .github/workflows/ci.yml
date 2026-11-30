@@ -59,7 +59,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: "1.99"           # = RUST_IMAGE in the Dockerfile
+      # No build cache for a v* tag: a release image is signed, so it compiles from scratch and cannot
+      # pick up a poisoned cache entry from an earlier run (Patrick MEDIUM-35).
       - uses: Swatinem/rust-cache@v2
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         with:
           key: image-${{ matrix.platform }}
       - name: Build (the Dockerfile's FEATURES)
@@ -148,6 +151,7 @@ jobs:
           provenance: mode=max  # SLSA provenance attestation
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          no-cache: ${{ startsWith(github.ref, 'refs/tags/') }}   # tags: no reused layers either (MEDIUM-35)
       - if: github.event_name == 'push'
         uses: sigstore/cosign-installer@v3
       - name: Sign the image (Sigstore keyless)
