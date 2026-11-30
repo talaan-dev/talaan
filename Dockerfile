@@ -5,7 +5,7 @@ ARG RUST_IMAGE=docker.io/library/rust:1.99-slim-trixie
 ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot
 
 FROM ${RUST_IMAGE} AS build
-ARG FEATURES="ldaps,api,scim,metrics,webhooks,otlp,replica,gateway,raft"
+ARG FEATURES="ldaps,api,scim,metrics,webhooks,otlp,replica,gateway,raft,web,mcp,legacy-hashes"
 ARG TARGETPLATFORM
 WORKDIR /src
 COPY . .
