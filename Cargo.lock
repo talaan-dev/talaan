@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "axum",
  "clap",
@@ -2428,7 +2428,8 @@ dependencies = [
 [[package]]
 name = "talaan-api"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-api?tag=v0.4.0#f12eb74f5f970b613e948a0b17e42fd430ed52ee"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e32791b2e505e26073d46d219a9803121b76cb3d8c4d15aa25364cad4303919"
 dependencies = [
  "axum",
  "serde_json",
@@ -2439,8 +2440,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.4.0#de9fa2609e04533f474c9c063a55f445860eac97"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7aa44fe18b71a9e7f78458ebfd331727769008e189b301d3121b696f2a906691"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2458,7 +2460,8 @@ dependencies = [
 [[package]]
 name = "talaan-gateway"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-gateway?tag=v0.4.0#0a4c53a90a1a872286f870f64a4ad51201cced87"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5644aa15e3d6b698d441b807a180d0e56373d27a855ca49906d42e91facdff7"
 dependencies = [
  "axum",
  "sha2 0.11.2",
@@ -2470,7 +2473,8 @@ dependencies = [
 [[package]]
 name = "talaan-ldap"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-ldap?tag=v0.4.0#a06ca60fb1b71de6b40ca5655666dd5f00c1daae"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e1c3c24be05ccf073d80fbf4bc082b3193eeedad49f1183a5b84259903a277b"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -2487,7 +2491,8 @@ dependencies = [
 [[package]]
 name = "talaan-mcp"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-mcp?tag=v0.4.0#ac5a7b1365cbe2ffcae3d8eec16ba7759945678f"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d0f118d159adfd749d45f2a9ef05f505d0f3c8812a59690cfa3c43163dd5a35"
 dependencies = [
  "axum",
  "serde_json",
@@ -2498,7 +2503,8 @@ dependencies = [
 [[package]]
 name = "talaan-metrics"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-metrics?tag=v0.4.0#acaaceaaa5acfc7b6eaf37137ccfa4cfeed7176e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a55f82f8e9c220437101ee9e9214eb6950d0d716b4b3f521ea92273926083c4f"
 dependencies = [
  "prometheus-client",
  "talaan-core",
@@ -2507,7 +2513,8 @@ dependencies = [
 [[package]]
 name = "talaan-otel"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-otel?tag=v0.4.0#c9f3b224f153ec4658402387b331efbae9b94274"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "613c31b5dab1a144dd56de76ff833c18ba240e50d1869034243aaafd7e3b9bc8"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2520,7 +2527,8 @@ dependencies = [
 [[package]]
 name = "talaan-proxy"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-proxy?tag=v0.4.0#ae7b5103b07144f65184ed03b37eeda568a3528b"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a1da73b912094e3d851cedadf31719b990a7371635b411ecc6c3eda138b2d5a"
 dependencies = [
  "axum",
  "tokio",
@@ -2530,7 +2538,8 @@ dependencies = [
 [[package]]
 name = "talaan-raft"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-raft?tag=v0.4.0#a71f5ad762cfa3a5dae263cd389f4f2a96f40e0e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f6e5b9ee9ea7fa7223f2dd0402922f83fa851781dd74a584c3dce8678bfed38d"
 dependencies = [
  "axum",
  "futures-util",
@@ -2547,7 +2556,8 @@ dependencies = [
 [[package]]
 name = "talaan-replica"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-replica?tag=v0.4.0#6f8133fb7748e18b4cbf43ef31f780f36c97e41e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8003ea939bd9ff3461f6b334cc678599115db0324bb20a59aaaa6a91c9f97816"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -2559,7 +2569,8 @@ dependencies = [
 [[package]]
 name = "talaan-scim"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-scim?tag=v0.4.0#5562793864890e7dd81fdf92493210fdb8dae8d1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d87dd863230443e229c57d2864346adb5540f3b0ca7bccf3adb5a471535b9235"
 dependencies = [
  "axum",
  "serde_json",
@@ -2571,7 +2582,8 @@ dependencies = [
 [[package]]
 name = "talaan-store-redb"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-store-redb?tag=v0.4.0#57a700de93e3fbdd69d4bd596a1c9079eee54c51"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6958d0d93c1dca94d0e057dd07f081d21553676d8edab99d337eb2155af28f1e"
 dependencies = [
  "redb",
  "serde",
@@ -2582,7 +2594,8 @@ dependencies = [
 [[package]]
 name = "talaan-web"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-web?tag=v0.4.0#c5beccc7d8166c52f784dfe790f021ba15a02ccc"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "978d680d2953995b3b899fca75acf5dc31a9c6a5546e62abde308b44384c592e"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -2597,7 +2610,8 @@ dependencies = [
 [[package]]
 name = "talaan-webhook"
 version = "0.4.0"
-source = "git+https://github.com/talaan-dev/talaan-webhook?tag=v0.4.0#03035980dc4a19f577536d7090be5dc3f1693df8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e049e88e115d745db637473a3389a6b8cbbc8e501dcf6f2a62b8c5d8bfaaf916"
 dependencies = [
  "hex",
  "hmac",

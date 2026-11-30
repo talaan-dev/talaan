@@ -48,3 +48,7 @@ in by git tag (see Cargo.toml). Local clones live in ~/talaan-dev/<repo>. Plan: 
   only the full build: 0.3.1 shipped a `let` that lost its `#[cfg(feature = "raft")]` when a line was inserted
   between the attribute and the statement, and only the minimal build caught it. Insert new lines ABOVE an
   existing `#[cfg]`, never between it and its item.
+- Since 0.4.1 the binary takes its talaan-* dependencies from crates.io (version only), so a
+  patch release of one crate reaches the binary without re-tagging every crate (Cargo refuses a
+  [patch] that points to the same git URL). For cross-repo dev, add [patch.crates-io] entries
+  pointing at the local paths in ~/talaan-dev/.cargo/config.toml.
