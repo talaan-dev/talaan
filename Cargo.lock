@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "axum",
  "clap",
@@ -2504,9 +2504,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-metrics"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a55f82f8e9c220437101ee9e9214eb6950d0d716b4b3f521ea92273926083c4f"
+checksum = "8e9eca0a31fad0d05c69b7f0709045bfb3c66e8b8a0bf15d778e19a0b18d05b5"
 dependencies = [
  "prometheus-client",
  "talaan-core",
@@ -2595,9 +2595,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-web"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "978d680d2953995b3b899fca75acf5dc31a9c6a5546e62abde308b44384c592e"
+checksum = "8062cf800cde8ae74805f5a015498333bfc7d93cce9157152e625ed95144bf63"
 dependencies = [
  "axum",
  "base64 0.23.1",
