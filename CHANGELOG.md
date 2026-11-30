@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (0.4.3)
+
+### Fixed
+- **Safety:** a cluster founder that lost its volume and could reach none of the other members (a partition, or
+  they were down) still formed the cluster on its own: the check skipped members it could not reach. A founder
+  with new Raft state now forms only when a **majority** of the members, counting itself, answer that there is
+  no cluster yet (a running cluster always keeps a majority that holds its state). Any member in a cluster still
+  means "lost its data, refuse". With too few answers it waits up to 20 s, then exits with the reason, and the
+  restart asks again. A single server, and a fresh install whose pods start together, form as before (by Carl).
+
 ## [0.4.2] - 2026-11-30
 
 ### Fixed

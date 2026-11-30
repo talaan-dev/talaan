@@ -260,8 +260,14 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     if let (Some((_, id, _)), Some(c)) = (&cluster, &cfg.cluster) {
         let members = cluster_members(c);
         if raft_was_new && founder {
-            refuse_if_cluster_exists(&members, *id, c.secret.as_deref().unwrap_or_default())
-                .await?;
+            refuse_if_cluster_exists(
+                &members,
+                *id,
+                c.secret.as_deref().unwrap_or_default(),
+                // Under the liveness probe's ~30 s: HTTP is not served while this waits.
+                std::time::Duration::from_secs(20),
+            )
+            .await?;
         }
         // A pod mapped by ordinal_ids on an empty volume replaces a member of a running cluster.
         if raft_was_new && c.replacement {
@@ -696,50 +702,147 @@ fn cluster_members(
         .collect()
 }
 
+/// What a peer said when a founder with new Raft state asked for its cluster status.
+#[cfg(feature = "raft")]
+#[derive(Debug, Clone, PartialEq)]
+enum PeerAnswer {
+    /// Not reachable (it may be starting too, or cut off).
+    Unreachable,
+    /// Reachable, and in no cluster yet.
+    NoCluster,
+    /// Reachable, and already in a cluster.
+    InCluster,
+}
+
+/// Whether a founder whose Raft state is new may form the cluster.
+#[cfg(feature = "raft")]
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Form,
+    /// Ask again: only this many members (counting itself) said "no cluster" so far.
+    Wait(usize),
+    /// A cluster exists: this founder lost its data.
+    Refuse,
+}
+
+/// A founder with new Raft state cannot tell a fresh install from its own lost volume: both
+/// are empty. Only the peers can. So it forms only when a MAJORITY of the members (counting
+/// itself) positively say "no cluster": a running cluster keeps a majority that holds its
+/// state, so it cannot also have a majority answering "no cluster". Any peer in a cluster
+/// means this founder lost its data. Too few answers (peers starting, or a partition): wait.
+#[cfg(feature = "raft")]
+fn founder_verdict(answers: &[PeerAnswer], members: usize) -> Verdict {
+    if answers.contains(&PeerAnswer::InCluster) {
+        return Verdict::Refuse;
+    }
+    let no_cluster = 1 + answers
+        .iter()
+        .filter(|a| **a == PeerAnswer::NoCluster)
+        .count();
+    if no_cluster * 2 > members {
+        Verdict::Form
+    } else {
+        Verdict::Wait(no_cluster)
+    }
+}
+
 /// A founder whose Raft state is new must not form a cluster that already exists: that means it
-/// lost its data, and with its old id it could vote twice in one term (split brain).
+/// lost its data, and with its old id it could vote twice in one term (split brain). It forms
+/// only once a majority of the members report no cluster ([`founder_verdict`]); it asks for up
+/// to `patience`, then gives up so the restart asks again (and the reason is in the log).
 #[cfg(feature = "raft")]
 async fn refuse_if_cluster_exists(
     members: &std::collections::BTreeMap<u64, talaan_raft::Member>,
     id: u64,
     secret: &str,
+    patience: std::time::Duration,
 ) -> Result<(), String> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3))
         .build()
         .map_err(|e| e.to_string())?;
-    for (peer, m) in members.iter().filter(|(p, _)| **p != id) {
-        let url = format!("{}/raft/status", m.raft_url.trim_end_matches('/'));
-        // Only a peer we cannot reach at all is unknown (it may be starting too). Any answer
-        // must be a status we can read, or we cannot tell a fresh install from a lost founder.
-        let r = match client.get(&url).bearer_auth(secret).send().await {
-            Ok(r) => r,
-            Err(e) if e.is_connect() || e.is_timeout() => continue,
-            Err(e) => return Err(format!("asking member {peer} for its cluster status: {e}")),
-        };
-        let status = r.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(format!(
-                "member {peer} refused the cluster secret: every member needs the same cluster.secret"
-            ));
+    let deadline = std::time::Instant::now() + patience;
+    loop {
+        // All peers at once, each capped at the time left: in a real partition requests time
+        // out rather than fail fast, and one after another they would outlast the deadline.
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let each = left.clamp(
+            std::time::Duration::from_millis(500),
+            std::time::Duration::from_secs(3),
+        );
+        let mut asks = tokio::task::JoinSet::new();
+        for (peer, m) in members.iter().filter(|(p, _)| **p != id) {
+            let (client, peer, secret) = (client.clone(), *peer, secret.to_string());
+            let url = format!("{}/raft/status", m.raft_url.trim_end_matches('/'));
+            asks.spawn(async move { ask_peer(&client, &url, peer, &secret, each).await });
         }
-        let st = match r.json::<talaan_raft::Status>().await {
-            Ok(st) if status.is_success() => st,
-            _ => {
+        let mut answers = Vec::new();
+        while let Some(a) = asks.join_next().await {
+            answers.push(a.map_err(|e| e.to_string())??);
+        }
+        match founder_verdict(&answers, members.len()) {
+            Verdict::Form => return Ok(()),
+            Verdict::Refuse => {
+                return Err(
+                    "another member already belongs to a cluster, but this member's Raft state \
+                     is new: it lost its data. Give it a new id and add it with `talaan cluster add`"
+                        .into(),
+                );
+            }
+            Verdict::Wait(n) if std::time::Instant::now() >= deadline => {
                 return Err(format!(
-                    "member {peer} answered {status} to /raft/status; refusing to form a cluster \
-                     without knowing whether one exists"
+                    "this member's Raft state is new and only {n} of {} members answered that \
+                     there is no cluster yet: not forming one without a majority (a lost founder \
+                     cut off from the others must not start a second cluster). Restarting asks again.",
+                    members.len()
                 ));
             }
-        };
-        if !st.voters.is_empty() {
-            return Err(format!(
-                "member {peer} already belongs to a cluster, but this member's Raft state is \
-                 new: it lost its data. Give it a new id and add it with `talaan cluster add`"
-            ));
+            Verdict::Wait(_) => {
+                tracing::info!("waiting for a majority of the members to answer before forming");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
         }
     }
-    Ok(())
+}
+
+/// One peer's answer to a founder's question "is there a cluster?".
+#[cfg(feature = "raft")]
+async fn ask_peer(
+    client: &reqwest::Client,
+    url: &str,
+    peer: u64,
+    secret: &str,
+    timeout: std::time::Duration,
+) -> Result<PeerAnswer, String> {
+    let r = match client
+        .get(url)
+        .bearer_auth(secret)
+        .timeout(timeout)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) if e.is_connect() || e.is_timeout() => return Ok(PeerAnswer::Unreachable),
+        Err(e) => return Err(format!("asking member {peer} for its cluster status: {e}")),
+    };
+    let status = r.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(format!(
+            "member {peer} refused the cluster secret: every member needs the same cluster.secret"
+        ));
+    }
+    // Any answer must be a status we can read, or we cannot tell a fresh install from a lost
+    // founder.
+    match r.json::<talaan_raft::Status>().await {
+        Ok(st) if status.is_success() => Ok(if st.voters.is_empty() {
+            PeerAnswer::NoCluster
+        } else {
+            PeerAnswer::InCluster
+        }),
+        _ => Err(format!(
+            "member {peer} answered {status} to /raft/status; refusing to form a cluster without \
+             knowing whether one exists"
+        )),
+    }
 }
 
 /// A pod mapped by `ordinal_ids` on an empty volume replaces a member of a RUNNING cluster
@@ -859,5 +962,86 @@ impl axum::serve::Listener for TlsListener {
             .as_ref()
             .map(|a| *a)
             .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
+    }
+}
+
+#[cfg(all(test, feature = "raft"))]
+mod founder_tests {
+    use super::{PeerAnswer::*, Verdict, founder_verdict};
+
+    #[test]
+    fn a_new_founder_forms_only_with_a_majority_saying_no_cluster() {
+        // A single server is its own majority.
+        assert_eq!(founder_verdict(&[], 1), Verdict::Form);
+        // Fresh install, peers up: form.
+        assert_eq!(founder_verdict(&[NoCluster, NoCluster], 3), Verdict::Form);
+        assert_eq!(
+            founder_verdict(&[NoCluster, Unreachable], 3),
+            Verdict::Form,
+            "2 of 3"
+        );
+        // Nobody answered: a fresh install still starting, or a lost founder cut off. Wait.
+        assert_eq!(
+            founder_verdict(&[Unreachable, Unreachable], 3),
+            Verdict::Wait(1)
+        );
+        assert_eq!(founder_verdict(&[Unreachable], 2), Verdict::Wait(1));
+        // 5 members: itself and one peer are not a majority.
+        assert_eq!(
+            founder_verdict(&[NoCluster, Unreachable, Unreachable, Unreachable], 5),
+            Verdict::Wait(2)
+        );
+        assert_eq!(
+            founder_verdict(&[NoCluster, NoCluster, Unreachable, Unreachable], 5),
+            Verdict::Form
+        );
+        // Any peer in a cluster: this founder lost its data.
+        assert_eq!(
+            founder_verdict(&[InCluster, Unreachable], 3),
+            Verdict::Refuse
+        );
+        assert_eq!(founder_verdict(&[NoCluster, InCluster], 3), Verdict::Refuse);
+    }
+
+    #[tokio::test]
+    async fn no_answers_means_no_cluster_is_formed() {
+        let m = |port: u16| talaan_raft::Member {
+            raft_url: format!("http://127.0.0.1:{port}"),
+            ldap_url: "ldap://x:389".into(),
+            api_url: format!("http://127.0.0.1:{port}"),
+        };
+        // Ports nothing listens on: connection refused at once.
+        let members = std::collections::BTreeMap::from([(1, m(1)), (2, m(9)), (3, m(19))]);
+        let e = super::refuse_if_cluster_exists(&members, 1, "s", std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(e.contains("only 1 of 3 members"), "{e}");
+        // A real partition: peers that take the connection but never answer (requests time out
+        // instead of failing fast). Six of them are asked at once, so a round stays short.
+        let mut silent = Vec::new();
+        let mut seven = std::collections::BTreeMap::from([(1, m(1))]);
+        for id in 2..=7 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            seven.insert(id, m(l.local_addr().unwrap().port()));
+            silent.push(l); // kept open, never accepted: the kernel completes the handshake
+        }
+        let t = std::time::Instant::now();
+        let e = super::refuse_if_cluster_exists(&seven, 1, "s", std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(e.contains("only 1 of 7 members"), "{e}");
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "peers asked one after another: {:?}",
+            t.elapsed()
+        );
+        drop(silent);
+        let alone = std::collections::BTreeMap::from([(1, m(1))]);
+        assert!(
+            super::refuse_if_cluster_exists(&alone, 1, "s", std::time::Duration::ZERO)
+                .await
+                .is_ok(),
+            "a single server forms"
+        );
     }
 }
