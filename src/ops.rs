@@ -408,13 +408,14 @@ mod login_tests {
 pub async fn cluster_call(
     base: &str,
     secret: &str,
+    ca: Option<&[u8]>,
     method: reqwest::Method,
     path: &str,
     body: Option<serde_json::Value>,
 ) -> Result<talaan_raft::Status, String> {
     use talaan_raft::MemberError;
     // Adding a member waits while it copies the directory.
-    let client = reqwest::Client::builder()
+    let client = talaan_raft::client_builder(ca)?
         .timeout(std::time::Duration::from_secs(600))
         .build()
         .map_err(|e| e.to_string())?;

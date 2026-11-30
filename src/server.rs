@@ -11,6 +11,8 @@ pub struct Running {
     pub ldap_addr: SocketAddr,
     pub ldaps_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
+    /// `[cluster] raft_listen`, when set.
+    pub raft_addr: Option<SocketAddr>,
     pub directory: Arc<Directory>,
 }
 
@@ -240,6 +242,19 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             )));
     }
     let dir = Arc::new(dir);
+    // The CA members' Raft certificates must chain to (None: the public web roots).
+    #[cfg(feature = "raft")]
+    let raft_ca: Option<Vec<u8>> = match cfg.cluster.as_ref().and_then(|c| c.raft_ca_file.as_ref())
+    {
+        Some(f) => Some(
+            std::fs::read(f).map_err(|e| format!("cluster.raft_ca_file {}: {e}", f.display()))?,
+        ),
+        None => None,
+    };
+    #[cfg(feature = "raft")]
+    if let (Some((_, id, _)), Some(c)) = (&cluster, &cfg.cluster) {
+        check_raft_security(cfg, c, *id)?;
+    }
     // "New" = no vote and no log yet (talaan-raft), so even a crash between opening the store and
     // forming keeps the founder check. Must run before Cluster::start opens raft.redb.
     #[cfg(feature = "raft")]
@@ -264,6 +279,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 &members,
                 *id,
                 c.secret.as_deref().unwrap_or_default(),
+                raft_ca.as_deref(),
                 // Under the liveness probe's ~30 s: HTTP is not served while this waits.
                 std::time::Duration::from_secs(20),
             )
@@ -271,8 +287,13 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         }
         // A pod mapped by ordinal_ids on an empty volume replaces a member of a running cluster.
         if raft_was_new && c.replacement {
-            refuse_unless_cluster_exists(&members, *id, c.secret.as_deref().unwrap_or_default())
-                .await?;
+            refuse_unless_cluster_exists(
+                &members,
+                *id,
+                c.secret.as_deref().unwrap_or_default(),
+                raft_ca.as_deref(),
+            )
+            .await?;
         }
     }
     #[cfg(feature = "raft")]
@@ -281,7 +302,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             cl.start(
                 dir.clone(),
                 &cfg.data_dir,
-                talaan_raft::http::HttpNetwork::new(secret.clone()),
+                talaan_raft::http::HttpNetwork::with_ca(secret.clone(), raft_ca.as_deref())?,
             )
             .await?,
         ),
@@ -544,19 +565,42 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     #[cfg(not(feature = "http"))]
     let http_addr = None;
 
-    // Raft on its own listener: plain HTTP for the members only, no PROXY, TLS or rate limits.
+    // Raft on its own listener, for the members only: TLS (unless insecure_raft), no PROXY
+    // protocol, no rate limits. Detached like the HTTP and LDAP listeners: it lives as long as
+    // the process (tests use a free port per server).
     #[cfg(feature = "raft")]
-    if let (Some(r), Some((_, _, secret)), Some(c)) = (&raft, &cluster, &cfg.cluster)
-        && let Some(l) = &c.raft_listen
-    {
-        let listener = bind(l).await?;
-        let addr = listener.local_addr().map_err(|e| e.to_string())?;
-        spawn_http(
-            listener,
-            talaan_raft::http::router(r.clone(), secret.clone()),
-        );
-        tracing::info!(raft_addr = %addr, on_http_port_too = c.raft_on_http_port, "raft listening");
-    }
+    let raft_addr = match (&raft, &cluster, &cfg.cluster) {
+        (Some(r), Some((_, _, secret)), Some(c)) if c.raft_listen.is_some() => {
+            let l = c.raft_listen.as_deref().unwrap_or_default();
+            let listener = bind(l).await?;
+            let addr = listener.local_addr().map_err(|e| e.to_string())?;
+            let app = talaan_raft::http::router(r.clone(), secret.clone());
+            match raft_cert(cfg, c) {
+                #[cfg(feature = "ldaps")]
+                Some((cert, key)) => {
+                    let acc = talaan_ldap::tls_acceptor(cert, key, None)?;
+                    // Members only: a small cap on handshakes in flight.
+                    let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+                    spawn_http(TlsListener::new(listener, acc, limit), app);
+                }
+                #[cfg(not(feature = "ldaps"))]
+                Some(_) => {
+                    return Err("Raft over TLS needs a build with the `ldaps` feature".into());
+                }
+                None => spawn_http(listener, app),
+            }
+            tracing::info!(
+                raft_addr = %addr,
+                tls = !c.insecure_raft,
+                on_http_port_too = c.raft_on_http_port,
+                "raft listening"
+            );
+            Some(addr)
+        }
+        _ => None,
+    };
+    #[cfg(not(feature = "raft"))]
+    let raft_addr = None;
 
     #[cfg(feature = "raft")]
     if let (Some((cl, id, _)), Some(raft), Some(c)) = (cluster, raft, &cfg.cluster) {
@@ -585,8 +629,113 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         ldap_addr,
         ldaps_addr,
         http_addr,
+        raft_addr,
         directory: dir,
     })
+}
+
+/// The certificate `raft_listen` serves: its own, else the HTTPS one; None with insecure_raft.
+#[cfg(feature = "raft")]
+fn raft_cert<'a>(
+    cfg: &'a Config,
+    c: &'a crate::config::ClusterConfig,
+) -> Option<(&'a std::path::Path, &'a std::path::Path)> {
+    if c.insecure_raft {
+        return None;
+    }
+    match (&c.raft_tls_cert, &c.raft_tls_key) {
+        (Some(cert), Some(key)) => Some((cert, key)),
+        _ => cfg
+            .http
+            .tls_cert
+            .as_deref()
+            .zip(cfg.http.tls_key.as_deref()),
+    }
+}
+
+/// Warn about plain Raft, and refuse a certificate that doesn't name this member's own Raft
+/// host: peers would fail every handshake, which looks like a network problem, not a cert one.
+#[cfg(feature = "raft")]
+fn check_raft_security(
+    cfg: &Config,
+    c: &crate::config::ClusterConfig,
+    id: u64,
+) -> Result<(), String> {
+    if c.raft_listen.is_some() && c.insecure_raft {
+        tracing::warn!(
+            "cluster.insecure_raft: Raft (directory data, password hashes, the cluster secret) \
+             crosses the network in plain text. For local tests only"
+        );
+    }
+    let Some(me) = c.members.get(&id.to_string()) else {
+        return Ok(()); // a member added later (join): its address is in the cluster, not here
+    };
+    let (https, port) = crate::config::url_scheme_port(&me.raft_url);
+    if !https {
+        if c.raft_listen.is_none() {
+            tracing::warn!(
+                raft_url = %me.raft_url,
+                "Raft between members is plain HTTP on the HTTP port (directory data, password \
+                 hashes, the cluster secret): move it to cluster.raft_listen with TLS"
+            );
+        }
+        return Ok(());
+    }
+    let raft_port = c
+        .raft_listen
+        .as_deref()
+        .and_then(|l| l.parse::<SocketAddr>().ok())
+        .map(|a| a.port());
+    let cert = if port.is_some() && port == raft_port {
+        raft_cert(cfg, c).map(|(cert, _)| cert)
+    } else {
+        cfg.http.tls_cert.as_deref()
+    };
+    let Some(cert) = cert else {
+        return Ok(());
+    };
+    #[cfg(feature = "ldaps")]
+    {
+        let host = host_of(&me.raft_url);
+        if !cert_names(cert, host)? {
+            return Err(format!(
+                "cluster: the certificate {} does not name this member's Raft host {host} \
+                 (cluster.members.{id}.raft_url = {}), so every peer would fail the TLS handshake. \
+                 Add it to the certificate's DNS names, e.g. cert-manager \
+                 `dnsNames: [\"*.<release>-headless.<namespace>.svc\"]`",
+                cert.display(),
+                me.raft_url
+            ));
+        }
+    }
+    let _ = cert;
+    Ok(())
+}
+
+/// The host of an http(s) URL, without brackets around an IPv6 address.
+#[cfg(feature = "raft")]
+fn host_of(u: &str) -> &str {
+    let rest = u.split_once("://").map_or(u, |(_, r)| r);
+    let hostport = rest.split(['/', '?']).next().unwrap_or_default();
+    if let Some(v6) = hostport.strip_prefix('[') {
+        return v6.split(']').next().unwrap_or_default();
+    }
+    hostport.rsplit_once(':').map_or(hostport, |(h, _)| h)
+}
+
+/// Whether the first certificate in a PEM file is valid for `host` (DNS name or IP).
+#[cfg(all(feature = "raft", feature = "ldaps"))]
+fn cert_names(cert: &std::path::Path, host: &str) -> Result<bool, String> {
+    use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
+    let der = CertificateDer::pem_file_iter(cert)
+        .map_err(|e| format!("{}: {e}", cert.display()))?
+        .next()
+        .ok_or_else(|| format!("{}: no certificate in it", cert.display()))?
+        .map_err(|e| format!("{}: {e}", cert.display()))?;
+    let ee =
+        webpki::EndEntityCert::try_from(&der).map_err(|e| format!("{}: {e}", cert.display()))?;
+    let name = ServerName::try_from(host).map_err(|e| format!("raft_url host {host:?}: {e}"))?;
+    Ok(ee.verify_is_valid_for_subject_name(&name).is_ok())
 }
 
 #[cfg(feature = "replica")]
@@ -772,9 +921,10 @@ async fn refuse_if_cluster_exists(
     members: &std::collections::BTreeMap<u64, talaan_raft::Member>,
     id: u64,
     secret: &str,
+    ca: Option<&[u8]>,
     patience: std::time::Duration,
 ) -> Result<(), String> {
-    let client = reqwest::Client::builder()
+    let client = talaan_raft::client_builder(ca)?
         .build()
         .map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + patience;
@@ -878,8 +1028,9 @@ async fn refuse_unless_cluster_exists(
     members: &std::collections::BTreeMap<u64, talaan_raft::Member>,
     id: u64,
     secret: &str,
+    ca: Option<&[u8]>,
 ) -> Result<(), String> {
-    let client = reqwest::Client::builder()
+    let client = talaan_raft::client_builder(ca)?
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .map_err(|e| e.to_string())?;
@@ -990,6 +1141,34 @@ impl axum::serve::Listener for TlsListener {
     }
 }
 
+#[cfg(all(test, feature = "raft", feature = "ldaps"))]
+mod raft_cert_tests {
+    use super::{cert_names, host_of};
+
+    #[test]
+    fn the_raft_certificate_must_name_this_member() {
+        // testdata/raft-san.pem: SAN DNS:*.t-headless.ns.svc, IP:10.0.0.7 (no key needed).
+        let cert = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/raft-san.pem");
+        let named = |u: &str| cert_names(&cert, host_of(u)).unwrap();
+        assert!(named("https://t-0.t-headless.ns.svc:7946"));
+        assert!(named("https://10.0.0.7:7946"));
+        assert!(
+            !named("https://t-0.t-headless.other.svc:7946"),
+            "other namespace"
+        );
+        assert!(!named("https://t-0:7946"), "a short name is not covered");
+        assert!(!named("https://10.0.0.8:7946"));
+        assert!(cert_names(std::path::Path::new("/nonexistent.pem"), "x").is_err());
+    }
+
+    #[test]
+    fn host_of_a_url() {
+        assert_eq!(host_of("https://a.b.svc:7946/raft"), "a.b.svc");
+        assert_eq!(host_of("https://[fd00::1]:7946"), "fd00::1");
+        assert_eq!(host_of("http://a"), "a");
+    }
+}
+
 #[cfg(all(test, feature = "raft"))]
 mod founder_tests {
     use super::{PeerAnswer::*, Verdict, founder_verdict};
@@ -1037,7 +1216,7 @@ mod founder_tests {
         };
         // Ports nothing listens on: connection refused at once.
         let members = std::collections::BTreeMap::from([(1, m(1)), (2, m(9)), (3, m(19))]);
-        let e = super::refuse_if_cluster_exists(&members, 1, "s", std::time::Duration::ZERO)
+        let e = super::refuse_if_cluster_exists(&members, 1, "s", None, std::time::Duration::ZERO)
             .await
             .unwrap_err();
         assert!(e.contains("only 1 of 3 members"), "{e}");
@@ -1051,7 +1230,7 @@ mod founder_tests {
             silent.push(l); // kept open, never accepted: the kernel completes the handshake
         }
         let t = std::time::Instant::now();
-        let e = super::refuse_if_cluster_exists(&seven, 1, "s", std::time::Duration::ZERO)
+        let e = super::refuse_if_cluster_exists(&seven, 1, "s", None, std::time::Duration::ZERO)
             .await
             .unwrap_err();
         assert!(e.contains("only 1 of 7 members"), "{e}");
@@ -1089,9 +1268,10 @@ mod founder_tests {
         });
         let skew = std::collections::BTreeMap::from([(1, m(1)), (2, m(odd_port))]);
         let t = std::time::Instant::now();
-        let e = super::refuse_if_cluster_exists(&skew, 1, "s", std::time::Duration::from_secs(5))
-            .await
-            .unwrap_err();
+        let e =
+            super::refuse_if_cluster_exists(&skew, 1, "s", None, std::time::Duration::from_secs(5))
+                .await
+                .unwrap_err();
         assert!(
             t.elapsed() < std::time::Duration::from_secs(2),
             "an unreadable 200 fails at once, it is not waited out: {:?}",
@@ -1117,7 +1297,7 @@ mod founder_tests {
             }
         });
         let slow = std::collections::BTreeMap::from([(1, m(1)), (2, m(stall_port))]);
-        let e = super::refuse_if_cluster_exists(&slow, 1, "s", std::time::Duration::ZERO)
+        let e = super::refuse_if_cluster_exists(&slow, 1, "s", None, std::time::Duration::ZERO)
             .await
             .unwrap_err();
         assert!(
@@ -1125,7 +1305,7 @@ mod founder_tests {
             "a stalling body waits: {e}"
         );
         let three = std::collections::BTreeMap::from([(1, m(1)), (2, m(busy_port)), (3, m(19))]);
-        let e = super::refuse_if_cluster_exists(&three, 1, "s", std::time::Duration::ZERO)
+        let e = super::refuse_if_cluster_exists(&three, 1, "s", None, std::time::Duration::ZERO)
             .await
             .unwrap_err();
         assert!(
@@ -1134,7 +1314,7 @@ mod founder_tests {
         );
         let alone = std::collections::BTreeMap::from([(1, m(1))]);
         assert!(
-            super::refuse_if_cluster_exists(&alone, 1, "s", std::time::Duration::ZERO)
+            super::refuse_if_cluster_exists(&alone, 1, "s", None, std::time::Duration::ZERO)
                 .await
                 .is_ok(),
             "a single server forms"

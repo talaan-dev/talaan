@@ -7,17 +7,26 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased] (0.5.0)
 
 ### Added
-- `[cluster] raft_listen` (e.g. `"0.0.0.0:7946"`): Raft on its own plain-HTTP listener for the members (cluster secret
-  as Bearer token; no TLS, no PROXY protocol, no HTTP rate limits). The HTTP port then no longer serves `/raft/*`,
-  so it may serve HTTPS in a cluster. `talaan cluster ...` talks to `raft_listen` (by Carl).
+- **Raft on its own port, over TLS:** `[cluster] raft_listen` (e.g. `"0.0.0.0:7946"`) serves Raft to the members
+  only, over TLS with `raft_tls_cert`/`raft_tls_key` (default: the HTTPS certificate), the cluster secret as Bearer
+  token, no PROXY protocol, no rate limits. Members' `raft_url` are then `https://` on that port. Peers are
+  verified against `raft_ca_file` (default: the public web roots). The HTTP port no longer serves `/raft/*`, so
+  **a cluster can serve HTTPS** (by Carl and Franco).
+- At start, a member whose certificate does not name its own `raft_url` host refuses to start and names the
+  missing host (every peer would otherwise fail the handshake).
+- `[cluster] insecure_raft = true`: `raft_listen` without TLS, for local tests only (warned at start).
 - `[cluster] raft_on_http_port`: while moving a running cluster to `raft_listen`, serve Raft on both ports.
 - `talaan cluster move <id> --raft-url ... [--ldap-url ...] [--api-url ...]`: give an existing member new addresses
-  (needs talaan-raft with `PUT /raft/members/{id}`). Moving a running cluster: serve both, move every member, then
-  turn `raft_on_http_port` off; closing the old port costs one leader election.
+  (needs talaan-raft 0.5). Moving a running cluster: serve both, move every member, then turn
+  `raft_on_http_port` off; closing the old port costs one leader election. `talaan cluster ...` talks to the
+  member's own `raft_url` and trusts `raft_ca_file`.
 
 ### Changed
-- HTTPS (`[http] tls_cert`) with a cluster whose members send Raft over `http://` to the HTTP port is refused at
-  start (it could never work); use `raft_listen`, or `https://` raft URLs.
+- A cluster whose Raft still runs in plain HTTP on the HTTP port (as in 0.4) starts as before, with a warning
+  that Raft carries directory data, password hashes and the cluster secret in plain text: move it to
+  `raft_listen` (see the upgrade guide).
+- Founding members' `raft_url` must match their port: `https://` on `raft_listen` (unless `insecure_raft`);
+  never `http://` on an HTTPS HTTP port, whatever `raft_listen` says; not the HTTP port once a move is done.
 
 ## [0.4.4] - 2026-11-30
 
