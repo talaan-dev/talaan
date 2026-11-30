@@ -68,6 +68,16 @@ pub struct ClusterConfig {
     /// Set by `resolve` when this pod's id came from `ordinal_ids`: a replacement, which joins.
     #[serde(skip)]
     pub replacement: bool,
+    /// Raft on its own plain-HTTP listener, e.g. "0.0.0.0:7946": reachable by the members only
+    /// (cluster secret as Bearer token; no TLS, no PROXY protocol, no HTTP rate limits). Members'
+    /// `raft_url` then name this port, and the HTTP port may serve HTTPS. Unset: Raft on the HTTP
+    /// port, as before 0.5.
+    #[serde(default)]
+    pub raft_listen: Option<String>,
+    /// With `raft_listen`: ALSO serve Raft on the HTTP port. Only while moving a running cluster
+    /// to `raft_listen` (`talaan cluster move`); turn it off afterwards.
+    #[serde(default)]
+    pub raft_on_http_port: bool,
     /// id -> how to reach that member: the founding members (not needed with `join`).
     #[serde(default)]
     pub members: std::collections::BTreeMap<String, ClusterMember>,
@@ -735,6 +745,46 @@ impl Config {
                     ));
                 }
             }
+            if let Some(l) = &c.raft_listen {
+                let a: std::net::SocketAddr = l
+                    .parse()
+                    .map_err(|e| format!("cluster.raft_listen {l:?}: {e}"))?;
+                for (what, other) in [
+                    ("http.listen", &self.http.listen),
+                    ("ldap.listen", &self.ldap.listen),
+                ] {
+                    if other
+                        .parse::<std::net::SocketAddr>()
+                        .is_ok_and(|o| o.port() == a.port())
+                    {
+                        return Err(format!(
+                            "cluster.raft_listen uses port {}, like {what}: Raft needs its own port",
+                            a.port()
+                        ));
+                    }
+                }
+            } else if c.raft_on_http_port {
+                return Err(
+                    "cluster.raft_on_http_port needs cluster.raft_listen (the port to move to)"
+                        .into(),
+                );
+            }
+            // HTTPS on the HTTP port while members still send Raft to it over http:// breaks the
+            // cluster: give Raft its own port (raft_listen) or https:// raft_urls.
+            let raft_on_http = c.raft_listen.is_none() || c.raft_on_http_port;
+            if self.http.tls_cert.is_some()
+                && raft_on_http
+                && let Some((k, _)) = c
+                    .members
+                    .iter()
+                    .find(|(_, m)| m.raft_url.starts_with("http://"))
+            {
+                return Err(format!(
+                    "http.tls_cert makes the HTTP port HTTPS-only, but member {k}'s raft_url is \
+                     http:// on it: set cluster.raft_listen (Raft on its own plain port; finish any \
+                     move first, raft_on_http_port = false), or use https:// raft_urls"
+                ));
+            }
             if !c.join && !c.members.contains_key(&id.to_string()) {
                 return Err(format!(
                     "cluster.members has no entry for this member (id {id})"
@@ -866,6 +916,8 @@ mod tests {
                 ordinal_ids: ids.iter().map(|(o, i)| (o.to_string(), *i)).collect(),
                 ordinal_ids_file: None,
                 replacement: false,
+                raft_listen: None,
+                raft_on_http_port: false,
                 members: [2, 3, 7]
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
@@ -923,6 +975,66 @@ mod tests {
         let mut c = base(&[]);
         c.cluster.as_mut().unwrap().ordinal_ids_file = Some(f);
         assert!(c.resolve().is_ok(), "an empty file: no mappings");
+    }
+
+    #[test]
+    fn raft_listen_and_https_in_a_cluster() {
+        if !cfg!(feature = "raft") {
+            return;
+        }
+        let base = |raft_listen: Option<&str>, on_http: bool, tls: bool, scheme: &str| {
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                api_token: Some("x".repeat(32)),
+                ..Config::default()
+            };
+            if tls {
+                c.http.tls_cert = Some("/x/cert.pem".into());
+                c.http.tls_key = Some("/x/key.pem".into());
+            }
+            let m = |n: u64| ClusterMember {
+                raft_url: format!("{scheme}://t-{n}:7946"),
+                ldap_url: format!("ldap://t-{n}:3389"),
+                api_url: format!("https://t-{n}:8080"),
+            };
+            c.cluster = Some(ClusterConfig {
+                id: Some(1),
+                secret: Some("s".repeat(32)),
+                secret_file: None,
+                snapshot_every: None,
+                join: false,
+                ordinal_ids: Default::default(),
+                ordinal_ids_file: None,
+                replacement: false,
+                raft_listen: raft_listen.map(str::to_string),
+                raft_on_http_port: on_http,
+                members: [1, 2, 3]
+                    .into_iter()
+                    .map(|n| (n.to_string(), m(n)))
+                    .collect(),
+            });
+            c
+        };
+        let err = |mut c: Config| c.resolve().unwrap_err();
+        let ok = |mut c: Config| c.resolve().unwrap();
+        ok(base(Some("0.0.0.0:7946"), false, false, "http"));
+        ok(base(Some("0.0.0.0:7946"), false, true, "http"));
+        ok(base(None, false, true, "https"));
+        let e = err(base(None, false, true, "http"));
+        assert!(
+            e.contains("set cluster.raft_listen"),
+            "HTTPS + Raft on it over http://: {e}"
+        );
+        let e = err(base(Some("0.0.0.0:7946"), true, true, "http"));
+        assert!(e.contains("raft_listen"), "HTTPS while still moving: {e}");
+        let e = err(base(None, true, false, "http"));
+        assert!(e.contains("needs cluster.raft_listen"), "{e}");
+        let e = err(base(Some("0.0.0.0:8080"), false, false, "http"));
+        assert!(e.contains("like http.listen"), "{e}");
+        let e = err(base(Some("0.0.0.0:3389"), false, false, "http"));
+        assert!(e.contains("like ldap.listen"), "{e}");
+        let e = err(base(Some("not an address"), false, false, "http"));
+        assert!(e.contains("cluster.raft_listen"), "{e}");
     }
 
     #[test]

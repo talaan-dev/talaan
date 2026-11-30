@@ -435,8 +435,11 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             ));
         }
         #[cfg(feature = "raft")]
-        if let (Some(r), Some((_, _, secret))) = (&raft, &cluster) {
-            app = app.merge(talaan_raft::http::router(r.clone(), secret.clone()));
+        if let (Some(r), Some((_, _, secret)), Some(c)) = (&raft, &cluster, &cfg.cluster) {
+            // On the HTTP port unless Raft has its own (or while moving there).
+            if c.raft_listen.is_none() || c.raft_on_http_port {
+                app = app.merge(talaan_raft::http::router(r.clone(), secret.clone()));
+            }
         }
         #[cfg(feature = "web")]
         if cfg.active("web") {
@@ -540,6 +543,20 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     };
     #[cfg(not(feature = "http"))]
     let http_addr = None;
+
+    // Raft on its own listener: plain HTTP for the members only, no PROXY, TLS or rate limits.
+    #[cfg(feature = "raft")]
+    if let (Some(r), Some((_, _, secret)), Some(c)) = (&raft, &cluster, &cfg.cluster)
+        && let Some(l) = &c.raft_listen
+    {
+        let listener = bind(l).await?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        spawn_http(
+            listener,
+            talaan_raft::http::router(r.clone(), secret.clone()),
+        );
+        tracing::info!(raft_addr = %addr, on_http_port_too = c.raft_on_http_port, "raft listening");
+    }
 
     #[cfg(feature = "raft")]
     if let (Some((cl, id, _)), Some(raft), Some(c)) = (cluster, raft, &cfg.cluster) {

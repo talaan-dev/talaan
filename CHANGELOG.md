@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (0.5.0)
+
+### Added
+- `[cluster] raft_listen` (e.g. `"0.0.0.0:7946"`): Raft on its own plain-HTTP listener for the members (cluster secret
+  as Bearer token; no TLS, no PROXY protocol, no HTTP rate limits). The HTTP port then no longer serves `/raft/*`,
+  so it may serve HTTPS in a cluster. `talaan cluster ...` talks to `raft_listen` (by Carl).
+- `[cluster] raft_on_http_port`: while moving a running cluster to `raft_listen`, serve Raft on both ports.
+- `talaan cluster move <id> --raft-url ... [--ldap-url ...] [--api-url ...]`: give an existing member new addresses
+  (needs talaan-raft with `PUT /raft/members/{id}`). Moving a running cluster: serve both, move every member, then
+  turn `raft_on_http_port` off; closing the old port costs one leader election.
+
+### Changed
+- HTTPS (`[http] tls_cert`) with a cluster whose members send Raft over `http://` to the HTTP port is refused at
+  start (it could never work); use `raft_listen`, or `https://` raft URLs.
+
 ## [0.4.4] - 2026-11-30
 
 ### Fixed
