@@ -209,6 +209,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         .map_err(|e| format!("additional_suffixes: {e}"))?
         .with_acl(acl, cfg.access.keep_default_rules)
         .with_schema(cfg.schema.enforce)
+        .with_nested_groups(cfg.schema.nested_groups)
         .with_bind_policy(BindPolicy {
             account_failures: sec.account_lockout_failures,
             account_lockout_ms: sec.account_lockout_seconds * 1000,

@@ -100,11 +100,17 @@ impl Default for GatewayConfig {
 pub struct SchemaConfig {
     /// Enforce required attributes and value syntax on writes (turn off only to import data).
     pub enforce: bool,
+    /// `memberOf` and access rules follow groups inside groups. Widens access when a rule names
+    /// a group that contains other groups. Off by default.
+    pub nested_groups: bool,
 }
 
 impl Default for SchemaConfig {
     fn default() -> Self {
-        Self { enforce: true }
+        Self {
+            enforce: true,
+            nested_groups: false,
+        }
     }
 }
 

@@ -32,6 +32,7 @@ gateway = false                                   # /gateway/auth forward-auth f
 
 # [schema]
 # enforce = true                                  # required attributes and syntax of standard classes
+# nested_groups = false                           # memberOf and access rules follow groups in groups
 
 # [[webhooks]]
 # url = "https://hooks.example.org/talaan"
