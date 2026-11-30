@@ -52,6 +52,11 @@ pub struct ClusterConfig {
     pub secret_file: Option<PathBuf>,
     /// Raft log entries between snapshots (default 10 000).
     pub snapshot_every: Option<u64>,
+    /// The largest Raft message (a snapshot, or a batch of log entries) a member accepts, in MiB
+    /// (default 64, 1 to 4096). A late or lagging member gets the whole event log as one
+    /// snapshot and holds it about three times in memory while installing it: raise the memory
+    /// with it. Past it the leader logs an error and that member stays behind.
+    pub max_message_mib: Option<u64>,
     /// A member added later (`talaan cluster add`): start and wait to be added instead of
     /// forming the cluster. Never set it to false on a member that was not in the first list.
     #[serde(default)]
@@ -202,6 +207,20 @@ pub struct LimitsConfig {
     /// Open LDAP connections in total / per client IP (0 = unlimited).
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
+    /// 0.5.1: entries one search by anyone but the admin returns (0 = unlimited, the default in
+    /// 0.5.x; recommended 5000); past it, the first ones and sizeLimitExceeded.
+    pub max_search_entries: usize,
+    /// 0.5.1: entries a paged search returns in all (0 = unlimited).
+    pub max_paged_entries: usize,
+    /// 0.5.1: how long one search may run (0 = unlimited); past it, timeLimitExceeded.
+    pub search_time_limit_ms: u64,
+    /// 0.5.1: DNs, and groups whose members, the search limits don't apply to (sync accounts
+    /// such as Keycloak, Authentik or SSSD). Limits only: access rules still apply.
+    pub exempt: Vec<String>,
+    /// 0.5.1: password checks (Argon2id, 19 MiB each) running at once; 0 = the CPUs, at most 4.
+    pub max_concurrent_hashes: usize,
+    /// 0.5.1: how long a password check may wait for a slot before "busy" (LDAP 51, HTTP 429).
+    pub hash_wait_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -264,6 +283,13 @@ impl Default for LimitsConfig {
             burst: 0.0,
             max_connections: 4096,
             max_connections_per_ip: 0,
+            // Off in 0.5.x (on from 0.6.0); recommended: 5000 / 50000 / 10000, sync accounts exempt.
+            max_search_entries: 0,
+            max_paged_entries: 0,
+            search_time_limit_ms: 0,
+            exempt: vec![],
+            max_concurrent_hashes: 0,
+            hash_wait_ms: 2_000,
         }
     }
 }
@@ -496,6 +522,13 @@ pub fn default_path(given: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| Some(PathBuf::from("talaan.toml")).filter(|p| p.exists()))
 }
 
+impl ClusterConfig {
+    /// `max_message_mib` in bytes (default 64 MiB).
+    pub fn max_message_bytes(&self) -> usize {
+        (self.max_message_mib.unwrap_or(64) as usize) * 1024 * 1024
+    }
+}
+
 impl Config {
     /// Parse the file and apply the environment, without checking secrets.
     pub fn read(path: Option<&Path>) -> Result<Config, String> {
@@ -612,6 +645,10 @@ impl Config {
         if let Some(p) = &self.api_token_file {
             self.api_token = Some(read_secret(p)?);
         }
+        for d in &self.limits.exempt {
+            talaan_core::domain::dn::normalize(d)
+                .map_err(|_| format!("limits.exempt: {d:?} is not a DN"))?;
+        }
         if let Some(p) = &self.web.session_secret_file {
             // Raw bytes: a key from `head -c 48 /dev/urandom` is not text. It signs session
             // cookies: an empty key lets anyone forge an admin session, and a short one can be
@@ -688,6 +725,13 @@ impl Config {
         if let Some(c) = &mut self.cluster {
             if !cfg!(feature = "raft") {
                 return Err("[cluster] needs a build with the `raft` feature".into());
+            }
+            if let Some(m) = c.max_message_mib
+                && !(1..=4096).contains(&m)
+            {
+                return Err(format!(
+                    "cluster.max_message_mib = {m}: give 1 to 4096 (MiB); the default is 64"
+                ));
             }
             match self.replication.role.as_str() {
                 // The cluster elects its own leader; replicas follow a fixed primary instead.
@@ -1042,6 +1086,7 @@ mod tests {
                 secret: Some("s".repeat(32)),
                 secret_file: None,
                 snapshot_every: None,
+                max_message_mib: None,
                 join: false,
                 ordinal_ids: ids.iter().map(|(o, i)| (o.to_string(), *i)).collect(),
                 ordinal_ids_file: None,
@@ -1114,6 +1159,29 @@ mod tests {
     }
 
     #[test]
+    fn max_message_mib_defaults_to_64_and_is_bounded() {
+        let c: ClusterConfig = toml::from_str("").unwrap();
+        assert_eq!(c.max_message_bytes(), 64 * 1024 * 1024);
+        let c: ClusterConfig = toml::from_str("max_message_mib = 256").unwrap();
+        assert_eq!(c.max_message_bytes(), 256 * 1024 * 1024);
+        for bad in [0, 4097] {
+            let mut cfg = Config {
+                admin_password: Some("long-enough-pass".into()),
+                ..Config::default()
+            };
+            cfg.cluster = Some(
+                toml::from_str(&format!(
+                    "max_message_mib = {bad}\nsecret = \"{}\"",
+                    "s".repeat(32)
+                ))
+                .unwrap(),
+            );
+            let e = cfg.resolve().unwrap_err();
+            assert!(e.contains("max_message_mib"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn web_session_secret_must_not_be_empty() {
         let dir = tempfile::tempdir().unwrap();
         let with = |content: &[u8]| {
@@ -1141,6 +1209,21 @@ mod tests {
         // Raw random bytes (not UTF-8), as `head -c 48 /dev/urandom` writes, are a valid key.
         let raw: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(37) | 0x80).collect();
         assert_eq!(with(&raw).unwrap(), raw);
+    }
+
+    #[test]
+    fn limits_parse_and_exempt_must_be_dns() {
+        let mut c: Config = toml::from_str(
+            "suffix = \"dc=a\"\n[limits]\nmax_search_entries = 0\nexempt = [\"cn=sync,dc=a\"]",
+        )
+        .unwrap();
+        c.admin_password = Some("long-enough-pass".into());
+        c.resolve().unwrap();
+        assert_eq!(c.limits.max_search_entries, 0, "0 = unlimited");
+        assert_eq!(c.limits.max_paged_entries, 0, "off by default in 0.5.x");
+        assert_eq!(c.limits.hash_wait_ms, 2_000);
+        c.limits.exempt = vec!["not a dn".into()];
+        assert!(c.resolve().unwrap_err().contains("limits.exempt"));
     }
 
     #[test]
@@ -1181,6 +1264,7 @@ mod tests {
                 secret: Some("s".repeat(32)),
                 secret_file: None,
                 snapshot_every: None,
+                max_message_mib: None,
                 join: false,
                 ordinal_ids: Default::default(),
                 ordinal_ids_file: None,
