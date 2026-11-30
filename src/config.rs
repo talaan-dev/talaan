@@ -645,8 +645,11 @@ impl Config {
             }
             for (new, ord) in &ids {
                 // An unmapped pod keeps ordinal + 1; a mapped id must not be one of those.
+                // Pods are 0..members (one member per pod); with `join` and no list, it's up to you.
+                let pods = c.members.len() as u64;
                 let clash = new
                     .checked_sub(1)
+                    .filter(|o| *o < pods)
                     .map(|o| o.to_string())
                     .filter(|o| o != ord && !c.ordinal_ids.contains_key(o));
                 if let Some(o) = clash {
@@ -818,7 +821,7 @@ mod tests {
             "pod 0 replaced as member 7"
         );
         let e = base(&[("0", 2)]).resolve().unwrap_err();
-        assert!(e.contains("pod 1 already has id 2"), "{e}");
+        assert!(e.contains("maps to id 2, which pod 1 already has"), "{e}");
         let e = base(&[("0", 7), ("1", 7)]).resolve().unwrap_err();
         assert!(e.contains("both map to id 7"), "{e}");
     }
