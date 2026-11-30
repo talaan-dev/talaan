@@ -252,6 +252,11 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             refuse_if_cluster_exists(&members, *id, c.secret.as_deref().unwrap_or_default())
                 .await?;
         }
+        // A pod mapped by ordinal_ids on an empty volume replaces a member of a running cluster.
+        if raft_was_new && c.replacement {
+            refuse_unless_cluster_exists(&members, *id, c.secret.as_deref().unwrap_or_default())
+                .await?;
+        }
     }
     #[cfg(feature = "raft")]
     let raft = match &cluster {
@@ -726,6 +731,37 @@ async fn refuse_if_cluster_exists(
         }
     }
     Ok(())
+}
+
+/// A pod mapped by `ordinal_ids` on an empty volume replaces a member of a RUNNING cluster
+/// (it waits for `talaan cluster add`). If no member has a cluster, the mapping is a mistake,
+/// e.g. on a new install: nobody would form it. Refuse instead of waiting forever.
+#[cfg(feature = "raft")]
+async fn refuse_unless_cluster_exists(
+    members: &std::collections::BTreeMap<u64, talaan_raft::Member>,
+    id: u64,
+    secret: &str,
+) -> Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?;
+    for m in members.iter().filter(|(p, _)| **p != id).map(|(_, m)| m) {
+        let url = format!("{}/raft/status", m.raft_url.trim_end_matches('/'));
+        let Ok(r) = client.get(&url).bearer_auth(secret).send().await else {
+            continue;
+        };
+        if let Ok(st) = r.json::<talaan_raft::Status>().await
+            && !st.voters.is_empty()
+        {
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "cluster.ordinal_ids maps this pod to id {id}, but no member has a running cluster: \
+         ordinal_ids is only for replacing a member of a running cluster (then `talaan cluster \
+         add {id}`). On a new cluster leave it empty."
+    ))
 }
 
 /// Serve `app` on `l` in the background.
