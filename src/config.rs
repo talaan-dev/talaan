@@ -202,8 +202,8 @@ pub struct LimitsConfig {
     /// Open LDAP connections in total / per client IP (0 = unlimited).
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
-    /// 0.5.1: entries one search by anyone but the admin returns (0 = unlimited); past it, the
-    /// first ones and sizeLimitExceeded.
+    /// 0.5.1: entries one search by anyone but the admin returns (0 = unlimited, the default in
+    /// 0.5.x; recommended 5000); past it, the first ones and sizeLimitExceeded.
     pub max_search_entries: usize,
     /// 0.5.1: entries a paged search returns in all (0 = unlimited).
     pub max_paged_entries: usize,
@@ -278,9 +278,10 @@ impl Default for LimitsConfig {
             burst: 0.0,
             max_connections: 4096,
             max_connections_per_ip: 0,
-            max_search_entries: 5_000,
-            max_paged_entries: 50_000,
-            search_time_limit_ms: 10_000,
+            // Off in 0.5.x (on from 0.6.0); recommended: 5000 / 50000 / 10000, sync accounts exempt.
+            max_search_entries: 0,
+            max_paged_entries: 0,
+            search_time_limit_ms: 0,
             exempt: vec![],
             max_concurrent_hashes: 0,
             hash_wait_ms: 2_000,
@@ -1176,7 +1177,7 @@ mod tests {
         c.admin_password = Some("long-enough-pass".into());
         c.resolve().unwrap();
         assert_eq!(c.limits.max_search_entries, 0, "0 = unlimited");
-        assert_eq!(c.limits.max_paged_entries, 50_000, "defaults kept");
+        assert_eq!(c.limits.max_paged_entries, 0, "off by default in 0.5.x");
         assert_eq!(c.limits.hash_wait_ms, 2_000);
         c.limits.exempt = vec!["not a dn".into()];
         assert!(c.resolve().unwrap_err().contains("limits.exempt"));
