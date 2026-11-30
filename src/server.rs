@@ -240,15 +240,26 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             )));
     }
     let dir = Arc::new(dir);
+    // "New" = no vote and no log yet (talaan-raft), so even a crash between opening the store and
+    // forming keeps the founder check. Must run before Cluster::start opens raft.redb.
     #[cfg(feature = "raft")]
-    let raft_was_new = !cfg.data_dir.join("raft.redb").exists();
+    let raft_was_new = match &cluster {
+        Some(_) => talaan_raft::Cluster::is_new(&cfg.data_dir)?,
+        None => false,
+    };
+    // Only the founder (lowest id) forms the cluster; the others are brought in by it.
+    #[cfg(feature = "raft")]
+    let founder = match (&cluster, &cfg.cluster) {
+        (Some((_, id, _)), Some(c)) => !c.join && cluster_members(c).keys().next() == Some(id),
+        _ => false,
+    };
     // The lost-founder check runs BEFORE Raft opens raft.redb: a refused start must leave no
     // raft.redb behind, or the restart would see "not new", skip the check and rejoin empty
     // under the old id (found by Carl's cluster test).
     #[cfg(feature = "raft")]
     if let (Some((_, id, _)), Some(c)) = (&cluster, &cfg.cluster) {
         let members = cluster_members(c);
-        if raft_was_new && !c.join && members.keys().next() == Some(id) {
+        if raft_was_new && founder {
             refuse_if_cluster_exists(&members, *id, c.secret.as_deref().unwrap_or_default())
                 .await?;
         }
@@ -529,9 +540,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         let members = cluster_members(c);
         let mut all = vec![cfg.suffix.clone()];
         all.extend(cfg.additional_suffixes.iter().cloned());
-        // Only the founder (lowest id) forms the cluster; the others are in its list and are
-        // brought in by it. So a member that lost its data never forms a second cluster.
-        let founder = !c.join && members.keys().next() == Some(&id);
+        // A member that lost its data never forms a second cluster (see `founder` above).
         tokio::spawn(run_cluster(
             cl,
             raft,
