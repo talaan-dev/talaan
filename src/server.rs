@@ -831,18 +831,23 @@ async fn ask_peer(
             "member {peer} refused the cluster secret: every member needs the same cluster.secret"
         ));
     }
-    // Anything but a readable status (503 while it starts, a proxy's error page) is not an
-    // answer: it can't vouch for "no cluster", so it counts like an unreachable member.
+    // Not a success (503 while it starts, a proxy's error page): not an answer yet. It can't
+    // vouch for "no cluster", so it counts like an unreachable member.
+    if !status.is_success() {
+        tracing::info!(peer, %status, "member did not answer with its cluster status yet");
+        return Ok(PeerAnswer::Unreachable);
+    }
+    // A success we cannot read (another version mid-upgrade, a proxy's 200 page) is a real
+    // problem, not a slow network: say so instead of waiting it out.
     match r.json::<talaan_raft::Status>().await {
-        Ok(st) if status.is_success() => Ok(if st.voters.is_empty() {
+        Ok(st) => Ok(if st.voters.is_empty() {
             PeerAnswer::NoCluster
         } else {
             PeerAnswer::InCluster
         }),
-        _ => {
-            tracing::info!(peer, %status, "member did not answer with its cluster status yet");
-            Ok(PeerAnswer::Unreachable)
-        }
+        Err(e) => Err(format!(
+            "member {peer} answered {status} with an unreadable cluster status: {e}"
+        )),
     }
 }
 
@@ -1050,6 +1055,27 @@ mod founder_tests {
                     .await;
             }
         });
+        // A 200 that is not a status (version skew, a proxy's page): a hard error, not a wait.
+        let odd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let odd_port = odd.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut c, _)) = odd.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf).await;
+                let _ = c
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 6\r\nconnection: close\r\n\r\n<html>")
+                    .await;
+            }
+        });
+        let skew = std::collections::BTreeMap::from([(1, m(1)), (2, m(odd_port))]);
+        let e = super::refuse_if_cluster_exists(&skew, 1, "s", std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("answered 200 OK with an unreadable cluster status"),
+            "{e}"
+        );
         let three = std::collections::BTreeMap::from([(1, m(1)), (2, m(busy_port)), (3, m(19))]);
         let e = super::refuse_if_cluster_exists(&three, 1, "s", std::time::Duration::ZERO)
             .await
