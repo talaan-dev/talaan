@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-11-30
+
+### Security
+- talaan-core 0.4.1: `memberOf` lists only groups the reader may read, and filters on it see only those, so
+  neither reveals hidden groups (by Carl).
+
+### Upgrade note
+- With `keep_default_rules = false`, a non-admin service account that cannot read the groups (e.g. Keycloak's or
+  SSSD's bind DN) now gets an empty `memberOf`: give it read access to `ou=groups`.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added
