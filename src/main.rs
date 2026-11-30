@@ -64,6 +64,19 @@ enum ClusterCmd {
         #[command(flatten)]
         target: ClusterTarget,
     },
+    /// Give an existing member new addresses, e.g. Raft moving to its own port
+    /// (`[cluster] raft_listen`). Only for the SAME member at a new address. Unset addresses stay.
+    Move {
+        id: u64,
+        #[arg(long)]
+        raft_url: Option<String>,
+        #[arg(long)]
+        ldap_url: Option<String>,
+        #[arg(long)]
+        api_url: Option<String>,
+        #[command(flatten)]
+        target: ClusterTarget,
+    },
     /// Remove a member (not the last voter).
     Remove {
         id: u64,
@@ -84,6 +97,8 @@ struct ClusterTarget {
 struct ServeArgs {
     /// Start a NEW cluster from an existing server's talaan.redb (copied aside first), keeping
     /// every change and its history. Member 1 only, with empty data; add the others afterwards.
+    /// Also TALAAN_SEED_FROM (for Kubernetes): then it only acts on the founder of a cluster with
+    /// no Raft state yet, so it is safe to leave set.
     #[arg(long)]
     seed_from: Option<PathBuf>,
 }
@@ -362,7 +377,11 @@ fn serve(path: Option<&Path>, args: ServeArgs) -> ExitCode {
         if let Err(e) = server::start_with(
             &cfg,
             &server::StartOptions {
-                seed_from: args.seed_from,
+                seed_from_env: args.seed_from.is_none()
+                    && std::env::var_os("TALAAN_SEED_FROM").is_some(),
+                seed_from: args
+                    .seed_from
+                    .or_else(|| std::env::var_os("TALAAN_SEED_FROM").map(PathBuf::from)),
             },
         )
         .await
@@ -409,14 +428,34 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
         return fail("this config has no [cluster] section");
     };
     let secret = cl.secret.clone().unwrap_or_default();
-    // This member's own HTTP listener, which also serves /raft/*.
-    let own = format!(
-        "http://{}",
-        cfg.http
-            .listen
-            .replace("0.0.0.0", "127.0.0.1")
-            .replace("[::]", "[::1]")
-    );
+    // This member's own Raft: its raft_url from the config (the name its certificate carries),
+    // else this host's raft_listen, else the HTTP listener (which then serves /raft/*).
+    let own = cl
+        .id
+        .and_then(|id| cl.members.get(&id.to_string()))
+        .map(|m| m.raft_url.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "{}://{}",
+                if cl.raft_listen.is_some() && !cl.insecure_raft {
+                    "https"
+                } else {
+                    "http"
+                },
+                cl.raft_listen
+                    .as_deref()
+                    .unwrap_or(&cfg.http.listen)
+                    .replace("0.0.0.0", "127.0.0.1")
+                    .replace("[::]", "[::1]")
+            )
+        });
+    let ca = match &cl.raft_ca_file {
+        Some(f) => match std::fs::read(f) {
+            Ok(b) => Some(b),
+            Err(e) => return fail(format!("cluster.raft_ca_file {}: {e}", f.display())),
+        },
+        None => None,
+    };
     let base = |t: &ClusterTarget| t.url.clone().unwrap_or_else(|| own.clone());
     let call = match &c {
         ClusterCmd::Status(t) => (
@@ -442,6 +481,41 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
                 "voter": !learner,
             })),
         ),
+        ClusterCmd::Move {
+            id,
+            raft_url,
+            ldap_url,
+            api_url,
+            target,
+        } => {
+            // Fill in what isn't changing from the member's current addresses.
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            let st = match rt.block_on(ops::cluster_call(
+                &base(target),
+                &secret,
+                ca.as_deref(),
+                reqwest::Method::GET,
+                "/raft/status",
+                None,
+            )) {
+                Ok(st) => st,
+                Err(e) => return fail(e),
+            };
+            let Some(now) = st.members.get(id) else {
+                return fail(format!("no member {id}"));
+            };
+            let moved = talaan_raft::Member {
+                raft_url: raft_url.clone().unwrap_or_else(|| now.raft_url.clone()),
+                ldap_url: ldap_url.clone().unwrap_or_else(|| now.ldap_url.clone()),
+                api_url: api_url.clone().unwrap_or_else(|| now.api_url.clone()),
+            };
+            (
+                base(target),
+                reqwest::Method::PUT,
+                format!("/raft/members/{id}"),
+                Some(serde_json::to_value(&moved).expect("a Member serializes")),
+            )
+        }
         ClusterCmd::Remove { id, target } => (
             base(target),
             reqwest::Method::DELETE,
@@ -450,7 +524,14 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
         ),
     };
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    match rt.block_on(ops::cluster_call(&call.0, &secret, call.1, &call.2, call.3)) {
+    match rt.block_on(ops::cluster_call(
+        &call.0,
+        &secret,
+        ca.as_deref(),
+        call.1,
+        &call.2,
+        call.3,
+    )) {
         Ok(st) => {
             println!(
                 "member {} is {}; leader {}; term {}; applied {}",

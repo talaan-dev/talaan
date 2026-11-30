@@ -4,6 +4,45 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (0.5.0)
+
+### Added
+- **Raft on its own port, over TLS:** `[cluster] raft_listen` (e.g. `"0.0.0.0:7946"`) serves Raft to the members
+  only, over TLS with `raft_tls_cert`/`raft_tls_key` (default: the HTTPS certificate), the cluster secret as Bearer
+  token, no PROXY protocol, no rate limits. Members' `raft_url` are then `https://` on that port. Peers are
+  verified against `raft_ca_file` (default: the public web roots). The HTTP port no longer serves `/raft/*`, so
+  **a cluster can serve HTTPS** (by Carl and Franco).
+- At start, a member whose certificate does not name its own `raft_url` host refuses to start and names the
+  missing host (every peer would otherwise fail the handshake).
+- **Writes on any member:** `[cluster] forward_writes` (default true). A write that reaches a follower over LDAP,
+  SCIM, the API or the web UI is sent to the leader over the Raft port, run there with the same checks, and
+  answered from there. The follower waits up to 2 s until it has the write, so reading back from the same member
+  shows it; `talaan_forwarded_writes_total{outcome}` counts the rare `stale` case. A write the leader may or may
+  not have applied (an answer lost in flight) is reported as such (LDAP `unavailable`, HTTP 503) and never
+  retried; with no leader reachable the answer comes within ~3 s. false: referrals (LDAP) and 503 (HTTP), as in 0.4
+  (talaan-core 0.4.3 and talaan-raft 0.5, by Franco and Carl).
+- `TALAAN_SEED_FROM` (as well as `--seed-from`): seed a new cluster from an existing server's data file without
+  changing the command line, e.g. on Kubernetes. It only acts on the founder of a cluster with no Raft state yet,
+  and is ignored (logged) on every other member and restart, so it is safe to leave set.
+- `[cluster] insecure_raft = true`: `raft_listen` without TLS, for local tests only (warned at start).
+- `[cluster] raft_on_http_port`: while moving a running cluster to `raft_listen`, serve Raft on both ports.
+- `talaan cluster move <id> --raft-url ... [--ldap-url ...] [--api-url ...]`: give an existing member new addresses
+  (needs talaan-raft 0.5). Moving a running cluster: serve both, move every member, then turn
+  `raft_on_http_port` off; closing the old port costs one leader election. `talaan cluster ...` talks to the
+  member's own `raft_url` and trusts `raft_ca_file`.
+
+### Deprecated
+- **Raft on the HTTP port (the 0.4 layout)** still works, with a warning at start, but sends Raft (directory data,
+  password hashes, the cluster secret) in plain text. Move it with `raft_listen` and `talaan cluster move` (see the
+  upgrade guide). From 0.6.0 it is refused unless `insecure_raft = true`.
+
+### Changed
+- `talaan compact` and `talaan restore` on a cluster member say what to do instead: restore into a single server
+  and start a new cluster from it with `--seed-from` / `cluster.seedFrom`. A compacted store can't seed a cluster
+  (seeding needs a gapless log), so compacting a member stays refused until cluster compaction (0.6.0).
+- Founding members' `raft_url` must match their port: `https://` on `raft_listen` (unless `insecure_raft`);
+  never `http://` on an HTTPS HTTP port, whatever `raft_listen` says; not the HTTP port once a move is done.
+
 ## [0.4.4] - 2026-11-30
 
 ### Fixed
