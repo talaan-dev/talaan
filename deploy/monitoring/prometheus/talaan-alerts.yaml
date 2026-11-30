@@ -79,3 +79,30 @@ groups:
         annotations:
           summary: "Replica {{ $labels.instance }} has not reached the primary for 2 minutes"
           description: "Check the primary URL and API token, and the replica's logs. A replica that reports a diverged log stops on purpose."
+
+      - alert: TalaanPasswordCheckBusy
+        expr: sum by (instance) (rate(talaan_throttled_total{reason="hash_busy"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Password checks are being turned away on {{ $labels.instance }}"
+          description: "The password-check gate was full for 5 minutes, so clients got LDAP busy (51) or HTTP 429. A burst of binds (often failed ones) is using every hash slot; see the 'Throttled requests by reason' and 'Failed binds (possible password guessing)' panels."
+
+      - alert: TalaanPasswordCheckTimeouts
+        expr: sum by (instance) (increase(talaan_password_check_timeouts_total[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Password checks keep timing out in the queue on {{ $labels.instance }}"
+          description: "Binds waited for a hash slot longer than the limit for 10 minutes. The server is short of CPU for Argon2 or under a bind flood."
+
+      - alert: TalaanForwardedWritesFailing
+        expr: sum by (instance) (rate(talaan_forwarded_writes_total{outcome="unavailable"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Writes forwarded to the leader fail on {{ $labels.instance }}"
+          description: "This member cannot reach the Raft leader for forwarded writes (no leader, or the answer was lost), so clients writing here get errors. Refused writes (access, schema, entry exists) are client errors and do not count. Check `talaan cluster status` and the Raft port between members."
