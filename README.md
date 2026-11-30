@@ -5,13 +5,18 @@ that remembers everything. Every change is kept in an append-only log, so you ca
 directory what it looked like at any moment, see who changed an entry and when, and
 restore to any point in time.
 
-- **Small:** one binary of 10 MB (3.6 MB LDAP-only, 7.1 MB with LDAPS), about 33 MB of
-  memory at idle (13 MB with `MIMALLOC_PURGE_DELAY=0`), no database or runtime to install.
-- **Real LDAP:** bind (simple, SASL PLAIN), search with indexes and paged results, add,
-  modify, delete, rename, compare, WhoAmI, Password Modify, LDAPS and StartTLS.
+- **Small:** one binary of 14 MB with every module (7.6 MB LDAP and LDAPS only), about 38 MB
+  of memory at idle with the web UI, MCP and HTTPS on, no database or runtime to install.
+- **Real LDAP:** bind (simple, SASL PLAIN and EXTERNAL), search with indexes and paged results,
+  add, modify, delete, rename, compare, WhoAmI, Password Modify, LDAPS and StartTLS, referrals,
+  a subschema entry.
 - **Fast:** about 45,000 searches/s on a 4-core desktop, the same at 1,000 or 10,000 users.
-- **Grows with you:** read replicas, several domains, access rules, login lockout and
-  rate limits.
+- **Grows with you:** read replicas, a Raft cluster with automatic failover, several domains,
+  access rules, login lockout and rate limits, PROXY protocol behind load balancers.
+- **A web UI and an MCP server** (optional): browse, search, edit and travel back in time from a
+  browser, or let an AI assistant read the directory.
+- **Easy to move to:** `talaan-migrate` brings users and groups from OpenLDAP, 389-DS, FreeIPA or
+  Active Directory, and users keep their passwords (except from AD).
 - **SCIM 2.0 on the same data:** a user created over SCIM logs in over LDAP right away.
 - **Modular:** each feature is a separate crate, picked at build time and switched on or
   off in the config.
@@ -104,6 +109,12 @@ talaan config show
 | `metrics` | `talaan-metrics` | `/metrics` (OpenMetrics, Prometheus) |
 | `webhooks` | `talaan-webhook` | CloudEvents 1.0 webhooks, HMAC-SHA256 signed |
 | `otlp` | `talaan-otel` | OpenTelemetry traces over OTLP/HTTP |
+| `replica` | `talaan-replica` | read replicas that stream the primary's log |
+| `raft` | `talaan-raft` | a Raft cluster with automatic failover (`[cluster]`) |
+| `gateway` | `talaan-gateway` | `/gateway/auth`: forward auth for API gateways (off by default) |
+| `web` | `talaan-web` | `/ui`: the web UI (off by default) |
+| `mcp` | `talaan-mcp` | `/mcp`: an MCP server for AI assistants (off by default) |
+| `legacy-hashes` | `talaan-core` | password hashes migrated from OpenLDAP, 389-DS, FreeIPA |
 
 Any HTTP module also adds `/livez` and `/readyz`.
 
@@ -146,6 +157,9 @@ A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
 | `TALAAN_API_TOKEN`, `TALAAN_API_TOKEN_FILE` | Bearer token for API/SCIM, at least 32 characters |
 | `TALAAN_LDAP_LISTEN`, `TALAAN_LDAPS_LISTEN` | listeners |
 | `TALAAN_TLS_CERT`, `TALAAN_TLS_KEY` | PEM files for LDAPS |
+| `TALAAN_HTTP_TLS_CERT`, `TALAAN_HTTP_TLS_KEY` | PEM files for HTTPS on the HTTP port |
+| `TALAAN_CLIENT_CA` | CA for client certificates (SASL EXTERNAL) |
+| `TALAAN_WEB_SESSION_SECRET_FILE` | key that signs web UI sessions |
 | `TALAAN_HTTP_LISTEN` | HTTP listener |
 | `TALAAN_WEBHOOK_URL`, `TALAAN_WEBHOOK_SECRET` | one webhook target |
 | `TALAAN_LOG`, `TALAAN_LOG_FORMAT` | log filter (`info`, `debug`…), `json` or `text` |
@@ -183,9 +197,16 @@ Talaan is a set of small crates, one repository each, linked by git tags:
 | [talaan-metrics](https://github.com/talaan-dev/talaan-metrics) | Prometheus / OpenMetrics |
 | [talaan-webhook](https://github.com/talaan-dev/talaan-webhook) | CloudEvents webhooks |
 | [talaan-otel](https://github.com/talaan-dev/talaan-otel) | OTLP traces |
+| [talaan-replica](https://github.com/talaan-dev/talaan-replica) | read replicas (streaming) |
+| [talaan-raft](https://github.com/talaan-dev/talaan-raft) | Raft cluster with automatic failover |
+| [talaan-gateway](https://github.com/talaan-dev/talaan-gateway) | forward auth for API gateways |
+| [talaan-web](https://github.com/talaan-dev/talaan-web) | the web UI |
+| [talaan-mcp](https://github.com/talaan-dev/talaan-mcp) | the MCP server |
+| [talaan-proxy](https://github.com/talaan-dev/talaan-proxy) | PROXY protocol for TCP load balancers |
+| [talaan-migrate](https://github.com/talaan-dev/talaan-migrate) | move from OpenLDAP, 389-DS, FreeIPA, AD or LDIF (and back) |
 | [helm-charts](https://github.com/talaan-dev/helm-charts) | the Helm chart |
 | [talaan-e2e](https://github.com/talaan-dev/talaan-e2e) | end-to-end tests and the load test |
-| [docs](https://github.com/talaan-dev/docs) | the documentation (GitBook) |
+| [docs](https://github.com/talaan-dev/docs) | the documentation ([talaan-dev.github.io/docs](https://talaan-dev.github.io/docs/), mdBook) |
 
 To work on a module and the server together, point Cargo at your local checkout without
 editing `Cargo.toml`, in `.cargo/config.toml` (not committed):
