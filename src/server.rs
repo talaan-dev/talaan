@@ -667,6 +667,13 @@ fn check_raft_security(
              crosses the network in plain text. For local tests only"
         );
     }
+    if c.raft_listen.is_some() && c.raft_on_http_port {
+        tracing::warn!(
+            "cluster.raft_on_http_port: the HTTP port also serves Raft (plain HTTP unless the HTTP \
+             port is HTTPS) while the cluster moves to raft_listen; turn it off once every member \
+             is moved (`talaan cluster status`)"
+        );
+    }
     let Some(me) = c.members.get(&id.to_string()) else {
         return Ok(()); // a member added later (join): its address is in the cluster, not here
     };
