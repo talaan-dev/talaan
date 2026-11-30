@@ -415,7 +415,7 @@ pub async fn cluster_call(
 ) -> Result<talaan_raft::Status, String> {
     use talaan_raft::MemberError;
     // Adding a member waits while it copies the directory.
-    let client = talaan_raft::client_builder(ca)?
+    let client = talaan_raft::http::client_builder(ca)?
         .timeout(std::time::Duration::from_secs(600))
         .build()
         .map_err(|e| e.to_string())?;

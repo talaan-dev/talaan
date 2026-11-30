@@ -924,7 +924,7 @@ async fn refuse_if_cluster_exists(
     ca: Option<&[u8]>,
     patience: std::time::Duration,
 ) -> Result<(), String> {
-    let client = talaan_raft::client_builder(ca)?
+    let client = talaan_raft::http::client_builder(ca)?
         .build()
         .map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + patience;
@@ -1030,7 +1030,7 @@ async fn refuse_unless_cluster_exists(
     secret: &str,
     ca: Option<&[u8]>,
 ) -> Result<(), String> {
-    let client = talaan_raft::client_builder(ca)?
+    let client = talaan_raft::http::client_builder(ca)?
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .map_err(|e| e.to_string())?;
