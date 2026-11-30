@@ -60,6 +60,11 @@ pub struct ClusterConfig {
     /// come back under a NEW id (e.g. `0 = 7`). Unlisted pods are ordinal + 1.
     #[serde(default)]
     pub ordinal_ids: std::collections::BTreeMap<String, u64>,
+    /// A TOML file with an `[ordinal_ids]` table, read at start and merged with `ordinal_ids`.
+    /// The chart mounts it from its own ConfigMap, so a change restarts no pod: only the
+    /// replaced pod, deleted by hand, picks it up.
+    #[serde(default)]
+    pub ordinal_ids_file: Option<PathBuf>,
     /// id -> how to reach that member: the founding members (not needed with `join`).
     #[serde(default)]
     pub members: std::collections::BTreeMap<String, ClusterMember>,
@@ -74,6 +79,19 @@ pub struct ClusterMember {
     pub ldap_url: String,
     /// This member's HTTP API (failed logins are reported to the leader's).
     pub api_url: String,
+}
+
+/// A StatefulSet pod's member id from its host name (`talaan-2` is 3, unless mapped), and
+/// whether it came from `ordinal_ids`.
+fn pod_id(
+    host: &str,
+    ordinal_ids: &std::collections::BTreeMap<String, u64>,
+) -> Option<(u64, bool)> {
+    let n = host.rsplit_once('-')?.1.parse::<u64>().ok()?;
+    Some(match ordinal_ids.get(&n.to_string()) {
+        Some(id) => (*id, true),
+        None => (n + 1, false),
+    })
 }
 
 /// Forward-auth for API gateways (module `gateway`).
@@ -625,12 +643,39 @@ impl Config {
                         .into(),
                 );
             }
+            if let Some(p) = &c.ordinal_ids_file {
+                #[derive(Deserialize)]
+                struct File {
+                    #[serde(default)]
+                    ordinal_ids: std::collections::BTreeMap<String, u64>,
+                }
+                let text = std::fs::read_to_string(p)
+                    .map_err(|e| format!("cluster.ordinal_ids_file {}: {e}", p.display()))?;
+                let f: File = toml::from_str(&text)
+                    .map_err(|e| format!("cluster.ordinal_ids_file {}: {e}", p.display()))?;
+                for (ord, id) in f.ordinal_ids {
+                    match c.ordinal_ids.get(&ord) {
+                        Some(was) if *was != id => {
+                            return Err(format!(
+                                "cluster.ordinal_ids: ordinal {ord} is {was} in the config but {id} in {}",
+                                p.display()
+                            ));
+                        }
+                        _ => {
+                            c.ordinal_ids.insert(ord, id);
+                        }
+                    }
+                }
+            }
             if c.id.is_none() {
                 let host = std::env::var("HOSTNAME").unwrap_or_default();
-                c.id = host
-                    .rsplit_once('-')
-                    .and_then(|(_, n)| n.parse::<u64>().ok())
-                    .map(|n| c.ordinal_ids.get(&n.to_string()).copied().unwrap_or(n + 1));
+                if let Some((id, mapped)) = pod_id(&host, &c.ordinal_ids) {
+                    c.id = Some(id);
+                    // A replacement always joins (`talaan cluster add`): it never forms, and
+                    // needs no `members` entry, so the members list (and the pods' config)
+                    // stays the same when a mapping is added.
+                    c.join |= mapped;
+                }
             }
             let id =
                 c.id.ok_or("cluster.id is required (or a host name ending in -<ordinal>)")?;
@@ -812,6 +857,7 @@ mod tests {
                 snapshot_every: None,
                 join: false,
                 ordinal_ids: ids.iter().map(|(o, i)| (o.to_string(), *i)).collect(),
+                ordinal_ids_file: None,
                 members: [2, 3, 7]
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
@@ -830,6 +876,42 @@ mod tests {
         assert!(e.contains("maps to id 2, which pod 1 already has"), "{e}");
         let e = base(&[("0", 7), ("1", 7)]).resolve().unwrap_err();
         assert!(e.contains("both map to id 7"), "{e}");
+
+        // From a file (the chart's own ConfigMap), merged with the inline map.
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("cluster-ids.toml");
+        std::fs::write(&f, "[ordinal_ids]\n\"0\" = 2\n").unwrap();
+        let mut c = base(&[]);
+        c.cluster.as_mut().unwrap().ordinal_ids_file = Some(f.clone());
+        let e = c.resolve().unwrap_err();
+        assert!(
+            e.contains("maps to id 2, which pod 1 already has"),
+            "file entries are checked: {e}"
+        );
+        std::fs::write(&f, "[ordinal_ids]\n\"0\" = 7\n").unwrap();
+        let mut c = base(&[("0", 7)]);
+        c.cluster.as_mut().unwrap().ordinal_ids_file = Some(f.clone());
+        assert!(c.resolve().is_ok(), "the same mapping in both is fine");
+        let mut c = base(&[("0", 8)]);
+        c.cluster.as_mut().unwrap().ordinal_ids_file = Some(f.clone());
+        let e = c.resolve().unwrap_err();
+        assert!(e.contains("is 8 in the config but 7 in"), "{e}");
+        let mut c = base(&[]);
+        c.cluster.as_mut().unwrap().ordinal_ids_file = Some(dir.path().join("missing.toml"));
+        assert!(c.resolve().is_err(), "a missing file is an error");
+        std::fs::write(&f, "").unwrap();
+        let mut c = base(&[]);
+        c.cluster.as_mut().unwrap().ordinal_ids_file = Some(f);
+        assert!(c.resolve().is_ok(), "an empty file: no mappings");
+    }
+
+    #[test]
+    fn a_mapped_pod_is_a_replacement() {
+        let ids: std::collections::BTreeMap<String, u64> = [("0".to_string(), 7)].into();
+        assert_eq!(pod_id("talaan-0", &ids), Some((7, true)));
+        assert_eq!(pod_id("talaan-2", &ids), Some((3, false)));
+        assert_eq!(pod_id("my-talaan-12", &ids), Some((13, false)));
+        assert_eq!(pod_id("talaan", &ids), None);
     }
 
     #[test]

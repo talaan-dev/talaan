@@ -12,6 +12,15 @@ All notable changes to this project are documented here. The format follows
   data (it could vote again and take a partial log). The check now runs before Raft opens its state, so every
   restart refuses. Found by Carl's cluster test.
 
+### Added
+- `[cluster] ordinal_ids_file`: a TOML file with `[ordinal_ids]`, merged with `ordinal_ids` (a different id for the
+  same ordinal is an error). Chart 0.5.0 mounts it from its own ConfigMap, so mapping a replacement pod restarts no
+  other pod (by Carl).
+
+### Changed
+- A pod whose id comes from `ordinal_ids` is a replacement and always joins (`talaan cluster add`): it never forms
+  a cluster and needs no `members` entry, so the members list stays the founding one.
+
 ## [0.4.1] - 2026-11-30
 
 ### Security
