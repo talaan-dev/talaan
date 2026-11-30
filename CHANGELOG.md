@@ -14,6 +14,13 @@ All notable changes to this project are documented here. The format follows
   **a cluster can serve HTTPS** (by Carl and Franco).
 - At start, a member whose certificate does not name its own `raft_url` host refuses to start and names the
   missing host (every peer would otherwise fail the handshake).
+- **Writes on any member:** `[cluster] forward_writes` (default true). A write that reaches a follower over LDAP,
+  SCIM, the API or the web UI is sent to the leader over the Raft port, run there with the same checks, and
+  answered from there. The follower waits up to 2 s until it has the write, so reading back from the same member
+  shows it; `talaan_forwarded_writes_total{outcome}` counts the rare `stale` case. A write the leader may or may
+  not have applied (an answer lost in flight) is reported as such (LDAP `unavailable`, HTTP 503) and never
+  retried; with no leader reachable the answer comes within ~3 s. false: referrals (LDAP) and 503 (HTTP), as in 0.4
+  (talaan-core 0.4.3 and talaan-raft 0.5, by Franco and Carl).
 - `[cluster] insecure_raft = true`: `raft_listen` without TLS, for local tests only (warned at start).
 - `[cluster] raft_on_http_port`: while moving a running cluster to `raft_listen`, serve Raft on both ports.
 - `talaan cluster move <id> --raft-url ... [--ldap-url ...] [--api-url ...]`: give an existing member new addresses

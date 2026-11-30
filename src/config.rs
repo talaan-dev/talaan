@@ -88,6 +88,10 @@ pub struct ClusterConfig {
     /// the cluster secret) crosses the network in plain text. Logged as a warning at start.
     #[serde(default)]
     pub insecure_raft: bool,
+    /// A write that reaches a follower is sent to the leader and answered from there (default).
+    /// false: the follower answers with a referral (LDAP) or 503 (HTTP), as before 0.5.
+    #[serde(default = "yes")]
+    pub forward_writes: bool,
     /// With `raft_listen`: ALSO serve Raft on the HTTP port. Only while moving a running cluster
     /// to `raft_listen` (`talaan cluster move`); turn it off afterwards.
     #[serde(default)]
@@ -929,6 +933,10 @@ impl Config {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// (https?, port) of an http(s) URL; the port defaults to 80/443.
 pub fn url_scheme_port(u: &str) -> (bool, Option<u16>) {
     let (https, rest) = match u.split_once("://") {
@@ -1001,6 +1009,7 @@ mod tests {
                 raft_tls_key: None,
                 raft_ca_file: None,
                 insecure_raft: false,
+                forward_writes: true,
                 raft_on_http_port: false,
                 members: [2, 3, 7]
                     .into_iter()
@@ -1107,6 +1116,7 @@ mod tests {
                 raft_tls_key: s.raft_cert.then(|| "/x/raft.key".into()),
                 raft_ca_file: None,
                 insecure_raft: s.insecure,
+                forward_writes: true,
                 raft_on_http_port: s.on_http,
                 members: [1, 2, 3]
                     .into_iter()

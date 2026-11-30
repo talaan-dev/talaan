@@ -231,6 +231,26 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             dir = dir.with_failure_reporter(Arc::new(talaan_replica::PrimaryReporter::new(rc)));
         }
     }
+    // The CA members' Raft certificates must chain to (None: the public web roots).
+    #[cfg(feature = "raft")]
+    let raft_ca: Option<Vec<u8>> = match cfg.cluster.as_ref().and_then(|c| c.raft_ca_file.as_ref())
+    {
+        Some(f) => Some(
+            std::fs::read(f).map_err(|e| format!("cluster.raft_ca_file {}: {e}", f.display()))?,
+        ),
+        None => None,
+    };
+    #[cfg(feature = "raft")]
+    if let (Some((cl, _, secret)), Some(c)) = (&cluster, &cfg.cluster)
+        && c.forward_writes
+    {
+        // A write that reaches a follower goes to the leader instead of a referral.
+        dir = dir.with_forwarder(Arc::new(talaan_raft::forward::HttpForwarder::new(
+            (**cl).clone(),
+            secret.clone(),
+            raft_ca.as_deref(),
+        )?));
+    }
     #[cfg(feature = "raft")]
     if let Some((cl, _, _)) = &cluster {
         let c = cl.clone();
@@ -242,15 +262,6 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             )));
     }
     let dir = Arc::new(dir);
-    // The CA members' Raft certificates must chain to (None: the public web roots).
-    #[cfg(feature = "raft")]
-    let raft_ca: Option<Vec<u8>> = match cfg.cluster.as_ref().and_then(|c| c.raft_ca_file.as_ref())
-    {
-        Some(f) => Some(
-            std::fs::read(f).map_err(|e| format!("cluster.raft_ca_file {}: {e}", f.display()))?,
-        ),
-        None => None,
-    };
     #[cfg(feature = "raft")]
     if let (Some((_, id, _)), Some(c)) = (&cluster, &cfg.cluster) {
         check_raft_security(cfg, c, *id)?;
@@ -459,7 +470,9 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         if let (Some(r), Some((_, _, secret)), Some(c)) = (&raft, &cluster, &cfg.cluster) {
             // On the HTTP port unless Raft has its own (or while moving there).
             if c.raft_listen.is_none() || c.raft_on_http_port {
-                app = app.merge(talaan_raft::http::router(r.clone(), secret.clone()));
+                app = app
+                    .merge(talaan_raft::http::router(r.clone(), secret.clone()))
+                    .merge(talaan_raft::forward::router(dir.clone(), secret.clone()));
             }
         }
         #[cfg(feature = "web")]
@@ -574,7 +587,8 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             let l = c.raft_listen.as_deref().unwrap_or_default();
             let listener = bind(l).await?;
             let addr = listener.local_addr().map_err(|e| e.to_string())?;
-            let app = talaan_raft::http::router(r.clone(), secret.clone());
+            let app = talaan_raft::http::router(r.clone(), secret.clone())
+                .merge(talaan_raft::forward::router(dir.clone(), secret.clone()));
             match raft_cert(cfg, c) {
                 #[cfg(feature = "ldaps")]
                 Some((cert, key)) => {
