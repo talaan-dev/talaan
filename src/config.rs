@@ -97,8 +97,8 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub raft_on_http_port: bool,
     /// Keep Raft on the plain-HTTP port (the 0.4 layout) of a cluster that already runs it.
-    /// Without it, a cluster with neither `raft_listen` nor `http.tls_cert` refuses to start:
-    /// Raft and forwarded writes carry password hashes, passwords and the cluster secret.
+    /// 0.5.x accepts that layout without it (with a warning); 0.6.0 will require it: Raft and
+    /// forwarded writes carry password hashes, passwords and the cluster secret.
     #[serde(default)]
     pub legacy_raft_on_http_port: bool,
     /// id -> how to reach that member: the founding members (not needed with `join`).
@@ -610,15 +610,25 @@ impl Config {
             self.api_token = Some(read_secret(p)?);
         }
         if let Some(p) = &self.web.session_secret_file {
-            // It signs session cookies: a short or empty key lets anyone forge an admin session.
+            // It signs session cookies: an empty key lets anyone forge an admin session, and a
+            // short one can be guessed offline from one captured cookie.
             let s = read_secret(p)?;
             let s = s.trim();
-            if s.len() < 32 {
+            if s.is_empty() {
                 return Err(format!(
-                    "web.session_secret_file {}: at least 32 characters are required (it signs \
-                     login sessions; e.g. `openssl rand -base64 48`)",
+                    "web.session_secret_file {} is empty: it signs login sessions, so anyone could \
+                     forge one. Put at least 32 random characters in it (`openssl rand -base64 48`)",
                     p.display()
                 ));
+            }
+            if s.len() < 32 {
+                tracing::warn!(
+                    file = %p.display(),
+                    length = s.len(),
+                    "web.session_secret_file is shorter than 32 characters: a short key can be \
+                     guessed from one captured session cookie. Use `openssl rand -base64 48`; \
+                     Talaan 0.6.0 refuses keys under 32 characters"
+                );
             }
             self.web.session_secret = Some(s.as_bytes().to_vec());
         }
@@ -831,21 +841,6 @@ impl Config {
             } else if c.raft_on_http_port {
                 return Err(
                     "cluster.raft_on_http_port needs cluster.raft_listen (the port to move to)"
-                        .into(),
-                );
-            }
-            if c.raft_listen.is_none()
-                && self.http.tls_cert.is_none()
-                && !c.legacy_raft_on_http_port
-            {
-                return Err(
-                    "[cluster] needs Raft on its own port: set cluster.raft_listen (e.g. \
-                     \"0.0.0.0:7946\") with cluster.raft_tls_cert/raft_tls_key, or \
-                     cluster.insecure_raft = true for local tests only. Without it, Raft (password \
-                     hashes, forwarded passwords, the cluster secret) goes in plain HTTP on the HTTP \
-                     port. A cluster that already runs that way: set \
-                     cluster.legacy_raft_on_http_port = true, then move (docs: \"Moving a running \
-                     0.4 cluster\")"
                         .into(),
                 );
             }
@@ -1113,7 +1108,7 @@ mod tests {
     }
 
     #[test]
-    fn web_session_secret_needs_32_characters() {
+    fn web_session_secret_must_not_be_empty() {
         let dir = tempfile::tempdir().unwrap();
         let with = |content: &str| {
             let f = dir.path().join("web.key");
@@ -1125,17 +1120,16 @@ mod tests {
             c.web.session_secret_file = Some(f);
             c.resolve().map(|_| c.web.session_secret.unwrap())
         };
-        // Empty, whitespace-only and short keys would let anyone forge a session cookie.
-        for weak in [
-            "",
-            "\n",
-            "   \n",
-            &"k".repeat(31),
-            &format!("  {}  \n", "k".repeat(31)),
-        ] {
-            let e = with(weak).unwrap_err();
-            assert!(e.contains("at least 32 characters"), "{weak:?}: {e}");
+        // An empty or whitespace-only key would let anyone forge a session cookie: refused.
+        for empty in ["", "\n", "   \n"] {
+            let e = with(empty).unwrap_err();
+            assert!(e.contains("is empty"), "{empty:?}: {e}");
         }
+        // A short one only warns in 0.5.x (refused from 0.6.0), and is used trimmed.
+        assert_eq!(
+            with(&format!("  {}  \n", "k".repeat(31))).unwrap(),
+            "k".repeat(31).as_bytes()
+        );
         // Trimmed, so a trailing newline from `echo` or an editor doesn't change the key.
         assert_eq!(
             with(&format!("{}\n", "k".repeat(32))).unwrap(),
@@ -1228,15 +1222,15 @@ mod tests {
             raft_url: "http://t-{n}:8080",
             ..tls
         });
-        // 0.4 style: Raft on the plain HTTP port only with the legacy flag (0.5.1); over HTTPS
-        // on it, no flag needed.
+        // 0.4 style: Raft on the plain HTTP port still starts in 0.5.x (with a warning), with or
+        // without the legacy flag; over HTTPS on it too.
         let plain = S {
             raft_listen: None,
             http_tls: false,
             raft_url: "http://t-{n}:8080",
             ..tls
         };
-        assert!(err(plain).contains("legacy_raft_on_http_port = true"));
+        ok(plain);
         ok(S {
             legacy: true,
             ..plain

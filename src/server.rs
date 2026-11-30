@@ -709,8 +709,11 @@ fn check_raft_security(
         if c.raft_listen.is_none() {
             tracing::warn!(
                 raft_url = %me.raft_url,
+                legacy_raft_on_http_port = c.legacy_raft_on_http_port,
                 "Raft between members is plain HTTP on the HTTP port (directory data, password \
-                 hashes, the cluster secret): move it to cluster.raft_listen with TLS"
+                 hashes, forwarded passwords, the cluster secret): move it to cluster.raft_listen \
+                 with TLS. Deprecated: Talaan 0.6.0 refuses this layout unless \
+                 cluster.legacy_raft_on_http_port = true"
             );
         }
         return Ok(());
