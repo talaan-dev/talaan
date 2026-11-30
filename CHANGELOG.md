@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
   The new flag is accepted from 0.5.1 (it silences the warning; the traffic stays unencrypted), so a cluster can set it before upgrading to 0.6.0
   (found by Patrick).
 
+### Added
+- Alerts `TalaanPasswordCheckBusy` (password checks turned away for 5 min because the gate was full: LDAP 51 / HTTP 429), `TalaanPasswordCheckTimeouts` (checks timing out in the queue for 10 min) and `TalaanForwardedWritesFailing` (a member cannot reach the Raft leader for forwarded writes for 5 min), in deploy/monitoring and the chart's PrometheusRule. The two password-check alerts need Talaan 0.5.1 metrics and never fire on older servers; the forwarding alert needs 0.5.0. (Mia)
+
 ## [0.5.0] - 2026-11-30
 
 ### Added
