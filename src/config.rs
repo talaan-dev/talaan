@@ -52,6 +52,11 @@ pub struct ClusterConfig {
     pub secret_file: Option<PathBuf>,
     /// Raft log entries between snapshots (default 10 000).
     pub snapshot_every: Option<u64>,
+    /// The largest Raft message (a snapshot, or a batch of log entries) a member accepts, in MiB
+    /// (default 64, 1 to 4096). A late or lagging member gets the whole event log as one
+    /// snapshot and holds it about three times in memory while installing it: raise the memory
+    /// with it. Past it the leader logs an error and that member stays behind.
+    pub max_message_mib: Option<u64>,
     /// A member added later (`talaan cluster add`): start and wait to be added instead of
     /// forming the cluster. Never set it to false on a member that was not in the first list.
     #[serde(default)]
@@ -517,6 +522,13 @@ pub fn default_path(given: Option<&Path>) -> Option<PathBuf> {
         .or_else(|| Some(PathBuf::from("talaan.toml")).filter(|p| p.exists()))
 }
 
+impl ClusterConfig {
+    /// `max_message_mib` in bytes (default 64 MiB).
+    pub fn max_message_bytes(&self) -> usize {
+        (self.max_message_mib.unwrap_or(64) as usize) * 1024 * 1024
+    }
+}
+
 impl Config {
     /// Parse the file and apply the environment, without checking secrets.
     pub fn read(path: Option<&Path>) -> Result<Config, String> {
@@ -713,6 +725,13 @@ impl Config {
         if let Some(c) = &mut self.cluster {
             if !cfg!(feature = "raft") {
                 return Err("[cluster] needs a build with the `raft` feature".into());
+            }
+            if let Some(m) = c.max_message_mib
+                && !(1..=4096).contains(&m)
+            {
+                return Err(format!(
+                    "cluster.max_message_mib = {m}: give 1 to 4096 (MiB); the default is 64"
+                ));
             }
             match self.replication.role.as_str() {
                 // The cluster elects its own leader; replicas follow a fixed primary instead.
@@ -1067,6 +1086,7 @@ mod tests {
                 secret: Some("s".repeat(32)),
                 secret_file: None,
                 snapshot_every: None,
+                max_message_mib: None,
                 join: false,
                 ordinal_ids: ids.iter().map(|(o, i)| (o.to_string(), *i)).collect(),
                 ordinal_ids_file: None,
@@ -1136,6 +1156,29 @@ mod tests {
         let mut c = base(&[]);
         c.cluster.as_mut().unwrap().ordinal_ids_file = Some(f);
         assert!(c.resolve().is_ok(), "an empty file: no mappings");
+    }
+
+    #[test]
+    fn max_message_mib_defaults_to_64_and_is_bounded() {
+        let c: ClusterConfig = toml::from_str("").unwrap();
+        assert_eq!(c.max_message_bytes(), 64 * 1024 * 1024);
+        let c: ClusterConfig = toml::from_str("max_message_mib = 256").unwrap();
+        assert_eq!(c.max_message_bytes(), 256 * 1024 * 1024);
+        for bad in [0, 4097] {
+            let mut cfg = Config {
+                admin_password: Some("long-enough-pass".into()),
+                ..Config::default()
+            };
+            cfg.cluster = Some(
+                toml::from_str(&format!(
+                    "max_message_mib = {bad}\nsecret = \"{}\"",
+                    "s".repeat(32)
+                ))
+                .unwrap(),
+            );
+            let e = cfg.resolve().unwrap_err();
+            assert!(e.contains("max_message_mib"), "{bad}: {e}");
+        }
     }
 
     #[test]
@@ -1221,6 +1264,7 @@ mod tests {
                 secret: Some("s".repeat(32)),
                 secret_file: None,
                 snapshot_every: None,
+                max_message_mib: None,
                 join: false,
                 ordinal_ids: Default::default(),
                 ordinal_ids_file: None,

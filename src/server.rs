@@ -217,6 +217,8 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     }
     let mut dir = Directory::new(store, sinks, &cfg.suffix, &admin_dn, &admin_pw)
         .map_err(|e| e.to_string())?
+        // The root DSE's vendorVersion: this server's version, not talaan-core's.
+        .with_vendor_version(env!("CARGO_PKG_VERSION"))
         .with_api_token(cfg.api_token.clone())
         .with_observer(observer.clone())
         .with_suffixes(&cfg.additional_suffixes)
@@ -500,7 +502,11 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             // On the HTTP port unless Raft has its own (or while moving there).
             if c.raft_listen.is_none() || c.raft_on_http_port {
                 app = app
-                    .merge(talaan_raft::http::router(r.clone(), secret.clone()))
+                    .merge(talaan_raft::http::router_with_body_limit(
+                        r.clone(),
+                        secret.clone(),
+                        c.max_message_bytes(),
+                    ))
                     .merge(talaan_raft::forward::router(dir.clone(), secret.clone()));
             }
         }
@@ -615,8 +621,12 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             let l = c.raft_listen.as_deref().unwrap_or_default();
             let listener = bind(l).await?;
             let addr = listener.local_addr().map_err(|e| e.to_string())?;
-            let app = talaan_raft::http::router(r.clone(), secret.clone())
-                .merge(talaan_raft::forward::router(dir.clone(), secret.clone()));
+            let app = talaan_raft::http::router_with_body_limit(
+                r.clone(),
+                secret.clone(),
+                c.max_message_bytes(),
+            )
+            .merge(talaan_raft::forward::router(dir.clone(), secret.clone()));
             match raft_cert(cfg, c) {
                 #[cfg(feature = "ldaps")]
                 Some((cert, key)) => {
@@ -1379,5 +1389,28 @@ mod founder_tests {
                 .is_ok(),
             "a single server forms"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_root_dse_names_this_servers_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = Config {
+            suffix: "dc=example,dc=org".into(),
+            data_dir: tmp.path().into(),
+            admin_password: Some("long-enough-pass".into()),
+            ..Config::default()
+        };
+        cfg.ldap.listen = "127.0.0.1:0".into();
+        cfg.http.listen = "127.0.0.1:0".into();
+        cfg.resolve().unwrap();
+        let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
+        let dse = r.directory.root_dse();
+        assert_eq!(dse.first("vendorVersion"), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(dse.first("vendorName"), Some("Talaan"));
     }
 }

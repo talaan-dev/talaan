@@ -20,6 +20,9 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - With `cluster.legacy_raft_on_http_port = true`, start-up still logs one info line saying Raft is on the plain-HTTP
   port, unencrypted (the warning is silenced, the trace stays; Patrick).
+- The README's comparison table is replaced by a link to the single comparison page in the docs, and its sizes and
+  speed are the 0.5.0 measurements (talaan#21).
+- talaan-core 0.4.4, talaan-raft 0.5.1.
 
 ### Added
 - `[limits]` for the security fixes in talaan-core 0.4.4 (0 = unlimited):
@@ -35,6 +38,14 @@ All notable changes to this project are documented here. The format follows
   (a member cannot reach the Raft leader for forwarded writes for 5 min), in deploy/monitoring and the chart's
   PrometheusRule. The two password-check alerts need Talaan 0.5.1 metrics and never fire on older servers; the
   forwarding alert needs 0.5.0. (Mia)
+- `[cluster] max_message_mib` (default 64, 1 to 4096): the largest Raft message (a snapshot, or a batch of log
+  entries) a member accepts. A late or lagging member gets the whole event log as one snapshot and holds it about
+  three times in memory while installing it, so raise the memory with it. Past it the leader logs an error naming
+  this setting and that member stays behind (talaan-raft 0.5.1; by Carl). It applies on the Raft port and, in the
+  0.4 layout, on the HTTP port.
+
+### Fixed
+- The root DSE's `vendorVersion` is this server's version. It was talaan-core's (0.4.3 on Talaan 0.5.0) (by Carl).
 
 ## [0.5.0] - 2026-11-30
 
