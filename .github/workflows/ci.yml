@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  # By hand on a branch: builds the image (both platforms) without pushing or signing it.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -41,9 +43,43 @@ jobs:
           done
 
 
-  image:
+  # The image's binaries, built natively per platform: arm64 under QEMU took 45-60 min per release.
+  # Same features and toolchain as the Dockerfile's compile stage.
+  image-bins:
     needs: [check]
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, platform: linux/amd64 }
+          - { runner: ubuntu-24.04-arm, platform: linux/arm64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.99"           # = RUST_IMAGE in the Dockerfile
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: image-${{ matrix.platform }}
+      - name: Build (the Dockerfile's FEATURES)
+        run: |
+          set -euo pipefail
+          features=$(sed -n 's/^ARG FEATURES="\(.*\)"$/\1/p' Dockerfile)
+          [ -n "$features" ]
+          cargo build --release --locked --no-default-features --features "$features"
+          mkdir -p "bins/${{ matrix.platform }}"
+          cp target/release/talaan "bins/${{ matrix.platform }}/talaan"
+          file "bins/${{ matrix.platform }}/talaan"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-bin-${{ strategy.job-index }}
+          path: bins/
+          if-no-files-found: error
+
+  image:
+    needs: [image-bins]
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -51,7 +87,16 @@ jobs:
       id-token: write # keyless cosign signing
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/setup-qemu-action@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: image-bin-*
+          path: bins/
+          merge-multiple: true
+      - name: Both platforms' binaries are here
+        run: |
+          set -euo pipefail
+          file bins/linux/amd64/talaan | grep -q 'x86-64'
+          file bins/linux/arm64/talaan | grep -q 'aarch64'
       - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
@@ -62,6 +107,7 @@ jobs:
       # if different) and the secret DOCKERHUB_TOKEN to also push there.
       - name: Docker Hub target
         id: hub
+        if: github.event_name == 'push'   # its token only on push to main/tags (Patrick)
         env:
           HUB_USER: ${{ vars.DOCKERHUB_USERNAME }}
           HUB_NS: ${{ vars.DOCKERHUB_NAMESPACE }}
@@ -94,15 +140,18 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: true
+          build-args: BIN=prebuilt
+          push: ${{ github.event_name == 'push' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           sbom: true            # SPDX SBOM attestation
           provenance: mode=max  # SLSA provenance attestation
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - uses: sigstore/cosign-installer@v3
+      - if: github.event_name == 'push'
+        uses: sigstore/cosign-installer@v3
       - name: Sign the image (Sigstore keyless)
+        if: github.event_name == 'push'
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
           HUB_IMAGE: ${{ steps.hub.outputs.image }}
