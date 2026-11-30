@@ -5,6 +5,9 @@ that remembers everything. Every change is kept in an append-only log, so you ca
 directory what it looked like at any moment, see who changed an entry and when, and
 restore to any point in time.
 
+How it compares with OpenLDAP, 389 DS / FreeIPA, Active Directory, lldap, Kanidm, glauth and
+ApacheDS: [Why Talaan](https://talaan-dev.github.io/docs/about/what-makes-us-different.html).
+
 - **Small:** one binary of 14 MB with every module (7.6 MB LDAP and LDAPS only), about 38 MB
   of memory at idle with the web UI, MCP and HTTPS on, no database or runtime to install.
 - **Real LDAP:** bind (simple, SASL PLAIN and EXTERNAL), search with indexes and paged results,
