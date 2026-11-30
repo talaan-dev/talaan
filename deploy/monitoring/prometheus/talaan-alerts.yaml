@@ -99,10 +99,10 @@ groups:
           description: "Binds waited for a hash slot longer than the limit for 10 minutes. The server is short of CPU for Argon2 or under a bind flood."
 
       - alert: TalaanForwardedWritesFailing
-        expr: sum by (instance) (rate(talaan_forwarded_writes_total{outcome=~"refused|unavailable"}[5m])) > 0
+        expr: sum by (instance) (rate(talaan_forwarded_writes_total{outcome="unavailable"}[5m])) > 0
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "Writes forwarded to the leader fail on {{ $labels.instance }}"
-          description: "This member cannot hand writes to the Raft leader (refused or no leader reachable), so clients writing here get errors. Check `talaan cluster status` and the Raft port between members."
+          description: "This member cannot reach the Raft leader for forwarded writes (no leader, or the answer was lost), so clients writing here get errors. Refused writes (access, schema, entry exists) are client errors and do not count. Check `talaan cluster status` and the Raft port between members."
