@@ -65,6 +65,9 @@ pub struct ClusterConfig {
     /// replaced pod, deleted by hand, picks it up.
     #[serde(default)]
     pub ordinal_ids_file: Option<PathBuf>,
+    /// Set by `resolve` when this pod's id came from `ordinal_ids`: a replacement, which joins.
+    #[serde(skip)]
+    pub replacement: bool,
     /// id -> how to reach that member: the founding members (not needed with `join`).
     #[serde(default)]
     pub members: std::collections::BTreeMap<String, ClusterMember>,
@@ -644,7 +647,10 @@ impl Config {
                 );
             }
             if let Some(p) = &c.ordinal_ids_file {
+                // A misspelled table must not read as "no mappings" (the pod would come back
+                // under the removed member's id).
                 #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
                 struct File {
                     #[serde(default)]
                     ordinal_ids: std::collections::BTreeMap<String, u64>,
@@ -675,6 +681,7 @@ impl Config {
                     // needs no `members` entry, so the members list (and the pods' config)
                     // stays the same when a mapping is added.
                     c.join |= mapped;
+                    c.replacement = mapped;
                 }
             }
             let id =
@@ -858,6 +865,7 @@ mod tests {
                 join: false,
                 ordinal_ids: ids.iter().map(|(o, i)| (o.to_string(), *i)).collect(),
                 ordinal_ids_file: None,
+                replacement: false,
                 members: [2, 3, 7]
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
@@ -899,6 +907,18 @@ mod tests {
         let mut c = base(&[]);
         c.cluster.as_mut().unwrap().ordinal_ids_file = Some(dir.path().join("missing.toml"));
         assert!(c.resolve().is_err(), "a missing file is an error");
+        for wrong in [
+            "[ordinal_id]\n\"0\" = 7\n",
+            "[cluster.ordinal_ids]\n\"0\" = 7\n",
+        ] {
+            std::fs::write(&f, wrong).unwrap();
+            let mut c = base(&[]);
+            c.cluster.as_mut().unwrap().ordinal_ids_file = Some(f.clone());
+            assert!(
+                c.resolve().is_err(),
+                "a misspelled table is an error: {wrong}"
+            );
+        }
         std::fs::write(&f, "").unwrap();
         let mut c = base(&[]);
         c.cluster.as_mut().unwrap().ordinal_ids_file = Some(f);

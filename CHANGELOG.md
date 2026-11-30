@@ -13,13 +13,15 @@ All notable changes to this project are documented here. The format follows
   restart refuses. Found by Carl's cluster test.
 
 ### Added
-- `[cluster] ordinal_ids_file`: a TOML file with `[ordinal_ids]`, merged with `ordinal_ids` (a different id for the
-  same ordinal is an error). Chart 0.5.0 mounts it from its own ConfigMap, so mapping a replacement pod restarts no
-  other pod (by Carl).
+- `[cluster] ordinal_ids_file`: a TOML file with only an `[ordinal_ids]` table (anything else, e.g. a misspelled
+  table, is an error), merged with `ordinal_ids` (a different id for the same ordinal is an error). The chart mounts
+  it from its own ConfigMap for images >= 0.4.2, so mapping a replacement pod restarts no other pod (by Carl).
 
 ### Changed
-- A pod whose id comes from `ordinal_ids` is a replacement and always joins (`talaan cluster add`): it never forms
-  a cluster and needs no `members` entry, so the members list stays the founding one.
+- A pod whose id comes from `ordinal_ids` is a replacement and always joins (`talaan cluster add`), **even with
+  `join = false`**: it never forms a cluster and needs no `members` entry, so the members list stays the founding
+  one. On an empty volume it refuses to start when no member has a running cluster (a mapping on a new install
+  would otherwise leave nobody to form it).
 
 ## [0.4.1] - 2026-11-30
 

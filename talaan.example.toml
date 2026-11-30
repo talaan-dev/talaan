@@ -37,3 +37,11 @@ gateway = false                                   # /gateway/auth forward-auth f
 # [[webhooks]]
 # url = "https://hooks.example.org/talaan"
 # secret = "change-me"                            # signs X-Talaan-Signature: sha256=<hex>
+
+# [cluster]                                       # a Raft cluster (docs: Replication)
+# secret_file = "/etc/talaan/cluster-secret"      # the same on every member, 32+ characters
+# id = 1                                          # unset on Kubernetes: the pod ordinal + 1
+# ordinal_ids = { "0" = 7 }                       # a pod that replaced a member that lost its data
+# ordinal_ids_file = "/etc/talaan/cluster-ids/cluster-ids.toml"   # the same as a file: [ordinal_ids]
+# [cluster.members]
+# 1 = { raft_url = "http://t1:8080", ldap_url = "ldap://t1:3389", api_url = "http://t1:8080" }
