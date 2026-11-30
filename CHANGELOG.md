@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] (0.4.3)
+## [0.4.3] - 2026-11-30
 
 ### Fixed
 - **Safety:** a cluster founder that lost its volume and could reach none of the other members (a partition, or
@@ -16,6 +16,10 @@ All notable changes to this project are documented here. The format follows
 - A member that answers the founder's check with something other than its cluster status (e.g. `503` while it
   starts) now counts as not answered yet, so a parallel start waits instead of exiting; the wait between rounds is
   capped at the time left (from lazy-carl's review of #12).
+- The founder asks all members at once, so a round takes one request timeout (0.5 s to 3 s) for any member count
+  and the whole check stays under the liveness probe (~30 s). A member that answers `2xx` with a status that cannot be read
+  (e.g. version skew, or a proxy's HTML page) is a hard error that names the status, not a reason to wait; a `2xx`
+  whose body stalls past the timeout counts as not answered yet (from lazy-carl's reviews of #14 and #15).
 
 ## [0.4.2] - 2026-11-30
 
