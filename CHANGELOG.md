@@ -21,10 +21,12 @@ All notable changes to this project are documented here. The format follows
   `raft_on_http_port` off; closing the old port costs one leader election. `talaan cluster ...` talks to the
   member's own `raft_url` and trusts `raft_ca_file`.
 
+### Deprecated
+- **Raft on the HTTP port (the 0.4 layout)** still works, with a warning at start, but sends Raft (directory data,
+  password hashes, the cluster secret) in plain text. Move it with `raft_listen` and `talaan cluster move` (see the
+  upgrade guide). From 0.6.0 it is refused unless `insecure_raft = true`.
+
 ### Changed
-- A cluster whose Raft still runs in plain HTTP on the HTTP port (as in 0.4) starts as before, with a warning
-  that Raft carries directory data, password hashes and the cluster secret in plain text: move it to
-  `raft_listen` (see the upgrade guide).
 - Founding members' `raft_url` must match their port: `https://` on `raft_listen` (unless `insecure_raft`);
   never `http://` on an HTTPS HTTP port, whatever `raft_listen` says; not the HTTP port once a move is done.
 
