@@ -4,6 +4,40 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.2] - 2026-12-01
+
+### Security
+- **Search filters could read password hashes** (GHSA-g898-9h32-wpw2, High; found by Patrick). Any logged-in user
+  could tell whether a filter on `userPassword` matched, so a substring filter, one character at a time, read out
+  every user's stored hash for offline cracking, over LDAP, `/api/v1/search`, the web UI and MCP, also as of a past
+  time. Filters now see only what the reader can read back: a filter on `userPassword` (with any option) or on an
+  attribute the access rules hide matches no entry, for anyone. Compare refuses `userPassword` with any option.
+  Affected: every release up to 0.5.1. **What to do:** hashes may have been copied. Change passwords: first the
+  accounts with hashes imported from other directories (`{SSHA}`, `{MD5}`, `{CRYPT}`: they crack in minutes), then
+  administrator accounts that are directory entries and service and bind accounts, then everyone else. The
+  configured admin isn't affected (its password is never stored in the directory). Keep backups and exports, which
+  hold hashes, away from non-admins.
+- A user with a write-everything rule could store `userPassword;x` (an attribute option): it skipped hashing and
+  redaction. Options on `userPassword`, the lockout and server-kept attributes are now refused, and values stored
+  before are hidden, and the admin may delete them (found by Patrick, confirmed by Franco; the cleanup by Carl). If
+  non-admins had such rules: `talaan backup -o backup.jsonl`, `grep -i 'userpassword;' backup.jsonl`, delete those
+  values as the admin, and change those passwords.
+- `[access] admin_only_account_state` (new, off by default in 0.5.x): on, only the configured admin (or the API
+  token) locks, unlocks or disables accounts (`talaanLockedUntil`, `pwdAccountLockedTime`, SCIM `active`), on
+  modify, add and rename, whatever the access rules say; turn it on unless you delegate unlocks to a helpdesk. Off,
+  0.5.1's behaviour stays: a rule that writes those attributes lets its users unlock and disable. While it's off and
+  a rule lets non-admins write them, start-up logs a warning naming the key. 0.6.0 turns it on by default; a
+  delegated unlock right is planned for 0.7.0 (found by Carl). Set it the same on every cluster member.
+- A user's history of their own entry hides the attributes the access rules hide from them, as search does (found by
+  Patrick).
+
+### Changed
+- **A filter on `userPassword` matches no entry, for anyone, the admin included.** Scripts that searched
+  `(userPassword=*)` (for example to find accounts with a password) now get nothing.
+- `GET /api/v1/events` (the change feed) also answers directory managers: users the rules let read and write
+  everything. Password hashes stay out of it.
+- Built with talaan-core 0.4.8.
+
 ## [0.5.1] - 2026-12-01
 
 ### Security
