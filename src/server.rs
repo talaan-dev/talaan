@@ -206,6 +206,15 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     let sec = &cfg.security;
     let admin_dn = cfg.admin_dn.clone().unwrap_or_default();
     let admin_pw = cfg.admin_password.clone().unwrap_or_default();
+    // Before the first password is hashed (Directory::new hashes the admin password).
+    let lim = &cfg.limits;
+    if !talaan_core::domain::password::configure_gate(talaan_core::domain::password::GateLimits {
+        max_concurrent: lim.max_concurrent_hashes,
+        wait: std::time::Duration::from_millis(lim.hash_wait_ms),
+        ..Default::default()
+    }) {
+        tracing::warn!("limits: the password-check limits were already set; using those");
+    }
     let mut dir = Directory::new(store, sinks, &cfg.suffix, &admin_dn, &admin_pw)
         .map_err(|e| e.to_string())?
         .with_api_token(cfg.api_token.clone())
@@ -223,6 +232,12 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             window_ms: sec.failure_window_seconds * 1000,
         })
         .with_rate_limit(cfg.limits.requests_per_second_per_ip, cfg.limits.burst)
+        .with_search_limits(talaan_core::SearchLimits {
+            max_entries: lim.max_search_entries,
+            max_paged_entries: lim.max_paged_entries,
+            time_limit_ms: lim.search_time_limit_ms,
+            exempt: lim.exempt.clone(),
+        })
         .with_root_dse(extras);
     #[cfg(feature = "replica")]
     let replica = cfg.is_replica().then(|| replica_config(cfg)).transpose()?;

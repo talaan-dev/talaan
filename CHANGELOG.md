@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased] (0.5.1)
 
+### Added
+- `[limits]` for the security fixes in talaan-core 0.4.4 (0 = unlimited):
+  - `max_search_entries` (5000), `max_paged_entries` (50000), `search_time_limit_ms` (10000): searches by anyone but
+    the admin return the entries up to the limit, then `sizeLimitExceeded` / `timeLimitExceeded`;
+  - `exempt`: DNs and groups the search limits don't apply to (sync accounts: Keycloak, Authentik, SSSD). Limits
+    only; access rules still apply. Each must be a DN, or the server refuses to start;
+  - `max_concurrent_hashes` (0 = the CPUs, at most 4), `hash_wait_ms` (2000): password checks running at once, and
+    how long one waits before "busy" (LDAP 51, HTTP 429).
+
 ### Security
 - A `[web] session_secret_file` that is **empty or shorter than 16 bytes** refuses to start: it signs login
   sessions, and an empty key let anyone forge one, an administrator's included; a very short one can be guessed from

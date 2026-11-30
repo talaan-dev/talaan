@@ -202,6 +202,20 @@ pub struct LimitsConfig {
     /// Open LDAP connections in total / per client IP (0 = unlimited).
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
+    /// 0.5.1: entries one search by anyone but the admin returns (0 = unlimited); past it, the
+    /// first ones and sizeLimitExceeded.
+    pub max_search_entries: usize,
+    /// 0.5.1: entries a paged search returns in all (0 = unlimited).
+    pub max_paged_entries: usize,
+    /// 0.5.1: how long one search may run (0 = unlimited); past it, timeLimitExceeded.
+    pub search_time_limit_ms: u64,
+    /// 0.5.1: DNs, and groups whose members, the search limits don't apply to (sync accounts
+    /// such as Keycloak, Authentik or SSSD). Limits only: access rules still apply.
+    pub exempt: Vec<String>,
+    /// 0.5.1: password checks (Argon2id, 19 MiB each) running at once; 0 = the CPUs, at most 4.
+    pub max_concurrent_hashes: usize,
+    /// 0.5.1: how long a password check may wait for a slot before "busy" (LDAP 51, HTTP 429).
+    pub hash_wait_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -264,6 +278,12 @@ impl Default for LimitsConfig {
             burst: 0.0,
             max_connections: 4096,
             max_connections_per_ip: 0,
+            max_search_entries: 5_000,
+            max_paged_entries: 50_000,
+            search_time_limit_ms: 10_000,
+            exempt: vec![],
+            max_concurrent_hashes: 0,
+            hash_wait_ms: 2_000,
         }
     }
 }
@@ -611,6 +631,10 @@ impl Config {
         }
         if let Some(p) = &self.api_token_file {
             self.api_token = Some(read_secret(p)?);
+        }
+        for d in &self.limits.exempt {
+            talaan_core::domain::dn::normalize(d)
+                .map_err(|_| format!("limits.exempt: {d:?} is not a DN"))?;
         }
         if let Some(p) = &self.web.session_secret_file {
             // Raw bytes: a key from `head -c 48 /dev/urandom` is not text. It signs session
@@ -1141,6 +1165,21 @@ mod tests {
         // Raw random bytes (not UTF-8), as `head -c 48 /dev/urandom` writes, are a valid key.
         let raw: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(37) | 0x80).collect();
         assert_eq!(with(&raw).unwrap(), raw);
+    }
+
+    #[test]
+    fn limits_parse_and_exempt_must_be_dns() {
+        let mut c: Config = toml::from_str(
+            "suffix = \"dc=a\"\n[limits]\nmax_search_entries = 0\nexempt = [\"cn=sync,dc=a\"]",
+        )
+        .unwrap();
+        c.admin_password = Some("long-enough-pass".into());
+        c.resolve().unwrap();
+        assert_eq!(c.limits.max_search_entries, 0, "0 = unlimited");
+        assert_eq!(c.limits.max_paged_entries, 50_000, "defaults kept");
+        assert_eq!(c.limits.hash_wait_ms, 2_000);
+        c.limits.exempt = vec!["not a dn".into()];
+        assert!(c.resolve().unwrap_err().contains("limits.exempt"));
     }
 
     #[test]
