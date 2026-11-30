@@ -713,7 +713,7 @@ fn check_raft_security(
                 "Raft between members is plain HTTP on the HTTP port (directory data, password \
                  hashes, forwarded passwords, the cluster secret): move it to cluster.raft_listen \
                  with TLS. Deprecated: Talaan 0.6.0 refuses this layout unless \
-                 cluster.legacy_raft_on_http_port = true (which also silences this warning)"
+                 cluster.legacy_raft_on_http_port = true (which silences this warning; the traffic stays unencrypted)"
             );
         }
         return Ok(());

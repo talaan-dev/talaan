@@ -97,7 +97,8 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub raft_on_http_port: bool,
     /// Keep Raft on the plain-HTTP port (the 0.4 layout) of a cluster that already runs it.
-    /// 0.5.x accepts that layout without it, with a warning that this flag silences; 0.6.0 will
+    /// 0.5.x accepts that layout without it, with a warning that this flag silences (the traffic
+    /// stays unencrypted); 0.6.0 will
     /// require it: Raft and forwarded writes carry password hashes, passwords and the cluster
     /// secret.
     #[serde(default)]

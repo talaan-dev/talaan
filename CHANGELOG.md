@@ -13,7 +13,7 @@ All notable changes to this project are documented here. The format follows
   if the key file ends with a newline (as `echo` writes it), existing web logins end once after the upgrade.
 - Raft in plain HTTP on the HTTP port (a `[cluster]` with neither `raft_listen` nor `http.tls_cert`) now warns that
   it also carries forwarded passwords, and that 0.6.0 refuses it unless `cluster.legacy_raft_on_http_port = true`.
-  The new flag is accepted from 0.5.1 (it silences the warning), so a cluster can set it before upgrading to 0.6.0
+  The new flag is accepted from 0.5.1 (it silences the warning; the traffic stays unencrypted), so a cluster can set it before upgrading to 0.6.0
   (found by Patrick).
 
 ## [0.5.0] - 2026-11-30
