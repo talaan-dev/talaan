@@ -12,18 +12,20 @@ All notable changes to this project are documented here. The format follows
   every user's stored hash for offline cracking, over LDAP, `/api/v1/search`, the web UI and MCP, also as of a past
   time. Filters now see only what the reader can read back: a filter on `userPassword` (with any option) or on an
   attribute the access rules hide matches no entry, for anyone. Compare refuses `userPassword` with any option.
-  Affected: every release up to 0.5.1. **What to do:** hashes may have been copied. Change passwords, first those of
-  administrator accounts that are directory entries and of service and bind accounts, then those imported from
-  other directories (`{SSHA}`, `{MD5}`, `{CRYPT}`: fast to crack); the configured admin isn't affected (its password
-  is never stored in the directory). Keep backups and exports, which hold hashes, away from non-admins.
+  Affected: every release up to 0.5.1. **What to do:** hashes may have been copied. Change passwords: first the
+  accounts with hashes imported from other directories (`{SSHA}`, `{MD5}`, `{CRYPT}`: they crack in minutes), then
+  administrator accounts that are directory entries and service and bind accounts, then everyone else. The
+  configured admin isn't affected (its password is never stored in the directory). Keep backups and exports, which
+  hold hashes, away from non-admins.
 - A user with a write-everything rule could store `userPassword;x` (an attribute option): it skipped hashing and
   redaction. Options on `userPassword`, the lockout and server-kept attributes are now refused, and values stored
-  before are hidden (found by Patrick, Carl). If non-admins had such rules: `talaan backup -o backup.jsonl`,
-  `grep -i 'userpassword;' backup.jsonl`, delete those values as the admin, and change those passwords.
+  before are hidden, and the admin may delete them (found by Patrick, confirmed by Franco; the cleanup by Carl). If
+  non-admins had such rules: `talaan backup -o backup.jsonl`, `grep -i 'userpassword;' backup.jsonl`, delete those
+  values as the admin, and change those passwords.
 - Only the configured admin (or the API token) may lock, unlock or disable an account, through any path (LDAP
   modify, add, rename, SCIM `active`); access rules no longer grant it (found by Carl).
-- A user's history of their own entry hides the attributes the access rules hide from them, as search does (found
-  by Patrick).
+- A user's history of their own entry hides the attributes the access rules hide from them, as search does (found by
+  Patrick).
 
 ### Changed
 - **A filter on `userPassword` matches no entry, for anyone, the admin included.** Scripts that searched
