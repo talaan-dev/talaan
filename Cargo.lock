@@ -2393,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "clap",
@@ -2429,9 +2429,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-api"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e32791b2e505e26073d46d219a9803121b76cb3d8c4d15aa25364cad4303919"
+checksum = "0cb6ef3945e22f6dcfd5e300c005e58e3124c319f5612d3eb9a6a94ec7a92808"
 dependencies = [
  "axum",
  "serde_json",
@@ -2461,9 +2461,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-gateway"
-version = "0.4.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5644aa15e3d6b698d441b807a180d0e56373d27a855ca49906d42e91facdff7"
+checksum = "3bace8ebc8d417d9e8433c1bbb8b2d52e6c5026a9ba7415e3fe09e6f421e414d"
 dependencies = [
  "axum",
  "sha2 0.11.2",
@@ -2474,9 +2474,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-ldap"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e1c3c24be05ccf073d80fbf4bc082b3193eeedad49f1183a5b84259903a277b"
+checksum = "4061149fdcaf3af6b1afb9a3acd3baf121e66841244382883b6a648b90c87481"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -2504,9 +2504,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-metrics"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e9eca0a31fad0d05c69b7f0709045bfb3c66e8b8a0bf15d778e19a0b18d05b5"
+checksum = "975469e095dc9cac326809afcc5c18d38e3f52db1f2ba1715b68bd3740501e4b"
 dependencies = [
  "prometheus-client",
  "talaan-core",
@@ -2570,9 +2570,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-scim"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d87dd863230443e229c57d2864346adb5540f3b0ca7bccf3adb5a471535b9235"
+checksum = "223f4b2f932525f650dc284a5a826ac52c73bf7509e9cb853646b651f3652d06"
 dependencies = [
  "axum",
  "serde_json",
@@ -2595,9 +2595,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-web"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8062cf800cde8ae74805f5a015498333bfc7d93cce9157152e625ed95144bf63"
+checksum = "341a5accc43090941fd04e66f3d9a4a0eb31059231abe0dba444e255ae9e9e73"
 dependencies = [
  "axum",
  "base64 0.23.1",

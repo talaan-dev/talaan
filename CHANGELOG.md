@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] (0.5.1)
+## [0.5.1] - 2026-12-01
 
 ### Security
 - A `[web] session_secret_file` that is **empty or shorter than 16 bytes** refuses to start: it signs login
@@ -18,6 +18,8 @@ All notable changes to this project are documented here. The format follows
   set it before upgrading to 0.6.0 (found by Patrick).
 
 ### Changed
+- Built with talaan-core 0.4.4, talaan-ldap 0.4.1, talaan-api 0.4.1, talaan-scim 0.4.1, talaan-metrics 0.4.2,
+  talaan-web 0.4.2, talaan-raft 0.5.1 and talaan-gateway 0.5.1 (the security fixes above live there).
 - With `cluster.legacy_raft_on_http_port = true`, start-up still logs one info line saying Raft is on the plain-HTTP
   port, unencrypted (the warning is silenced, the trace stays; Patrick).
 - The README's comparison table is replaced by a link to the single comparison page in the docs, and its sizes and
