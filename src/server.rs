@@ -845,6 +845,8 @@ async fn ask_peer(
         } else {
             PeerAnswer::InCluster
         }),
+        // A body that stalls past the timeout is slow, not wrong: wait like other slow answers.
+        Err(e) if e.is_timeout() => Ok(PeerAnswer::Unreachable),
         Err(e) => Err(format!(
             "member {peer} answered {status} with an unreadable cluster status: {e}"
         )),
@@ -1069,12 +1071,41 @@ mod founder_tests {
             }
         });
         let skew = std::collections::BTreeMap::from([(1, m(1)), (2, m(odd_port))]);
+        let t = std::time::Instant::now();
         let e = super::refuse_if_cluster_exists(&skew, 1, "s", std::time::Duration::from_secs(5))
             .await
             .unwrap_err();
         assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "an unreadable 200 fails at once, it is not waited out: {:?}",
+            t.elapsed()
+        );
+        assert!(
             e.contains("answered 200 OK with an unreadable cluster status"),
             "{e}"
+        );
+        // A 200 whose body stalls: slow, not wrong, so it waits like other slow answers.
+        let stall = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_port = stall.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut held = Vec::new();
+            while let Ok((mut c, _)) = stall.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf).await;
+                let _ = c
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\n\r\n{")
+                    .await;
+                held.push(c); // never finish the body
+            }
+        });
+        let slow = std::collections::BTreeMap::from([(1, m(1)), (2, m(stall_port))]);
+        let e = super::refuse_if_cluster_exists(&slow, 1, "s", std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("only 1 of 2 members"),
+            "a stalling body waits: {e}"
         );
         let three = std::collections::BTreeMap::from([(1, m(1)), (2, m(busy_port)), (3, m(19))]);
         let e = super::refuse_if_cluster_exists(&three, 1, "s", std::time::Duration::ZERO)
