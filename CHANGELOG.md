@@ -4,6 +4,18 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.4] - 2026-11-30
+
+### Fixed
+- talaan-core 0.4.2: `cn=Subschema` defines every attribute type of RFC 4519, RFC 4524 (COSINE) and RFC 2307
+  (NIS), plus `nsAccountLock` and `authorizedService`. Clients that check requested names against the server's
+  schema (Python's ldap3, so Authentik) refused `distinguishedName` against 0.4.0-0.4.3, and Authentik could not
+  sync users or groups. Found by the Authentik integration test (by Carl; root cause by Franco).
+
+### Known issue
+- String matching in filters ignores case for every attribute, so `cn=Subschema` advertises `caseIgnoreIA5Match`
+  for RFC 2307's case-exact types (`authorizedService`, `bootFile`, `nisMapEntry`, `memberNisNetgroup`).
+
 ## [0.4.3] - 2026-11-30
 
 ### Fixed
