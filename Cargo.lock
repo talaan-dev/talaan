@@ -2400,6 +2400,8 @@ dependencies = [
  "humantime",
  "mimalloc",
  "reqwest",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "talaan-api",
@@ -2440,9 +2442,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66dcf2360eca824abbe26a288dbc6d1d19024a825900e3693f6625e87c68867e"
+checksum = "e473a638523457676026b7b136d5ce27bbfb67e4db42549b661464d2ed81775f"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2537,9 +2539,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-raft"
-version = "0.4.1"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98d35fe06a8cc48edc6020a96e9147b50c4b1f5925483ee8d972fd6884e6d665"
+checksum = "c5b8f1fee8fbe08f6db9df137ff5f4ccbbe2ea585a7bad9f4d2f972ae4d14c54"
 dependencies = [
  "axum",
  "futures-util",
