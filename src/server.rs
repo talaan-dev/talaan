@@ -491,7 +491,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         }
         #[cfg(feature = "web")]
         if cfg.active("web") {
-            // Read, trimmed and checked (never empty) by Config::resolve.
+            // Read, trimmed and checked (at least 16 bytes) by Config::resolve.
             let session_secret = match &cfg.web.session_secret {
                 Some(k) => Some(k.clone()),
                 None => {

@@ -7,9 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased] (0.5.1)
 
 ### Security
-- An **empty** `[web] session_secret_file` (or one with only whitespace) refuses to start: it signs login
-  sessions, and an empty key let anyone forge one, an administrator's included (found by Patrick). A key shorter
-  than 32 characters logs a warning; 0.6.0 refuses it. The key is read as bytes (raw random keys work) and trimmed:
+- A `[web] session_secret_file` that is **empty or shorter than 16 bytes** refuses to start: it signs login
+  sessions, and an empty key let anyone forge one, an administrator's included; a very short one can be guessed
+  from one captured cookie (found by Patrick). 16 to 31 bytes log a warning; 0.6.0 refuses keys under 32. The key is read as bytes (raw random keys work) and trimmed:
   if the key file ends with a newline (as `echo` writes it), existing web logins end once after the upgrade.
 - Raft in plain HTTP on the HTTP port (a `[cluster]` with neither `raft_listen` nor `http.tls_cert`) now warns that
   it also carries forwarded passwords, and that 0.6.0 refuses it unless `cluster.legacy_raft_on_http_port = true`.

@@ -332,8 +332,8 @@ pub struct WebUiConfig {
     pub session_secret_file: Option<PathBuf>,
     /// Mark cookies Secure (HTTPS only). Default: on when this server serves HTTPS.
     pub secure_cookie: Option<bool>,
-    /// The key read from `session_secret_file` by `resolve`: trimmed, never empty (under 32 bytes
-    /// warns in 0.5.x; 0.6.0 refuses it).
+    /// The key read from `session_secret_file` by `resolve`: trimmed, at least 16 bytes (16 to 31
+    /// warn in 0.5.x; 0.6.0 refuses under 32).
     #[serde(skip)]
     pub session_secret: Option<Vec<u8>>,
 }
@@ -617,11 +617,13 @@ impl Config {
             // guessed offline from one captured cookie.
             let raw = std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
             let key = raw.trim_ascii();
-            if key.is_empty() {
+            if key.len() < 16 {
                 return Err(format!(
-                    "web.session_secret_file {} is empty: it signs login sessions, so anyone could \
-                     forge one. Put at least 32 random characters in it (`openssl rand -base64 48`)",
-                    p.display()
+                    "web.session_secret_file {} holds {} bytes: it signs login sessions, and a key \
+                     under 16 bytes can be guessed from one captured cookie. Put at least 32 random \
+                     characters in it (`openssl rand -base64 48`)",
+                    p.display(),
+                    key.len()
                 ));
             }
             if key.len() < 32 {
@@ -1123,14 +1125,15 @@ mod tests {
             c.web.session_secret_file = Some(f);
             c.resolve().map(|_| c.web.session_secret.unwrap())
         };
-        // An empty or whitespace-only key would let anyone forge a session cookie: refused.
-        for empty in [&b""[..], b"\n", b"   \r\n"] {
-            let e = with(empty).unwrap_err();
-            assert!(e.contains("is empty"), "{empty:?}: {e}");
+        // Empty, whitespace-only or under 16 bytes: guessable from one cookie, refused.
+        let k15 = "k".repeat(15);
+        for weak in [&b""[..], b"\n", b"   \r\n", k15.as_bytes()] {
+            let e = with(weak).unwrap_err();
+            assert!(e.contains("under 16 bytes"), "{weak:?}: {e}");
         }
-        // A short one only warns in 0.5.x (refused from 0.6.0), and is used trimmed.
-        let short = format!("  {}  \n", "k".repeat(31));
-        assert_eq!(with(short.as_bytes()).unwrap(), "k".repeat(31).as_bytes());
+        // 16 to 31 only warn in 0.5.x (refused from 0.6.0), and are used trimmed.
+        let short = format!("  {}  \n", "k".repeat(16));
+        assert_eq!(with(short.as_bytes()).unwrap(), "k".repeat(16).as_bytes());
         // Trimmed, so a trailing newline from `echo` or an editor doesn't change the key.
         let k32 = format!("{}\n", "k".repeat(32));
         assert_eq!(with(k32.as_bytes()).unwrap(), "k".repeat(32).as_bytes());
