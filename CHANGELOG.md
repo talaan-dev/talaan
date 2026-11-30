@@ -4,6 +4,28 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-11-30
+
+### Added
+- Web UI at `/ui` (module `web`, off by default; talaan-web by Carl): browse, search, history, time travel, edit,
+  set password, unlock. `[web] session_secret_file`, `secure_cookie`.
+- MCP server at `/mcp` (module `mcp`, off by default; talaan-mcp by Carl): search, entries, history, recent
+  changes; writes only with `[mcp] allow_writes = true`.
+- HTTPS on the HTTP port: `[http] tls_cert` / `tls_key` (rustls; handshakes capped by `limits.max_connections`).
+- PROXY protocol v1/v2 from TCP load balancers (talaan-proxy by Carl): `[proxy] trusted`, `header_timeout`,
+  `listeners` (LDAP by default; HTTP opt-in, since it also carries Raft and probes).
+- `talaan serve --seed-from <talaan.redb>`: start a Raft cluster from an existing server, history included.
+- `[cluster] ordinal_ids`: a pod replacing a member that lost its data takes a new id; ids are checked so two
+  pods can never share one.
+- `[schema] nested_groups`: `memberOf` and access rules follow groups inside groups (off by default).
+- Migrated password hashes (feature `legacy-hashes`, on): OpenLDAP, 389-DS and FreeIPA hashes log in and are
+  upgraded to Argon2id. See talaan-migrate for moving a directory in.
+- Subschema entry (`cn=Subschema`) and computed operational attributes (`entryDN`, `hasSubordinates`, ...), from
+  talaan-core 0.4.0.
+
+### Changed
+- Follow the talaan-* 0.4.0 crates.
+
 ## [0.3.3] - 2026-11-30
 
 ### Fixed (found in review by Carl)

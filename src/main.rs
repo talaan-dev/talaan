@@ -23,7 +23,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the server (the default).
-    Serve,
+    Serve(ServeArgs),
     /// Create, inspect or change the config file.
     #[command(subcommand)]
     Config(ConfigCmd),
@@ -78,6 +78,14 @@ struct ClusterTarget {
     /// A member's HTTP URL (default: this member's raft_url). Changes go to the leader.
     #[arg(long)]
     url: Option<String>,
+}
+
+#[derive(Args, Default)]
+struct ServeArgs {
+    /// Start a NEW cluster from an existing server's talaan.redb (copied aside first), keeping
+    /// every change and its history. Member 1 only, with empty data; add the others afterwards.
+    #[arg(long)]
+    seed_from: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -155,8 +163,8 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let path = config::default_path(cli.config.as_deref());
-    match cli.cmd.unwrap_or(Cmd::Serve) {
-        Cmd::Serve => serve(path.as_deref()),
+    match cli.cmd.unwrap_or(Cmd::Serve(ServeArgs::default())) {
+        Cmd::Serve(a) => serve(path.as_deref(), a),
         Cmd::Config(c) => config_cmd(c, cli.config.as_deref().unwrap_or(Path::new("talaan.toml"))),
         Cmd::Backup(b) => backup(b, path.as_deref()),
         Cmd::Compact(c) => {
@@ -317,7 +325,7 @@ fn backup(mut b: BackupArgs, path: Option<&Path>) -> ExitCode {
     }
 }
 
-fn serve(path: Option<&Path>) -> ExitCode {
+fn serve(path: Option<&Path>, args: ServeArgs) -> ExitCode {
     let cfg = match config::Config::load(path) {
         Ok(c) => c,
         Err(e) => return fail(e),
@@ -351,7 +359,14 @@ fn serve(path: Option<&Path>) -> ExitCode {
 
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let code = rt.block_on(async {
-        if let Err(e) = server::start(&cfg).await {
+        if let Err(e) = server::start_with(
+            &cfg,
+            &server::StartOptions {
+                seed_from: args.seed_from,
+            },
+        )
+        .await
+        {
             tracing::error!(error = %e, "startup failed");
             return ExitCode::FAILURE;
         }

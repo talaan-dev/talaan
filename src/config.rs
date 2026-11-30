@@ -34,6 +34,9 @@ pub struct Config {
     pub acl: Vec<AclRuleConfig>,
     pub schema: SchemaConfig,
     pub gateway: GatewayConfig,
+    pub web: WebUiConfig,
+    pub mcp: McpConfig,
+    pub proxy: ProxyConfig,
     /// Raft cluster with automatic failover (feature `raft`). Absent: a single server or replicas.
     pub cluster: Option<ClusterConfig>,
 }
@@ -53,6 +56,10 @@ pub struct ClusterConfig {
     /// forming the cluster. Never set it to false on a member that was not in the first list.
     #[serde(default)]
     pub join: bool,
+    /// Pod ordinal -> member id, for a pod that replaces a member that lost its data: it must
+    /// come back under a NEW id (e.g. `0 = 7`). Unlisted pods are ordinal + 1.
+    #[serde(default)]
+    pub ordinal_ids: std::collections::BTreeMap<String, u64>,
     /// id -> how to reach that member: the founding members (not needed with `join`).
     #[serde(default)]
     pub members: std::collections::BTreeMap<String, ClusterMember>,
@@ -93,11 +100,17 @@ impl Default for GatewayConfig {
 pub struct SchemaConfig {
     /// Enforce required attributes and value syntax on writes (turn off only to import data).
     pub enforce: bool,
+    /// `memberOf` and access rules follow groups inside groups. Widens access when a rule names
+    /// a group that contains other groups. Off by default.
+    pub nested_groups: bool,
 }
 
 impl Default for SchemaConfig {
     fn default() -> Self {
-        Self { enforce: true }
+        Self {
+            enforce: true,
+            nested_groups: false,
+        }
     }
 }
 
@@ -247,8 +260,54 @@ pub struct LdapConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HttpConfig {
-    /// Health probes, metrics, API and SCIM share this listener.
+    /// Health probes, metrics, API, SCIM and the web UI share this listener.
     pub listen: String,
+    /// Serve HTTPS with this PEM certificate chain and key (both, or neither).
+    pub tls_cert: Option<PathBuf>,
+    pub tls_key: Option<PathBuf>,
+}
+
+/// `[web]`: the web UI (module `web`) at `/ui`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WebUiConfig {
+    /// Key that signs session cookies; the same on every server so a session works on all of
+    /// them. Unset: a random key per process (sessions end at restart).
+    pub session_secret_file: Option<PathBuf>,
+    /// Mark cookies Secure (HTTPS only). Default: on when this server serves HTTPS.
+    pub secure_cookie: Option<bool>,
+}
+
+/// `[mcp]`: the MCP server (module `mcp`) at `/mcp`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct McpConfig {
+    /// Offer the tools that change entries (add, modify, delete, unlock). Default: read-only.
+    pub allow_writes: bool,
+}
+
+/// `[proxy]`: PROXY protocol from TCP load balancers, on every listener.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyConfig {
+    /// Balancers (CIDR or IP) whose PROXY header names the client. Every connection from them
+    /// MUST carry the header; others are taken as they are.
+    pub trusted: Vec<String>,
+    /// How long a trusted balancer may take to send the header.
+    pub header_timeout: String,
+    /// Listeners that read the header: "ldap" (LDAP and LDAPS) and "http". HTTP is opt-in: it also
+    /// carries probes and, in a cluster, Raft between members, which never send a header.
+    pub listeners: Vec<String>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            trusted: vec![],
+            header_timeout: "5s".into(),
+            listeners: vec!["ldap".into()],
+        }
+    }
 }
 
 /// Optional modules, switched with `talaan config enable|disable <module>`.
@@ -262,6 +321,10 @@ pub struct Modules {
     pub webhooks: bool,
     /// Forward-auth endpoint for API gateways (`/gateway/auth`). Off unless turned on.
     pub gateway: bool,
+    /// Web UI at `/ui`. Off unless turned on.
+    pub web: bool,
+    /// MCP server for AI assistants at `/mcp`. Off unless turned on.
+    pub mcp: bool,
     /// OTLP trace export. Also switched on by `OTEL_EXPORTER_OTLP_ENDPOINT`.
     pub otlp: bool,
 }
@@ -298,6 +361,9 @@ impl Default for Config {
             acl: vec![],
             schema: SchemaConfig::default(),
             gateway: GatewayConfig::default(),
+            web: WebUiConfig::default(),
+            mcp: McpConfig::default(),
+            proxy: ProxyConfig::default(),
             cluster: None,
         }
     }
@@ -319,6 +385,8 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             listen: "0.0.0.0:8080".into(),
+            tls_cert: None,
+            tls_key: None,
         }
     }
 }
@@ -331,6 +399,8 @@ impl Default for Modules {
             metrics: true,
             webhooks: true,
             gateway: false,
+            web: false,
+            mcp: false,
             otlp: false,
         }
     }
@@ -345,6 +415,8 @@ pub const MODULES: &[(&str, bool)] = &[
     ("otlp", cfg!(feature = "otlp")),
     ("gateway", cfg!(feature = "gateway")),
     ("raft", cfg!(feature = "raft")),
+    ("web", cfg!(feature = "web")),
+    ("mcp", cfg!(feature = "mcp")),
 ];
 
 /// Compiled-in capabilities that are not `[modules]` switches.
@@ -416,6 +488,12 @@ impl Config {
         path(&mut self.api_token_file, "TALAAN_API_TOKEN_FILE");
         path(&mut self.ldap.tls_cert, "TALAAN_TLS_CERT");
         path(&mut self.ldap.tls_key, "TALAAN_TLS_KEY");
+        path(&mut self.http.tls_cert, "TALAAN_HTTP_TLS_CERT");
+        path(&mut self.http.tls_key, "TALAAN_HTTP_TLS_KEY");
+        path(
+            &mut self.web.session_secret_file,
+            "TALAAN_WEB_SESSION_SECRET_FILE",
+        );
         path(&mut self.ldap.client_ca, "TALAAN_CLIENT_CA");
         if let Some(url) = get("TALAAN_WEBHOOK_URL") {
             self.webhooks.push(WebhookConfig {
@@ -487,6 +565,23 @@ impl Config {
         if self.admin_dn.is_none() {
             self.admin_dn = Some(format!("cn=admin,{}", self.suffix));
         }
+        if self.http.tls_cert.is_some() != self.http.tls_key.is_some() {
+            return Err("http.tls_cert and http.tls_key go together".into());
+        }
+        for p in &self.proxy.trusted {
+            p.parse::<talaan_proxy::Cidr>()
+                .map_err(|e| format!("proxy.trusted `{p}`: {e}"))?;
+        }
+        humantime::parse_duration(&self.proxy.header_timeout)
+            .map_err(|e| format!("proxy.header_timeout: {e}"))?;
+        if let Some(l) = self
+            .proxy
+            .listeners
+            .iter()
+            .find(|l| !["ldap", "http"].contains(&l.as_str()))
+        {
+            return Err(format!("proxy.listeners: `{l}` is not ldap or http"));
+        }
         if self.ldap.ldaps_listen.is_some()
             && (self.ldap.tls_cert.is_none() || self.ldap.tls_key.is_none())
         {
@@ -535,13 +630,39 @@ impl Config {
                 c.id = host
                     .rsplit_once('-')
                     .and_then(|(_, n)| n.parse::<u64>().ok())
-                    .map(|n| n + 1);
+                    .map(|n| c.ordinal_ids.get(&n.to_string()).copied().unwrap_or(n + 1));
             }
             let id =
                 c.id.ok_or("cluster.id is required (or a host name ending in -<ordinal>)")?;
             for k in c.members.keys() {
                 k.parse::<u64>()
                     .map_err(|_| format!("cluster.members: `{k}` is not a member id"))?;
+            }
+            // Two pods must never take the same id (two members voting as one).
+            let mut ids = std::collections::BTreeMap::new();
+            for (ord, new) in &c.ordinal_ids {
+                ord.parse::<u64>()
+                    .map_err(|_| format!("cluster.ordinal_ids: `{ord}` is not a pod ordinal"))?;
+                if let Some(other) = ids.insert(*new, ord.clone()) {
+                    return Err(format!(
+                        "cluster.ordinal_ids: ordinals {other} and {ord} both map to id {new}"
+                    ));
+                }
+            }
+            for (new, ord) in &ids {
+                // An unmapped pod keeps ordinal + 1; a mapped id must not be one of those.
+                // Pods are 0..members (one member per pod); with `join` and no list, it's up to you.
+                let pods = c.members.len() as u64;
+                let clash = new
+                    .checked_sub(1)
+                    .filter(|o| *o < pods)
+                    .map(|o| o.to_string())
+                    .filter(|o| o != ord && !c.ordinal_ids.contains_key(o));
+                if let Some(o) = clash {
+                    return Err(format!(
+                        "cluster.ordinal_ids: ordinal {ord} maps to id {new}, which pod {o} already has; pick an id no pod uses"
+                    ));
+                }
             }
             for (k, m) in &c.members {
                 let ok = |u: &str, schemes: &[&str]| {
@@ -629,6 +750,8 @@ impl Config {
             "webhooks" => m.webhooks,
             "otlp" => m.otlp,
             "gateway" => m.gateway,
+            "web" => m.web,
+            "mcp" => m.mcp,
             "raft" => self.cluster.is_some(),
             _ => false,
         }
@@ -667,5 +790,60 @@ mod tests {
         };
         assert!(weak.resolve().is_err());
         assert!(toml::from_str::<Config>("bogus = 1").is_err());
+    }
+
+    #[test]
+    fn ordinal_ids_never_give_two_pods_one_id() {
+        let base = |ids: &[(&str, u64)]| {
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                api_token: Some("x".repeat(32)),
+                ..Config::default()
+            };
+            let m = |n: u64| ClusterMember {
+                raft_url: format!("http://t-{n}:8080"),
+                ldap_url: format!("ldap://t-{n}:3389"),
+                api_url: format!("http://t-{n}:8080"),
+            };
+            c.cluster = Some(ClusterConfig {
+                id: Some(2),
+                secret: Some("s".repeat(32)),
+                secret_file: None,
+                snapshot_every: None,
+                join: false,
+                ordinal_ids: ids.iter().map(|(o, i)| (o.to_string(), *i)).collect(),
+                members: [2, 3, 7]
+                    .into_iter()
+                    .map(|n| (n.to_string(), m(n)))
+                    .collect(),
+            });
+            c
+        };
+        if !cfg!(feature = "raft") {
+            return;
+        }
+        assert!(
+            base(&[("0", 7)]).resolve().is_ok(),
+            "pod 0 replaced as member 7"
+        );
+        let e = base(&[("0", 2)]).resolve().unwrap_err();
+        assert!(e.contains("maps to id 2, which pod 1 already has"), "{e}");
+        let e = base(&[("0", 7), ("1", 7)]).resolve().unwrap_err();
+        assert!(e.contains("both map to id 7"), "{e}");
+    }
+
+    #[test]
+    fn proxy_listeners_are_checked() {
+        let mut c = Config {
+            admin_password: Some("long-enough-pass".into()),
+            ..Config::default()
+        };
+        assert_eq!(
+            c.proxy.listeners,
+            vec!["ldap".to_string()],
+            "HTTP is opt-in"
+        );
+        c.proxy.listeners = vec!["ldap".into(), "smtp".into()];
+        assert!(c.resolve().unwrap_err().contains("`smtp`"));
     }
 }
