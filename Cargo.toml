@@ -1,13 +1,15 @@
 [package]
 name = "talaan"
 description = "Talaan: a lightweight LDAPv3 directory with a full change history"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
 repository = "https://github.com/talaan-dev/talaan"
+homepage = "https://talaan-dev.github.io/"
 readme = "README.md"
-keywords = ["ldap", "directory", "talaan"]
+keywords = ["ldap", "scim", "directory-server", "identity", "talaan"]
+categories = ["command-line-utilities", "network-programming", "authentication"]
 
 [features]
 default = ["ldaps", "api", "scim", "metrics", "webhooks", "otlp", "replica", "gateway", "raft", "web", "mcp", "legacy-hashes"]
@@ -34,15 +36,15 @@ legacy-hashes = ["talaan-core/legacy-hashes"]
 [dependencies]
 talaan-core = { version = "0.4.4" }
 talaan-store-redb = { version = "0.4.0" }
-talaan-ldap = { version = "0.4.0", default-features = false }
-talaan-api = { version = "0.4.0", optional = true }
-talaan-scim = { version = "0.4.0", optional = true }
-talaan-metrics = { version = "0.4.1", optional = true }
+talaan-ldap = { version = "0.4.1", default-features = false }
+talaan-api = { version = "0.4.1", optional = true }
+talaan-scim = { version = "0.4.1", optional = true }
+talaan-metrics = { version = "0.4.2", optional = true }
 talaan-webhook = { version = "0.4.0", optional = true }
 talaan-replica = { version = "0.4.0", optional = true }
-talaan-gateway = { version = "0.4.0", optional = true }
+talaan-gateway = { version = "0.5.1", optional = true }
 talaan-raft = { version = "0.5.1", optional = true }
-talaan-web = { version = "0.4.1", optional = true }
+talaan-web = { version = "0.4.2", optional = true }
 talaan-mcp = { version = "0.4.0", optional = true }
 # PROXY protocol on every listener; inert until [proxy] trusted is set.
 talaan-proxy = { version = "0.4.0", features = ["axum"] }
