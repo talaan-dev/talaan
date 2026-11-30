@@ -721,7 +721,15 @@ fn check_raft_security(
     };
     let (https, port) = crate::config::url_scheme_port(&me.raft_url);
     if !https {
-        // The flag acknowledges the 0.4 layout (0.6.0 requires it); it silences this warning.
+        // The flag acknowledges the 0.4 layout (0.6.0 requires it): one plain line instead of the
+        // warning, so the start-up log still says Raft is unencrypted.
+        if c.raft_listen.is_none() && c.legacy_raft_on_http_port {
+            tracing::info!(
+                raft_url = %me.raft_url,
+                "Raft on the plain-HTTP port (cluster.legacy_raft_on_http_port): unencrypted, \
+                 including password hashes and the cluster secret"
+            );
+        }
         if c.raft_listen.is_none() && !c.legacy_raft_on_http_port {
             tracing::warn!(
                 raft_url = %me.raft_url,

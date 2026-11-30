@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased] (0.5.1)
 
+### Changed
+- With `cluster.legacy_raft_on_http_port = true`, start-up still logs one info line saying Raft is on the plain-HTTP
+  port, unencrypted (the warning is silenced, the trace stays; Patrick).
+
 ### Added
 - `[limits]` for the security fixes in talaan-core 0.4.4 (0 = unlimited):
   - `max_search_entries`, `max_paged_entries`, `search_time_limit_ms`: searches by anyone but the admin return the
