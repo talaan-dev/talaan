@@ -47,7 +47,7 @@ jobs:
   # Same features and toolchain as the Dockerfile's compile stage.
   image-bins:
     needs: [check]
-    if: github.event_name != 'pull_request'
+    if: true   # TEMP: test the image path on this PR (no push, no signing); reverted before merge
     strategy:
       matrix:
         include:
@@ -79,7 +79,7 @@ jobs:
 
   image:
     needs: [image-bins]
-    if: github.event_name != 'pull_request'
+    if: true   # TEMP: test the image path on this PR (no push, no signing); reverted before merge
     runs-on: ubuntu-latest
     permissions:
       contents: read
