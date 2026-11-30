@@ -203,6 +203,14 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         .iter()
         .map(|r| r.to_rule())
         .collect::<Result<_, _>>()?;
+    if !cfg.access.admin_only_account_state && cfg.rules_write_account_state() {
+        tracing::warn!(
+            "access: a rule lets non-admins lock, unlock or disable accounts (talaanLockedUntil, \
+             pwdAccountLockedTime, SCIM active). From 0.6.0 only the admin can: set \
+             [access] admin_only_account_state = true now if you don't delegate this, or use the \
+             API token; a delegated unlock right is planned for 0.7.0"
+        );
+    }
     let sec = &cfg.security;
     let admin_dn = cfg.admin_dn.clone().unwrap_or_default();
     let admin_pw = cfg.admin_password.clone().unwrap_or_default();
@@ -224,6 +232,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         .with_suffixes(&cfg.additional_suffixes)
         .map_err(|e| format!("additional_suffixes: {e}"))?
         .with_acl(acl, cfg.access.keep_default_rules)
+        .with_admin_only_account_state(cfg.access.admin_only_account_state)
         .with_schema(cfg.schema.enforce)
         .with_nested_groups(cfg.schema.nested_groups)
         .with_bind_policy(BindPolicy {

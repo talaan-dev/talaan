@@ -248,6 +248,33 @@ pub struct AccessConfig {
     /// Keep the built-in rules: logged-in users read everything (never secrets) and may change
     /// their own password.
     pub keep_default_rules: bool,
+    /// Only the configured admin (and the API token) may lock, unlock or disable accounts
+    /// (`talaanLockedUntil`, `pwdAccountLockedTime`, SCIM `active`), whatever the rules say.
+    /// Off by default in 0.5.x (rules decide, as in 0.5.1); 0.6.0 turns it on. Set it the same
+    /// on every cluster member: the leader applies writes, but any member answers the web UI.
+    pub admin_only_account_state: bool,
+}
+
+impl AccessConfig {
+    /// The lockout and disable attributes, which `admin_only_account_state` reserves.
+    pub const ACCOUNT_STATE: [&'static str; 2] = ["talaanLockedUntil", "pwdAccountLockedTime"];
+}
+
+impl Config {
+    /// Whether some access rule lets a non-admin write the lockout or disable attributes
+    /// (a rule with `write` on all attributes, or naming one of them).
+    pub fn rules_write_account_state(&self) -> bool {
+        self.acl.iter().any(|r| {
+            r.allow.iter().any(|a| a.eq_ignore_ascii_case("write"))
+                && r.attributes.as_ref().is_none_or(|list| {
+                    list.iter().any(|a| {
+                        AccessConfig::ACCOUNT_STATE
+                            .iter()
+                            .any(|s| a.trim().eq_ignore_ascii_case(s))
+                    })
+                })
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -312,6 +339,7 @@ impl Default for AccessConfig {
     fn default() -> Self {
         Self {
             keep_default_rules: true,
+            admin_only_account_state: false,
         }
     }
 }
@@ -1450,5 +1478,38 @@ mod tests {
         );
         c.proxy.listeners = vec!["ldap".into(), "smtp".into()];
         assert!(c.resolve().unwrap_err().contains("`smtp`"));
+    }
+}
+
+#[cfg(test)]
+mod account_state_tests {
+    use super::*;
+
+    #[test]
+    fn admin_only_account_state_is_off_by_default_and_rules_that_write_it_are_found() {
+        let c: Config = toml::from_str("").unwrap();
+        assert!(
+            !c.access.admin_only_account_state,
+            "0.5.x keeps 0.5.1's behaviour"
+        );
+        assert!(!c.rules_write_account_state());
+        let on: Config = toml::from_str("[access]\nadmin_only_account_state = true\n").unwrap();
+        assert!(on.access.admin_only_account_state);
+        let rule = |allow: &str, attrs: &str| -> Config {
+            toml::from_str(&format!(
+                "[[acl]]\nsubtree = \"ou=people,dc=x\"\nwho = \"group:cn=helpdesk,dc=x\"\nallow = [{allow}]\n{attrs}"
+            ))
+            .unwrap()
+        };
+        assert!(
+            rule("\"write\"", "").rules_write_account_state(),
+            "write on every attribute"
+        );
+        assert!(
+            rule("\"write\"", "attributes = [\"pwdaccountlockedtime\"]")
+                .rules_write_account_state()
+        );
+        assert!(!rule("\"write\"", "attributes = [\"mail\"]").rules_write_account_state());
+        assert!(!rule("\"read\"", "").rules_write_account_state());
     }
 }

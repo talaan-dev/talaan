@@ -34,7 +34,7 @@ mcp = ["http", "dep:talaan-mcp"]
 legacy-hashes = ["talaan-core/legacy-hashes"]
 
 [dependencies]
-talaan-core = { version = "0.4.7" }
+talaan-core = { version = "0.4.8" }
 talaan-store-redb = { version = "0.4.0" }
 talaan-ldap = { version = "0.4.1", default-features = false }
 talaan-api = { version = "0.4.1", optional = true }

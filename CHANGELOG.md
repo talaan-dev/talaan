@@ -22,20 +22,21 @@ All notable changes to this project are documented here. The format follows
   before are hidden, and the admin may delete them (found by Patrick, confirmed by Franco; the cleanup by Carl). If
   non-admins had such rules: `talaan backup -o backup.jsonl`, `grep -i 'userpassword;' backup.jsonl`, delete those
   values as the admin, and change those passwords.
-- Only the configured admin (or the API token) may lock, unlock or disable an account, through any path (LDAP
-  modify, add, rename, SCIM `active`); access rules no longer grant it (found by Carl).
+- `[access] admin_only_account_state` (new, off by default in 0.5.x): on, only the configured admin (or the API
+  token) locks, unlocks or disables accounts (`talaanLockedUntil`, `pwdAccountLockedTime`, SCIM `active`), on
+  modify, add and rename, whatever the access rules say; turn it on unless you delegate unlocks to a helpdesk. Off,
+  0.5.1's behaviour stays: a rule that writes those attributes lets its users unlock and disable. While it's off and
+  a rule lets non-admins write them, start-up logs a warning naming the key. 0.6.0 turns it on by default; a
+  delegated unlock right is planned for 0.7.0 (found by Carl). Set it the same on every cluster member.
 - A user's history of their own entry hides the attributes the access rules hide from them, as search does (found by
   Patrick).
 
 ### Changed
 - **A filter on `userPassword` matches no entry, for anyone, the admin included.** Scripts that searched
   `(userPassword=*)` (for example to find accounts with a password) now get nothing.
-- **Unlocking and disabling accounts are the configured admin's.** A delegated helpdesk (a non-admin with write
-  rules) can no longer clear `talaanLockedUntil` or set `pwdAccountLockedTime`, and a SCIM `active` change by a
-  non-admin gets 403. A provisioning tool using the API token is the admin and is unaffected.
 - `GET /api/v1/events` (the change feed) also answers directory managers: users the rules let read and write
   everything. Password hashes stay out of it.
-- Built with talaan-core 0.4.7.
+- Built with talaan-core 0.4.8.
 
 ## [0.5.1] - 2026-12-01
 
