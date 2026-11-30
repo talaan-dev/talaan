@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased] (0.5.1)
 
+### Security
+- A `[web] session_secret_file` that is **empty or shorter than 16 bytes** refuses to start: it signs login
+  sessions, and an empty key let anyone forge one, an administrator's included; a very short one can be guessed from
+  one captured cookie (found by Patrick). 16 to 31 bytes log a warning; 0.6.0 refuses keys under 32. The key is read
+  as bytes (raw random keys work) and trimmed: if the key file ends with a newline (as `echo` writes it), existing
+  web logins end once after the upgrade.
+- Raft in plain HTTP on the HTTP port (a `[cluster]` with neither `raft_listen` nor `http.tls_cert`) now warns that
+  it also carries forwarded passwords, and that 0.6.0 refuses it unless `cluster.legacy_raft_on_http_port = true`.
+  The new flag is accepted from 0.5.1 (it silences the warning; the traffic stays unencrypted), so a cluster can
+  set it before upgrading to 0.6.0 (found by Patrick).
+
 ### Changed
 - With `cluster.legacy_raft_on_http_port = true`, start-up still logs one info line saying Raft is on the plain-HTTP
   port, unencrypted (the warning is silenced, the trace stays; Patrick).
@@ -19,19 +30,6 @@ All notable changes to this project are documented here. The format follows
     only; access rules still apply. Each must be a DN, or the server refuses to start;
   - `max_concurrent_hashes` (0 = the CPUs, at most 4), `hash_wait_ms` (2000): password checks running at once, and
     how long one waits before "busy" (LDAP 51, HTTP 429).
-
-### Security
-- A `[web] session_secret_file` that is **empty or shorter than 16 bytes** refuses to start: it signs login
-  sessions, and an empty key let anyone forge one, an administrator's included; a very short one can be guessed from
-  one captured cookie (found by Patrick). 16 to 31 bytes log a warning; 0.6.0 refuses keys under 32. The key is read
-  as bytes (raw random keys work) and trimmed: if the key file ends with a newline (as `echo` writes it), existing
-  web logins end once after the upgrade.
-- Raft in plain HTTP on the HTTP port (a `[cluster]` with neither `raft_listen` nor `http.tls_cert`) now warns that
-  it also carries forwarded passwords, and that 0.6.0 refuses it unless `cluster.legacy_raft_on_http_port = true`.
-  The new flag is accepted from 0.5.1 (it silences the warning; the traffic stays unencrypted), so a cluster can
-  set it before upgrading to 0.6.0 (found by Patrick).
-
-### Added
 - Alerts `TalaanPasswordCheckBusy` (password checks turned away for 5 min because the gate was full: LDAP 51 / HTTP
   429), `TalaanPasswordCheckTimeouts` (checks timing out in the queue for 10 min) and `TalaanForwardedWritesFailing`
   (a member cannot reach the Raft leader for forwarded writes for 5 min), in deploy/monitoring and the chart's
