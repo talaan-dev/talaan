@@ -491,7 +491,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         }
         #[cfg(feature = "web")]
         if cfg.active("web") {
-            // Read and checked (at least 32 characters) by Config::resolve.
+            // Read, trimmed and checked (never empty) by Config::resolve.
             let session_secret = match &cfg.web.session_secret {
                 Some(k) => Some(k.clone()),
                 None => {
@@ -706,14 +706,14 @@ fn check_raft_security(
     };
     let (https, port) = crate::config::url_scheme_port(&me.raft_url);
     if !https {
-        if c.raft_listen.is_none() {
+        // The flag acknowledges the 0.4 layout (0.6.0 requires it); it silences this warning.
+        if c.raft_listen.is_none() && !c.legacy_raft_on_http_port {
             tracing::warn!(
                 raft_url = %me.raft_url,
-                legacy_raft_on_http_port = c.legacy_raft_on_http_port,
                 "Raft between members is plain HTTP on the HTTP port (directory data, password \
                  hashes, forwarded passwords, the cluster secret): move it to cluster.raft_listen \
                  with TLS. Deprecated: Talaan 0.6.0 refuses this layout unless \
-                 cluster.legacy_raft_on_http_port = true"
+                 cluster.legacy_raft_on_http_port = true (which also silences this warning)"
             );
         }
         return Ok(());

@@ -97,8 +97,9 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub raft_on_http_port: bool,
     /// Keep Raft on the plain-HTTP port (the 0.4 layout) of a cluster that already runs it.
-    /// 0.5.x accepts that layout without it (with a warning); 0.6.0 will require it: Raft and
-    /// forwarded writes carry password hashes, passwords and the cluster secret.
+    /// 0.5.x accepts that layout without it, with a warning that this flag silences; 0.6.0 will
+    /// require it: Raft and forwarded writes carry password hashes, passwords and the cluster
+    /// secret.
     #[serde(default)]
     pub legacy_raft_on_http_port: bool,
     /// id -> how to reach that member: the founding members (not needed with `join`).
@@ -331,7 +332,8 @@ pub struct WebUiConfig {
     pub session_secret_file: Option<PathBuf>,
     /// Mark cookies Secure (HTTPS only). Default: on when this server serves HTTPS.
     pub secure_cookie: Option<bool>,
-    /// The key read from `session_secret_file` by `resolve` (at least 32 bytes).
+    /// The key read from `session_secret_file` by `resolve`: trimmed, never empty (under 32 bytes
+    /// warns in 0.5.x; 0.6.0 refuses it).
     #[serde(skip)]
     pub session_secret: Option<Vec<u8>>,
 }
@@ -610,27 +612,28 @@ impl Config {
             self.api_token = Some(read_secret(p)?);
         }
         if let Some(p) = &self.web.session_secret_file {
-            // It signs session cookies: an empty key lets anyone forge an admin session, and a
-            // short one can be guessed offline from one captured cookie.
-            let s = read_secret(p)?;
-            let s = s.trim();
-            if s.is_empty() {
+            // Raw bytes: a key from `head -c 48 /dev/urandom` is not text. It signs session
+            // cookies: an empty key lets anyone forge an admin session, and a short one can be
+            // guessed offline from one captured cookie.
+            let raw = std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
+            let key = raw.trim_ascii();
+            if key.is_empty() {
                 return Err(format!(
                     "web.session_secret_file {} is empty: it signs login sessions, so anyone could \
                      forge one. Put at least 32 random characters in it (`openssl rand -base64 48`)",
                     p.display()
                 ));
             }
-            if s.len() < 32 {
+            if key.len() < 32 {
                 tracing::warn!(
                     file = %p.display(),
-                    length = s.len(),
-                    "web.session_secret_file is shorter than 32 characters: a short key can be \
-                     guessed from one captured session cookie. Use `openssl rand -base64 48`; \
-                     Talaan 0.6.0 refuses keys under 32 characters"
+                    length = key.len(),
+                    "web.session_secret_file is shorter than 32 bytes: a short key can be guessed \
+                     from one captured session cookie. Use `openssl rand -base64 48`; Talaan 0.6.0 \
+                     refuses keys under 32 bytes"
                 );
             }
-            self.web.session_secret = Some(s.as_bytes().to_vec());
+            self.web.session_secret = Some(key.to_vec());
         }
         match &self.admin_password {
             Some(p) if p.len() >= 12 => {}
@@ -1110,7 +1113,7 @@ mod tests {
     #[test]
     fn web_session_secret_must_not_be_empty() {
         let dir = tempfile::tempdir().unwrap();
-        let with = |content: &str| {
+        let with = |content: &[u8]| {
             let f = dir.path().join("web.key");
             std::fs::write(&f, content).unwrap();
             let mut c = Config {
@@ -1121,21 +1124,19 @@ mod tests {
             c.resolve().map(|_| c.web.session_secret.unwrap())
         };
         // An empty or whitespace-only key would let anyone forge a session cookie: refused.
-        for empty in ["", "\n", "   \n"] {
+        for empty in [&b""[..], b"\n", b"   \r\n"] {
             let e = with(empty).unwrap_err();
             assert!(e.contains("is empty"), "{empty:?}: {e}");
         }
         // A short one only warns in 0.5.x (refused from 0.6.0), and is used trimmed.
-        assert_eq!(
-            with(&format!("  {}  \n", "k".repeat(31))).unwrap(),
-            "k".repeat(31).as_bytes()
-        );
+        let short = format!("  {}  \n", "k".repeat(31));
+        assert_eq!(with(short.as_bytes()).unwrap(), "k".repeat(31).as_bytes());
         // Trimmed, so a trailing newline from `echo` or an editor doesn't change the key.
-        assert_eq!(
-            with(&format!("{}\n", "k".repeat(32))).unwrap(),
-            "k".repeat(32).as_bytes()
-        );
-        assert_eq!(with(&"k".repeat(64)).unwrap().len(), 64);
+        let k32 = format!("{}\n", "k".repeat(32));
+        assert_eq!(with(k32.as_bytes()).unwrap(), "k".repeat(32).as_bytes());
+        // Raw random bytes (not UTF-8), as `head -c 48 /dev/urandom` writes, are a valid key.
+        let raw: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(37) | 0x80).collect();
+        assert_eq!(with(&raw).unwrap(), raw);
     }
 
     #[test]

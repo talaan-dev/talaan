@@ -9,11 +9,12 @@ All notable changes to this project are documented here. The format follows
 ### Security
 - An **empty** `[web] session_secret_file` (or one with only whitespace) refuses to start: it signs login
   sessions, and an empty key let anyone forge one, an administrator's included (found by Patrick). A key shorter
-  than 32 characters logs a warning; 0.6.0 refuses it. The key is trimmed, so a trailing newline no longer counts
-  as part of it, and sessions signed before the upgrade with such a file end once.
+  than 32 characters logs a warning; 0.6.0 refuses it. The key is read as bytes (raw random keys work) and trimmed:
+  if the key file ends with a newline (as `echo` writes it), existing web logins end once after the upgrade.
 - Raft in plain HTTP on the HTTP port (a `[cluster]` with neither `raft_listen` nor `http.tls_cert`) now warns that
   it also carries forwarded passwords, and that 0.6.0 refuses it unless `cluster.legacy_raft_on_http_port = true`.
-  The new flag is accepted from 0.5.1, so a cluster can set it before upgrading to 0.6.0 (found by Patrick).
+  The new flag is accepted from 0.5.1 (it silences the warning), so a cluster can set it before upgrading to 0.6.0
+  (found by Patrick).
 
 ## [0.5.0] - 2026-11-30
 
