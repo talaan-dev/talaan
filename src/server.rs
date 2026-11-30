@@ -798,7 +798,8 @@ async fn refuse_if_cluster_exists(
             }
             Verdict::Wait(_) => {
                 tracing::info!("waiting for a majority of the members to answer before forming");
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                tokio::time::sleep(left.min(std::time::Duration::from_secs(2))).await;
             }
         }
     }
@@ -830,17 +831,22 @@ async fn ask_peer(
             "member {peer} refused the cluster secret: every member needs the same cluster.secret"
         ));
     }
-    // Any answer must be a status we can read, or we cannot tell a fresh install from a lost
-    // founder.
+    // Not a success (503 while it starts, a proxy's error page): not an answer yet. It can't
+    // vouch for "no cluster", so it counts like an unreachable member.
+    if !status.is_success() {
+        tracing::info!(peer, %status, "member did not answer with its cluster status yet");
+        return Ok(PeerAnswer::Unreachable);
+    }
+    // A success we cannot read (another version mid-upgrade, a proxy's 200 page) is a real
+    // problem, not a slow network: say so instead of waiting it out.
     match r.json::<talaan_raft::Status>().await {
-        Ok(st) if status.is_success() => Ok(if st.voters.is_empty() {
+        Ok(st) => Ok(if st.voters.is_empty() {
             PeerAnswer::NoCluster
         } else {
             PeerAnswer::InCluster
         }),
-        _ => Err(format!(
-            "member {peer} answered {status} to /raft/status; refusing to form a cluster without \
-             knowing whether one exists"
+        Err(e) => Err(format!(
+            "member {peer} answered {status} with an unreadable cluster status: {e}"
         )),
     }
 }
@@ -1036,6 +1042,48 @@ mod founder_tests {
             t.elapsed()
         );
         drop(silent);
+        // A peer that answers, but not with a status (503 while it starts): not an answer.
+        let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let busy_port = busy.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut c, _)) = busy.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf).await;
+                let _ = c
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        // A 200 that is not a status (version skew, a proxy's page): a hard error, not a wait.
+        let odd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let odd_port = odd.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut c, _)) = odd.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf).await;
+                let _ = c
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 6\r\nconnection: close\r\n\r\n<html>")
+                    .await;
+            }
+        });
+        let skew = std::collections::BTreeMap::from([(1, m(1)), (2, m(odd_port))]);
+        let e = super::refuse_if_cluster_exists(&skew, 1, "s", std::time::Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("answered 200 OK with an unreadable cluster status"),
+            "{e}"
+        );
+        let three = std::collections::BTreeMap::from([(1, m(1)), (2, m(busy_port)), (3, m(19))]);
+        let e = super::refuse_if_cluster_exists(&three, 1, "s", std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            e.contains("only 1 of 3 members"),
+            "a 503 waits, it does not abort: {e}"
+        );
         let alone = std::collections::BTreeMap::from([(1, m(1))]);
         assert!(
             super::refuse_if_cluster_exists(&alone, 1, "s", std::time::Duration::ZERO)
