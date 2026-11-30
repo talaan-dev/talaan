@@ -8,12 +8,13 @@ restore to any point in time.
 How it compares with OpenLDAP, 389 DS / FreeIPA, Active Directory, lldap, Kanidm, glauth and
 ApacheDS: [Why Talaan](https://talaan-dev.github.io/docs/about/what-makes-us-different.html).
 
-- **Small:** one binary of 14 MB with every module (7.6 MB LDAP and LDAPS only), about 38 MB
-  of memory at idle with the web UI, MCP and HTTPS on, no database or runtime to install.
+- **Small:** one binary of 14.1 MiB with every module (7.7 MiB LDAP and LDAPS only), 29–34 MiB
+  of memory at idle, no database or runtime to install.
 - **Real LDAP:** bind (simple, SASL PLAIN and EXTERNAL), search with indexes and paged results,
   add, modify, delete, rename, compare, WhoAmI, Password Modify, LDAPS and StartTLS, referrals,
   a subschema entry.
-- **Fast:** about 45,000 searches/s on a 4-core desktop, the same at 1,000 or 10,000 users.
+- **Fast:** about 17,000 searches/s on a busy 2-core host, the same at 1,000 or 10,000 users
+  ([how we measured](https://talaan-dev.github.io/docs/performance/benchmarks.html)).
 - **Grows with you:** read replicas, a Raft cluster with automatic failover, several domains,
   access rules, login lockout and rate limits, PROXY protocol behind load balancers.
 - **A web UI and an MCP server** (optional): browse, search, edit and travel back in time from a
@@ -133,7 +134,7 @@ Ready-made Grafana dashboard and Prometheus alerts, checked against a real Prome
 On Kubernetes the Helm chart installs both (`grafanaDashboard.enabled`, `prometheusRule.enabled`).
 
 Talaan uses the mimalloc allocator. Where memory matters more than speed, set
-`MIMALLOC_PURGE_DELAY=0`: idle memory drops from about 34 MB to 13 MB, at some search throughput.
+`MIMALLOC_PURGE_DELAY=0`: idle memory dropped from about 33 MB to 13 MB on v0.2, at some search throughput.
 
 ## Backup and restore
 
