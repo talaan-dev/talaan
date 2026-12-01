@@ -13,10 +13,18 @@ All notable changes to this project are documented here. The format follows
   cluster, the configured admin's Cluster page shows the Raft status of the member it asks. Directory managers (users
   the access rules let read and write everything) get the admin views and the change feed; the Cluster page and
   unlocking stay the configured admin's. Start-up fails when `assets_dir` has no `index.html`. `assets_dir` must
-  hold only the UI's build output (it's served as is, symlinks and dotfiles included): mount it read-only.
+  hold only the UI's build output (it's served as is, symlinks and dotfiles included): mount it read-only. An unknown
+  `ui` value, in the file or in `TALAAN_WEB_UI`, is refused.
 
 ### Changed
 - talaan-web 0.5.1 (from 0.4.2).
+
+## [0.5.3] - 2026-12-01
+
+### Fixed
+- The CLI (`talaan login`, `talaan backup --url`) no longer panics on a host without CA certificates (a minimal
+  container before `ca-certificates`): a plain `http://` URL works, and an `https://` one says to install
+  `ca-certificates` or point `SSL_CERT_FILE` at a CA bundle (talaan#29, found by Carl).
 
 ## [0.5.2] - 2026-12-01
 
