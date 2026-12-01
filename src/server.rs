@@ -531,13 +531,45 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                     None
                 }
             };
-            app = app.merge(talaan_web::router(
-                dir.clone(),
-                talaan_web::WebConfig {
-                    session_secret,
-                    secure_cookie: cfg.web.secure_cookie.unwrap_or(cfg.http.tls_cert.is_some()),
-                },
-            ));
+            let secure_cookie = cfg.web.secure_cookie.unwrap_or(cfg.http.tls_cert.is_some());
+            match (cfg.web.ui, &cfg.web.assets_dir) {
+                (crate::config::WebUi::Tailwind, Some(assets)) => {
+                    // The modern UI: its JSON API under /ui/api, its built files under /ui.
+                    #[allow(unused_mut)]
+                    let mut cluster = None;
+                    #[cfg(feature = "raft")]
+                    if let Some(r) = &raft {
+                        let r = r.clone();
+                        cluster = Some(talaan_web::ClusterStatus(Arc::new(move || {
+                            serde_json::to_value(talaan_raft::status(&r)).ok()
+                        })));
+                    }
+                    app = app
+                        .merge(talaan_web::router(
+                            dir.clone(),
+                            talaan_web::WebConfig {
+                                session_secret,
+                                secure_cookie,
+                                ui: talaan_web::UiMode::ApiOnly,
+                                cluster,
+                            },
+                        ))
+                        .merge(
+                            talaan_web::spa_router(assets)
+                                .map_err(|e| format!("web.assets_dir {}: {e}", assets.display()))?,
+                        );
+                }
+                _ => {
+                    app = app.merge(talaan_web::router(
+                        dir.clone(),
+                        talaan_web::WebConfig {
+                            session_secret,
+                            secure_cookie,
+                            ..Default::default()
+                        },
+                    ));
+                }
+            }
         }
         #[cfg(feature = "mcp")]
         if cfg.active("mcp") {
@@ -1486,6 +1518,126 @@ mod tests {
             start_with(&cfg, &StartOptions::default()).await.unwrap(),
             tmp,
         )
+    }
+
+    /// One HTTP/1.1 exchange (Connection: close): status, raw head, body.
+    async fn http(addr: SocketAddr, req: &str) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), c.read_to_end(&mut buf))
+            .await
+            .expect("an answer")
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body.to_string())
+    }
+
+    /// `[web] ui = "tailwind"`: the built files under /ui (index.html with a fresh CSP nonce, deep
+    /// links), /ui/api beside them, and in a cluster the configured admin's /ui/api/cluster from
+    /// talaan-raft's status.
+    #[cfg(all(feature = "web", feature = "raft"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tailwind_ui_is_served_with_its_api_and_cluster_status() {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets = tmp.path().join("ui");
+        std::fs::create_dir_all(assets.join("assets")).unwrap();
+        std::fs::write(
+            assets.join("index.html"),
+            r#"<meta name="csp-nonce" content="__CSP_NONCE__"><div id=root></div>"#,
+        )
+        .unwrap();
+        std::fs::write(assets.join("assets/app-1.js"), "1").unwrap();
+        let (http_port, raft_port) = (free_port(), free_port());
+        let text = format!(
+            "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
+             api_token = \"{token}\"\n\
+             [ldap]\nlisten = \"127.0.0.1:0\"\n[http]\nlisten = \"127.0.0.1:{http_port}\"\n\
+             [modules]\nweb = true\n[web]\nui = \"tailwind\"\nassets_dir = \"{a}\"\n\
+             [cluster]\nid = 1\nsecret = \"{secret}\"\nraft_listen = \"127.0.0.1:{raft_port}\"\n\
+             insecure_raft = true\n[cluster.members]\n1 = {{ raft_url = \"http://127.0.0.1:{raft_port}\", \
+             ldap_url = \"ldap://127.0.0.1:389\", api_url = \"http://127.0.0.1:{http_port}\" }}\n",
+            a = assets.display(),
+            token = "t".repeat(48),
+            secret = "s".repeat(32),
+        );
+        let mut cfg: Config = toml::from_str(&text).unwrap();
+        cfg.data_dir = tmp.path().join("data");
+        cfg.resolve().unwrap();
+        let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
+        let a = r.http_addr.expect("http");
+        let get = |path: &str, extra: &str| {
+            format!("GET {path} HTTP/1.1\r\nhost: ui.test\r\nconnection: close\r\n{extra}\r\n")
+        };
+
+        // The app's page, with the nonce filled in and the same nonce in the CSP.
+        let (st, head, body) = http(a, &get("/ui/", "accept: text/html\r\n")).await;
+        assert_eq!(st, 200, "{head}");
+        assert!(body.contains("id=root") && !body.contains("__CSP_NONCE__"));
+        let nonce = head
+            .split("'nonce-")
+            .nth(1)
+            .unwrap()
+            .split('\'')
+            .next()
+            .unwrap();
+        assert!(body.contains(nonce));
+        // A deep link is the app's page; a hashed asset is a file.
+        assert_eq!(
+            http(a, &get("/ui/people/x", "accept: text/html\r\n"))
+                .await
+                .0,
+            200
+        );
+        let (st, head, body) = http(a, &get("/ui/assets/app-1.js", "")).await;
+        assert_eq!((st, body.as_str()), (200, "1"));
+        assert!(head.to_ascii_lowercase().contains("immutable"));
+        // The API beside it: not signed in is its problem, never the app's page.
+        let (st, head, _) = http(a, &get("/ui/api/me", "accept: text/html\r\n")).await;
+        assert_eq!(st, 401);
+        assert!(head.to_ascii_lowercase().contains("problem+json"));
+
+        // The configured admin signs in and sees this one-member cluster.
+        let body = r#"{"username":"cn=admin,dc=example,dc=org","password":"long-enough-pass"}"#;
+        let (st, head, _) = http(
+            a,
+            &format!(
+                "POST /ui/api/session HTTP/1.1\r\nhost: ui.test\r\nconnection: close\r\n\
+                 sec-fetch-site: same-origin\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{head}");
+        let cookie = head
+            .lines()
+            .find_map(|l| {
+                l.split_once(':')
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                    .map(|(_, v)| v.trim())
+            })
+            .and_then(|c| c.split(';').next())
+            .unwrap()
+            .to_string();
+        let mut last = (0, String::new());
+        for _ in 0..100 {
+            let (st, _, b) =
+                http(a, &get("/ui/api/cluster", &format!("cookie: {cookie}\r\n"))).await;
+            last = (st, b);
+            if last.0 == 200 && last.1.contains("\"leader\":1") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(last.1.contains("\"voters\":[1]"), "{last:?}");
     }
 
     #[cfg(feature = "raft")]
