@@ -1560,7 +1560,7 @@ mod tests {
             "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
              api_token = \"{token}\"\n\
              [ldap]\nlisten = \"127.0.0.1:0\"\n[http]\nlisten = \"127.0.0.1:{http_port}\"\n\
-             [modules]\nweb = true\n[web]\nui = \"tailwind\"\nassets_dir = \"{a}\"\n\
+             [modules]\nweb = true\napi = true\nscim = true\n[web]\nui = \"tailwind\"\nassets_dir = \"{a}\"\n\
              [cluster]\nid = 1\nsecret = \"{secret}\"\nraft_listen = \"127.0.0.1:{raft_port}\"\n\
              insecure_raft = true\n[cluster.members]\n1 = {{ raft_url = \"http://127.0.0.1:{raft_port}\", \
              ldap_url = \"ldap://127.0.0.1:389\", api_url = \"http://127.0.0.1:{http_port}\" }}\n",
@@ -1604,29 +1604,32 @@ mod tests {
         assert_eq!(st, 401);
         assert!(head.to_ascii_lowercase().contains("problem+json"));
 
+        // Signs in through /ui/api/session; returns the session cookie.
+        let sign_in = async |user: &str, pw: &str| {
+            let body = format!(r#"{{"username":"{user}","password":"{pw}"}}"#);
+            let (st, head, _) = http(
+                a,
+                &format!(
+                    "POST /ui/api/session HTTP/1.1\r\nhost: ui.test\r\nconnection: close\r\n\
+                     sec-fetch-site: same-origin\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await;
+            assert_eq!(st, 200, "sign in as {user}: {head}");
+            head.lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                        .map(|(_, v)| v.trim())
+                })
+                .and_then(|c| c.split(';').next())
+                .unwrap()
+                .to_string()
+        };
         // The configured admin signs in and sees this one-member cluster.
-        let body = r#"{"username":"cn=admin,dc=example,dc=org","password":"long-enough-pass"}"#;
-        let (st, head, _) = http(
-            a,
-            &format!(
-                "POST /ui/api/session HTTP/1.1\r\nhost: ui.test\r\nconnection: close\r\n\
-                 sec-fetch-site: same-origin\r\ncontent-type: application/json\r\n\
-                 content-length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        )
-        .await;
-        assert_eq!(st, 200, "{head}");
-        let cookie = head
-            .lines()
-            .find_map(|l| {
-                l.split_once(':')
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
-                    .map(|(_, v)| v.trim())
-            })
-            .and_then(|c| c.split(';').next())
-            .unwrap()
-            .to_string();
+        let cookie = sign_in("cn=admin,dc=example,dc=org", "long-enough-pass").await;
         let mut last = (0, String::new());
         for _ in 0..100 {
             let (st, _, b) =
@@ -1638,6 +1641,41 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         assert!(last.1.contains("\"voters\":[1]"), "{last:?}");
+
+        // The UI's session cookie is never a credential for the other HTTP APIs, even sent by
+        // hand (browsers keep it to Path=/ui): no Authorization, so 401 (Patrick).
+        for path in ["/api/v1/search?filter=(uid=*)", "/scim/v2/Users"] {
+            let (st, head, _) = http(a, &get(path, &format!("cookie: {cookie}\r\n"))).await;
+            assert_eq!(st, 401, "{path} with the admin's UI cookie: {head}");
+        }
+
+        // A signed-in user who isn't the configured admin: no cluster status. (The founder creates
+        // ou=people once the cluster has formed: retry until it's there.)
+        let ann_entry = talaan_core::Entry::new("uid=ann,ou=people,dc=example,dc=org")
+            .with("objectClass", &["inetOrgPerson"])
+            .with("uid", &["ann"])
+            .with("cn", &["Ann"])
+            .with("sn", &["A"])
+            .with("userPassword", &["ann-password-1"]);
+        let admin = talaan_core::Principal::Admin("cn=test".into());
+        let mut added: Result<(), _> = Err(talaan_core::DirError::NoSuchObject);
+        for _ in 0..50 {
+            // A cluster write blocks on Raft: off the async threads.
+            let (d, who, e) = (r.directory.clone(), admin.clone(), ann_entry.clone());
+            added = tokio::task::spawn_blocking(move || d.add(&who, e))
+                .await
+                .unwrap()
+                .map(|_| ());
+            if added.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        added.unwrap();
+        let ann = sign_in("ann", "ann-password-1").await;
+        let (st, _, b) = http(a, &get("/ui/api/cluster", &format!("cookie: {ann}\r\n"))).await;
+        assert_eq!(st, 403, "{b}");
+        assert!(b.contains("forbidden"), "{b}");
     }
 
     #[cfg(feature = "raft")]
