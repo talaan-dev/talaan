@@ -397,6 +397,10 @@ pub struct WebUiConfig {
     /// With `ui = "tailwind"`: the directory holding talaan-web-tailwind's built files (its
     /// image copies them there). Mount it read-only into Talaan.
     pub assets_dir: Option<PathBuf>,
+    /// A `TALAAN_WEB_UI` value that is neither `classic` nor `tailwind`: refused by `resolve`, as
+    /// the same typo in the file is.
+    #[serde(skip)]
+    pub ui_from_env_invalid: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -635,7 +639,8 @@ impl Config {
         match get("TALAAN_WEB_UI").as_deref() {
             Some("tailwind") => self.web.ui = WebUi::Tailwind,
             Some("classic") => self.web.ui = WebUi::Classic,
-            _ => {}
+            Some(other) => self.web.ui_from_env_invalid = Some(other.to_string()),
+            None => {}
         }
         if let Some(url) = get("TALAAN_WEBHOOK_URL") {
             self.webhooks.push(WebhookConfig {
@@ -722,6 +727,11 @@ impl Config {
                 );
             }
             self.web.session_secret = Some(key.to_vec());
+        }
+        if let Some(v) = &self.web.ui_from_env_invalid {
+            return Err(format!(
+                "TALAAN_WEB_UI must be classic or tailwind, not {v:?}"
+            ));
         }
         if self.web.ui == WebUi::Tailwind {
             match &self.web.assets_dir {
@@ -1299,6 +1309,15 @@ mod tests {
             WebUi::Tailwind
         );
         assert!(toml::from_str::<Config>("suffix = \"dc=x\"\n[web]\nui = \"fancy\"").is_err());
+        // The same typo in the environment is an error too, not a silent fallback to classic.
+        let mut c: Config = toml::from_str("suffix = \"dc=x\"").unwrap();
+        c.admin_password = Some("long-enough-pass".into());
+        c.apply_env(|k| (k == "TALAAN_WEB_UI").then(|| "tailwnd".to_string()));
+        let e = c.resolve().unwrap_err();
+        assert!(
+            e.contains("TALAAN_WEB_UI must be classic or tailwind"),
+            "{e}"
+        );
     }
 
     #[test]
