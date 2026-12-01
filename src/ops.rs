@@ -154,10 +154,30 @@ pub fn backup_offline(cfg: &Config, out: &Path) -> Result<u64, String> {
     Ok(n)
 }
 
+/// The HTTP client for `url`. Building it loads the system's CA certificates, and fails on a host
+/// that has none (a minimal container): a plain `http://` URL needs none, so it is built without
+/// them; for `https://` the error says what to install, instead of a panic (`Client::new()`).
+#[cfg(feature = "api")]
+pub fn http_client(url: &str) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder().build().or_else(|e| {
+        if url.trim_start().to_ascii_lowercase().starts_with("http://") {
+            reqwest::Client::builder()
+                .tls_certs_only([])
+                .build()
+                .map_err(|e| format!("{url}: {e}"))
+        } else {
+            Err(format!(
+                "{url}: no CA certificates found on this host ({e}): install ca-certificates, \
+                 or point SSL_CERT_FILE at a CA bundle"
+            ))
+        }
+    })
+}
+
 /// Online backup through `/api/v1/backup` with a token or a login.
 #[cfg(feature = "api")]
 pub async fn backup_online(url: &str, auth: Auth, out: &Path) -> Result<u64, String> {
-    let client = reqwest::Client::new();
+    let client = http_client(url)?;
     let mut w = open_output(out)?;
     let (mut after, mut n) = (0u64, 0u64);
     loop {
@@ -363,7 +383,7 @@ impl SavedLogin {
 /// Check a login against a server: any authenticated read of the API.
 #[cfg(feature = "api")]
 pub async fn check_login(url: &str, auth: &Auth) -> Result<(), String> {
-    let req = reqwest::Client::new()
+    let req = http_client(url)?
         .get(format!("{}/api/v1/events", url.trim_end_matches('/')))
         .query(&[("limit", 1)]);
     let req = match auth {
