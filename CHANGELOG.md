@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- The CLI (`talaan login`, `talaan backup --url`) no longer panics on a host without CA certificates (a minimal
+  container before `ca-certificates`): a plain `http://` URL works, and an `https://` one says to install
+  `ca-certificates` or point `SSL_CERT_FILE` at a CA bundle (talaan#29, found by Carl).
+
 ## [0.5.2] - 2026-12-01
 
 ### Security
