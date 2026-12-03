@@ -1703,6 +1703,34 @@ mod tests {
     #[cfg(all(feature = "web", feature = "gateway"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_must_change_user_is_refused_by_the_gateway() {
+        let (st, head) = must_change_at_the_gateway("").await;
+        assert_eq!(st, 403, "{head}");
+        assert!(
+            head.contains("x-talaan-reason: password-change-required"),
+            "{head}"
+        );
+        assert!(!head.contains("location:"), "{head}");
+    }
+
+    /// The same with `[gateway] change_password_url`: a 303 there.
+    #[cfg(all(feature = "web", feature = "gateway"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_must_change_user_is_sent_to_change_password_url() {
+        let (st, head) = must_change_at_the_gateway(
+            "change_password_url = \"https://id.example.org/ui/change-password\"\n",
+        )
+        .await;
+        assert_eq!(st, 303, "{head}");
+        assert!(
+            head.contains("location: https://id.example.org/ui/change-password"),
+            "{head}"
+        );
+    }
+
+    /// Starts web + gateway (`gateway_extra` appended to `[gateway]`), resets Ann through /ui/api
+    /// with must_change, and returns /gateway/auth's status and lower-cased head for her.
+    #[cfg(all(feature = "web", feature = "gateway"))]
+    async fn must_change_at_the_gateway(gateway_extra: &str) -> (u16, String) {
         let tmp = tempfile::tempdir().unwrap();
         let assets = tmp.path().join("ui");
         std::fs::create_dir_all(&assets).unwrap();
@@ -1712,7 +1740,7 @@ mod tests {
             "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
              [ldap]\nlisten = \"127.0.0.1:0\"\n[http]\nlisten = \"127.0.0.1:{http_port}\"\n\
              [modules]\nweb = true\ngateway = true\n[web]\nui = \"tailwind\"\nassets_dir = '{a}'\n\
-             [gateway]\ncache_ttl = \"30s\"\n",
+             [gateway]\ncache_ttl = \"30s\"\n{gateway_extra}",
             a = assets.display(),
         );
         let mut cfg: Config = toml::from_str(&text).unwrap();
@@ -1794,15 +1822,11 @@ mod tests {
         assert!((200..300).contains(&st), "{head}\n{body}");
         assert!(r.directory.must_change_password(dn));
 
-        // Forward-auth: 403 with the reason and no identity, not a 200 (talaan-gateway 0.5.1).
+        // Forward-auth: never a 200 (talaan-gateway 0.5.1 gave one), and no identity headers.
         let (st, head, _) = gw("YW5uOkFubi1yZXNldC1wdy0x").await; // ann:Ann-reset-pw-1
-        assert_eq!(st, 403, "{head}");
         let head = head.to_ascii_lowercase();
-        assert!(
-            head.contains("x-talaan-reason: password-change-required"),
-            "{head}"
-        );
         assert!(!head.contains("x-talaan-user"), "{head}");
+        (st, head)
     }
 
     #[cfg(feature = "raft")]
