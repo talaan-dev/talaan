@@ -179,17 +179,26 @@ impl Output {
                 let ctx = |e: std::io::Error| format!("{}: {e}", part.display());
                 w.flush().map_err(ctx)?;
                 w.get_ref().sync_all().map_err(ctx)?;
-                if path.exists() {
-                    return Err(format!(
-                        "{} appeared meanwhile: the backup is left in {}",
-                        path.display(),
-                        part.display()
-                    ));
-                }
-                std::fs::rename(&*part, &*path).map_err(|e| {
-                    format!("renaming {} to {}: {e}", part.display(), path.display())
-                })?;
+                // Complete and synced from here on: whatever fails next, keep it (Drop won't delete).
                 *done = true;
+                let kept = |why: String| format!("{why}: the backup is kept in {}", part.display());
+                // A hard link never replaces an existing file; then drop the .part name.
+                match std::fs::hard_link(&*part, &*path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&*part);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(kept(format!("{} appeared meanwhile", path.display())));
+                    }
+                    // A filesystem without hard links: rename, after checking (a small race).
+                    Err(_) => {
+                        if path.exists() {
+                            return Err(kept(format!("{} appeared meanwhile", path.display())));
+                        }
+                        std::fs::rename(&*part, &*path)
+                            .map_err(|e| kept(format!("renaming to {}: {e}", path.display())))?;
+                    }
+                }
                 #[cfg(unix)]
                 if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                     // The rename itself survives a crash only once the directory is synced.
@@ -619,6 +628,20 @@ mod output_tests {
             writeln!(w, "partial").unwrap();
         }
         assert!(!out2.exists() && !dir.path().join("c.jsonl.part").exists());
+        // The target appears while the backup runs: the finished backup is kept as .part, the
+        // other file untouched (Franco's catch: Drop used to delete it).
+        let out3 = dir.path().join("e.jsonl");
+        let part3 = dir.path().join("e.jsonl.part");
+        let mut w = Output::open(&out3).unwrap();
+        writeln!(w, "kept").unwrap();
+        std::fs::write(&out3, "someone else's").unwrap();
+        let e = w.finish().unwrap_err();
+        assert!(
+            e.contains("appeared meanwhile") && e.contains("kept in"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&part3).unwrap(), "kept\n");
+        assert_eq!(std::fs::read_to_string(&out3).unwrap(), "someone else's");
         // A stale .part (a killed run): a clear error naming it, not a silent overwrite.
         std::fs::write(dir.path().join("d.jsonl.part"), "old").unwrap();
         let e = Output::open(&dir.path().join("d.jsonl")).err().unwrap();

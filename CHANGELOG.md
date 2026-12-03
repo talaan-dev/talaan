@@ -29,8 +29,9 @@ All notable changes to this project are documented here. The format follows
   upgrading:** if you mount your own talaan.toml, make its `data_dir` match where your volume is mounted (or remove
   the line), or the server starts on an empty directory; nothing is deleted.
 - **`talaan backup -o <file>` never leaves a short file under the real name.** It writes `<file>.part`, syncs it,
-  then renames it into place; on any error (or if the server goes away) the `.part` is removed. A leftover `.part`
-  from a killed run is reported instead of overwritten, and an existing `<file>` is never replaced.
+  then moves it into place without ever replacing an existing `<file>`. An error before it's complete (or the server
+  going away) removes the `.part`; a complete backup is never deleted (if `<file>` appeared meanwhile, it's kept as
+  `<file>.part`). A leftover `.part` from a killed run is reported instead of overwritten.
 
 ## [0.5.3] - 2026-12-01
 
