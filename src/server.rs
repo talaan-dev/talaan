@@ -246,6 +246,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         .with_vendor_version(env!("CARGO_PKG_VERSION"))
         .with_api_token(cfg.api_token.clone())
         .with_observer(observer.clone())
+        .with_warnings(warnings_to_log())
         .with_suffixes(&cfg.additional_suffixes)
         .map_err(|e| format!("additional_suffixes: {e}"))?
         .with_acl(acl, cfg.access.keep_default_rules)
@@ -519,13 +520,15 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 .iter()
                 .map(|s| s.parse())
                 .collect::<Result<_, String>>()?;
-            app = app.merge(talaan_gateway::router(
-                dir.clone(),
-                c,
-                talaan_gateway::GatewayConfig {
-                    trusted_proxies: trusted,
-                },
-            ));
+            // Fields a later talaan-gateway adds take its defaults (HIGH-1: 0.5.1 had only one).
+            #[allow(clippy::needless_update)]
+            let gw = talaan_gateway::GatewayConfig {
+                trusted_proxies: trusted,
+                change_password_url: cfg.gateway.change_password_url.clone(),
+                allow_pending_password_change: cfg.gateway.allow_pending_password_change,
+                ..Default::default()
+            };
+            app = app.merge(talaan_gateway::router(dir.clone(), c, gw));
         }
         #[cfg(feature = "raft")]
         if let (Some(r), Some((_, _, secret)), Some(c)) = (&raft, &cluster, &cfg.cluster) {
@@ -1475,6 +1478,11 @@ fn hsts_layer(app: axum::Router, value: Option<String>) -> axum::Router {
     ))
 }
 
+/// Operator warnings from talaan-core (e.g. a stored hash too costly to check) into the log.
+fn warnings_to_log() -> talaan_core::WarningSink {
+    Arc::new(|m: &str| tracing::warn!("{m}"))
+}
+
 /// Password checks hold `m_kib` each, up to `max` at once. Refuse to start when that (plus room
 /// for the rest of the server) can't fit the container's memory limit: an out-of-memory kill
 /// loop is worse than a clear error (Patrick). Unlimited or unknown: a line in the log.
@@ -1748,6 +1756,226 @@ mod tests {
         cfg.data_dir = tmp.path().into();
         cfg.resolve().unwrap();
         (cfg, tmp)
+    }
+
+    /// HIGH-1 (0.6.0 review): with enforcement on (the default), an admin's /ui/api reset with
+    /// must_change marks the user, and forward-auth then refuses them with the reason header.
+    #[cfg(all(feature = "web", feature = "gateway"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_must_change_user_is_refused_by_the_gateway() {
+        let (st, head) = must_change_at_the_gateway("").await;
+        assert_eq!(st, 403, "{head}");
+        assert!(
+            head.contains("x-talaan-reason: password-change-required"),
+            "{head}"
+        );
+        assert!(!head.contains("location:"), "{head}");
+    }
+
+    /// The same with `[gateway] change_password_url`: a 303 there.
+    #[cfg(all(feature = "web", feature = "gateway"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_must_change_user_is_sent_to_change_password_url() {
+        let (st, head) = must_change_at_the_gateway(
+            "change_password_url = \"https://id.example.org/ui/change-password\"\n",
+        )
+        .await;
+        assert_eq!(st, 303, "{head}");
+        assert!(
+            head.contains("location: https://id.example.org/ui/change-password"),
+            "{head}"
+        );
+    }
+
+    /// A stored hash too costly to check (imported before 0.6.0; here over the caps, t=11): every
+    /// login with it is counted in talaan_password_checks_skipped_total, and the log names the
+    /// account once (rate-limited), so it isn't a silent "wrong password".
+    #[cfg(feature = "metrics")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hash_too_costly_to_check_is_counted_and_logged_once() {
+        use talaan_core::EntryStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let ted = "uid=ted,dc=example,dc=org";
+        {
+            // Planted straight into the store: an import of it is refused since core 0.4.13.
+            let s = RedbStore::open(&data.join("talaan.redb")).unwrap();
+            let e = talaan_core::Entry::new(ted)
+                .with("objectClass", &["inetOrgPerson"])
+                .with("uid", &["ted"])
+                .with("cn", &["Ted"])
+                .with("sn", &["T"])
+                .with(
+                    "userPassword",
+                    &["{ARGON2}$argon2id$v=19$m=19456,t=11,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g"],
+                );
+            s.import(&talaan_core::DirectoryEvent {
+                seq: s.head().unwrap() + 1,
+                at_ms: 1,
+                actor: "cn=admin,dc=example,dc=org".into(),
+                dn: ted.into(),
+                kind: talaan_core::EventKind::Added,
+                entry: Some(e),
+                from: None,
+            })
+            .unwrap();
+        }
+        let http_port = free_port();
+        let text = format!(
+            "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
+             [ldap]\nlisten = \"127.0.0.1:0\"\n[http]\nlisten = \"127.0.0.1:{http_port}\"\n\
+             [modules]\nmetrics = true\n"
+        );
+        let mut cfg: Config = toml::from_str(&text).unwrap();
+        cfg.data_dir = data;
+        cfg.resolve().unwrap();
+        let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
+
+        // The log, captured on this thread: the binds below run here.
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        {
+            let _g = tracing::subscriber::set_default(sub);
+            let c = talaan_core::Client::default();
+            assert!(r.directory.bind(&c, ted, "anything").is_err());
+            assert!(r.directory.bind(&c, ted, "anything").is_err());
+        }
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            log.matches("password check skipped for").count(),
+            1,
+            "{log}"
+        );
+        assert!(log.contains("WARN") && log.contains(ted), "{log}");
+
+        let (st, _, body) = http(
+            r.http_addr.expect("http"),
+            "GET /metrics HTTP/1.1\r\nhost: m.test\r\nconnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(
+            body.contains(r#"talaan_password_checks_skipped_total{reason="over_budget"} 2"#),
+            "{body}"
+        );
+    }
+
+    /// Starts web + gateway (`gateway_extra` appended to `[gateway]`), resets Ann through /ui/api
+    /// with must_change, and returns /gateway/auth's status and lower-cased head for her.
+    #[cfg(all(feature = "web", feature = "gateway"))]
+    async fn must_change_at_the_gateway(gateway_extra: &str) -> (u16, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets = tmp.path().join("ui");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("index.html"), "<div id=root></div>").unwrap();
+        let http_port = free_port();
+        let text = format!(
+            "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
+             [ldap]\nlisten = \"127.0.0.1:0\"\n[http]\nlisten = \"127.0.0.1:{http_port}\"\n\
+             [modules]\nweb = true\ngateway = true\n[web]\nui = \"tailwind\"\nassets_dir = '{a}'\n\
+             [gateway]\ncache_ttl = \"30s\"\n{gateway_extra}",
+            a = assets.display(),
+        );
+        let mut cfg: Config = toml::from_str(&text).unwrap();
+        cfg.data_dir = tmp.path().join("data");
+        cfg.resolve().unwrap();
+        let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
+        let a = r.http_addr.expect("http");
+        let dn = "uid=ann,ou=people,dc=example,dc=org";
+        let admin = talaan_core::Principal::Admin("cn=test".into());
+        let ou = talaan_core::Entry::new("ou=people,dc=example,dc=org")
+            .with("objectClass", &["organizationalUnit"])
+            .with("ou", &["people"]);
+        let _ = r.directory.add(&admin, ou); // may exist already
+        r.directory
+            .add(
+                &admin,
+                talaan_core::Entry::new(dn)
+                    .with("objectClass", &["inetOrgPerson"])
+                    .with("uid", &["ann"])
+                    .with("cn", &["Ann"])
+                    .with("sn", &["A"])
+                    .with("userPassword", &["ann-password-1"]),
+            )
+            .unwrap();
+        // Basic credentials, base64 of "ann:<password>".
+        let gw = async |b: &str| {
+            http(
+                a,
+                &format!(
+                    "GET /gateway/auth HTTP/1.1\r\nhost: app.test\r\nconnection: close\r\n\
+                     authorization: Basic {b}\r\n\r\n"
+                ),
+            )
+            .await
+        };
+        assert_eq!(gw("YW5uOmFubi1wYXNzd29yZC0x").await.0, 200); // ann:ann-password-1
+
+        // The configured admin resets Ann's password through /ui/api, asking for a new one.
+        let post = |path: &str, extra: &str, body: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\nhost: ui.test\r\nconnection: close\r\n\
+                 sec-fetch-site: same-origin\r\ncontent-type: application/json\r\n{extra}\
+                 content-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let (st, head, body) = http(
+            a,
+            &post(
+                "/ui/api/session",
+                "",
+                r#"{"username":"cn=admin,dc=example,dc=org","password":"long-enough-pass"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{head}");
+        let cookie = head
+            .lines()
+            .find_map(|l| {
+                l.split_once(':')
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                    .map(|(_, v)| v.trim().split(';').next().unwrap().to_string())
+            })
+            .unwrap();
+        let csrf = serde_json::from_str::<serde_json::Value>(&body).unwrap()["csrf"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let reset = format!(r#"{{"dn":"{dn}","new":"Ann-reset-pw-1","must_change":true}}"#);
+        let (st, head, body) = http(
+            a,
+            &post(
+                "/ui/api/password/reset",
+                &format!("cookie: {cookie}\r\nx-csrf-token: {csrf}\r\n"),
+                &reset,
+            ),
+        )
+        .await;
+        assert!((200..300).contains(&st), "{head}\n{body}");
+        assert!(r.directory.must_change_password(dn));
+
+        // Forward-auth: never a 200 (talaan-gateway 0.5.1 gave one), and no identity headers.
+        let (st, head, _) = gw("YW5uOkFubi1yZXNldC1wdy0x").await; // ann:Ann-reset-pw-1
+        let head = head.to_ascii_lowercase();
+        assert!(!head.contains("x-talaan-user"), "{head}");
+        (st, head)
     }
 
     #[cfg(feature = "raft")]
