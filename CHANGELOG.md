@@ -52,6 +52,11 @@ All notable changes to this project are documented here. The format follows
   counted in `talaan_password_checks_skipped_total{reason="over_budget"}`, and the log warns, naming the account and
   the fix (raise those settings, or reset the password), at most once per account every 10 minutes.
 
+- `deploy/monitoring/prometheus/talaan-spray-alerts.yaml`: `TalaanSlowPasswordSpray` (failed logins across all
+  members above 1 per 10 s for 30 minutes; it counts wrong API tokens too), `TalaanIpLocked` (an address locked out)
+  and `TalaanPasswordChecksSkipped` (logins hitting a stored hash too costly to check: more memory than the password
+  checks are budgeted for, or over the caps). The same file the Helm chart installs.
+
 ### Changed
 - **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
   default): before upgrading, as the admin, find them with `(pwdReset=TRUE)` and clear stale marks (talaan-migrate
@@ -73,6 +78,7 @@ All notable changes to this project are documented here. The format follows
 - **`[access] admin_only_account_state` on by default:** only the configured admin (and the API token) sets or
   clears `talaanLockedUntil` and `pwdAccountLockedTime` (so SCIM `active`), whatever the access rules say. Set it to
   `false` to let the rules decide, as in 0.5.x.
+- `TalaanBindFailureSpike` counts failed logins over any protocol (`talaan_logins_total`), not only LDAP binds.
 
 ### Fixed
 - **A config file's `data_dir` is no longer overridden by the image.** The container image (and the systemd unit) set

@@ -125,6 +125,9 @@ Ready-made Grafana dashboard and Prometheus alerts, checked against a real Prome
   resources
 - [deploy/monitoring/prometheus/talaan-alerts.yaml](deploy/monitoring/prometheus/talaan-alerts.yaml):
   down, error ratio, slow searches, bind-failure spikes, webhook failures
+- [deploy/monitoring/prometheus/talaan-spray-alerts.yaml](deploy/monitoring/prometheus/talaan-spray-alerts.yaml):
+  a slow password spray across the cluster, an address locked out, logins hitting a stored hash too costly to
+  check (0.6.0)
 - [deploy/monitoring/prometheus/talaan-transport-alerts.yaml](deploy/monitoring/prometheus/talaan-transport-alerts.yaml)
   (opt-in, 0.6.0+): LDAP logins with clear-text passwords, the evidence before `[security] require_tls_for_bind`
 
