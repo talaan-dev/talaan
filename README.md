@@ -160,6 +160,7 @@ A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
 | `TALAAN_LDAP_LISTEN`, `TALAAN_LDAPS_LISTEN` | listeners |
 | `TALAAN_TLS_CERT`, `TALAAN_TLS_KEY` | PEM files for LDAPS |
 | `TALAAN_HTTP_TLS_CERT`, `TALAAN_HTTP_TLS_KEY` | PEM files for HTTPS on the HTTP port |
+| `TALAAN_HTTP_HSTS_MAX_AGE` | `[http] hsts_max_age`: Strict-Transport-Security over HTTPS, seconds (default one year, `0` off) |
 | `TALAAN_CLIENT_CA` | CA for client certificates (SASL EXTERNAL) |
 | `TALAAN_WEB_SESSION_SECRET_FILE` | key that signs web UI sessions: at least 32 bytes (`openssl rand -base64 48`) |
 | `TALAAN_HTTP_LISTEN` | HTTP listener |

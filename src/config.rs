@@ -500,6 +500,31 @@ pub struct HttpConfig {
     /// Serve HTTPS with this PEM certificate chain and key (both, or neither).
     pub tls_cert: Option<PathBuf>,
     pub tls_key: Option<PathBuf>,
+    /// Strict-Transport-Security on every response when this listener serves HTTPS: browsers then
+    /// refuse plain HTTP to this host for that long. Seconds; 0 turns it off. Default one year.
+    pub hsts_max_age: u64,
+    /// Add `includeSubDomains` (every subdomain must serve HTTPS too). Default off.
+    pub hsts_include_subdomains: bool,
+    /// Add `preload` (for browsers' built-in HSTS lists; hard to undo). Needs include_subdomains
+    /// and at least a year. Default off.
+    pub hsts_preload: bool,
+}
+
+impl HttpConfig {
+    /// The Strict-Transport-Security value, when this listener serves HTTPS and HSTS is on.
+    pub fn hsts(&self) -> Option<String> {
+        if self.tls_cert.is_none() || self.hsts_max_age == 0 {
+            return None;
+        }
+        let mut v = format!("max-age={}", self.hsts_max_age);
+        if self.hsts_include_subdomains {
+            v.push_str("; includeSubDomains");
+        }
+        if self.hsts_preload {
+            v.push_str("; preload");
+        }
+        Some(v)
+    }
 }
 
 /// `[web]`: the web UI (module `web`) at `/ui`.
@@ -645,6 +670,9 @@ impl Default for HttpConfig {
             listen: "0.0.0.0:8080".into(),
             tls_cert: None,
             tls_key: None,
+            hsts_max_age: 31_536_000,
+            hsts_include_subdomains: false,
+            hsts_preload: false,
         }
     }
 }
@@ -780,6 +808,9 @@ impl Config {
         path(&mut self.ldap.tls_key, "TALAAN_TLS_KEY");
         path(&mut self.http.tls_cert, "TALAAN_HTTP_TLS_CERT");
         path(&mut self.http.tls_key, "TALAAN_HTTP_TLS_KEY");
+        if let Some(v) = get("TALAAN_HTTP_HSTS_MAX_AGE").and_then(|v| v.trim().parse().ok()) {
+            self.http.hsts_max_age = v;
+        }
         path(
             &mut self.web.session_secret_file,
             "TALAAN_WEB_SESSION_SECRET_FILE",
@@ -870,6 +901,15 @@ impl Config {
                 ));
             }
             self.web.session_secret = Some(key.to_vec());
+        }
+        if self.http.hsts_preload
+            && (!self.http.hsts_include_subdomains || self.http.hsts_max_age < 31_536_000)
+        {
+            return Err(
+                "http.hsts_preload needs hsts_include_subdomains = true and hsts_max_age of at \
+                        least 31536000 (one year), as the browsers' preload lists require"
+                    .into(),
+            );
         }
         if let Some(v) = &self.web.ui_from_env_invalid {
             return Err(format!(
@@ -1737,6 +1777,35 @@ mod account_state_tests {
         );
         assert!(!rule("\"write\"", "attributes = [\"mail\"]").rules_write_account_state());
         assert!(!rule("\"read\"", "").rules_write_account_state());
+    }
+}
+
+#[cfg(test)]
+mod hsts_tests {
+    use super::*;
+
+    #[test]
+    fn hsts_only_over_https_and_as_configured() {
+        let mut h = HttpConfig::default();
+        assert_eq!(h.hsts(), None, "plain HTTP never sends HSTS");
+        h.tls_cert = Some("cert.pem".into());
+        assert_eq!(h.hsts().as_deref(), Some("max-age=31536000"));
+        h.hsts_include_subdomains = true;
+        h.hsts_preload = true;
+        assert_eq!(
+            h.hsts().as_deref(),
+            Some("max-age=31536000; includeSubDomains; preload")
+        );
+        h.hsts_max_age = 0;
+        assert_eq!(h.hsts(), None, "0 turns it off");
+        // preload without includeSubDomains or a year is refused at start-up.
+        let mut c: Config =
+            toml::from_str("suffix = \"dc=x\"\n[http]\nhsts_preload = true\n").unwrap();
+        c.admin_password = Some("long-enough-pass".into());
+        assert!(c.resolve().unwrap_err().contains("hsts_preload"));
+        let mut c = Config::default();
+        c.apply_env(|k| (k == "TALAAN_HTTP_HSTS_MAX_AGE").then(|| "600".to_string()));
+        assert_eq!(c.http.hsts_max_age, 600);
     }
 }
 
