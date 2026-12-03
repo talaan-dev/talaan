@@ -177,11 +177,12 @@ impl GatewayConfig {
             Some(u)
                 if !(u.starts_with("https://")
                     || u.starts_with("http://")
-                    || u.starts_with('/'))
+                    // A path, not `//host` or `/\host` (protocol-relative: another site).
+                    || (u.starts_with('/') && !u.starts_with("//") && !u.starts_with("/\\")))
                     || u.chars().any(|c| c.is_whitespace() || c.is_control()) =>
             {
                 Err(format!(
-                    "gateway.change_password_url {u:?}: must be an http(s) URL or a path starting with /, without spaces"
+                    "gateway.change_password_url {u:?}: must be an http(s) URL or a path starting with a single /, without spaces"
                 ))
             }
             _ => Ok(()),
@@ -1906,6 +1907,8 @@ mod password_config_tests {
             "https://x/a b",
             "/x\n",
             "javascript:alert(1)",
+            "//evil.example/x",
+            "/\\evil.example/x",
         ] {
             assert!(
                 gw(bad).unwrap_err().contains("change_password_url"),
