@@ -246,6 +246,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         .with_vendor_version(env!("CARGO_PKG_VERSION"))
         .with_api_token(cfg.api_token.clone())
         .with_observer(observer.clone())
+        .with_warnings(warnings_to_log())
         .with_suffixes(&cfg.additional_suffixes)
         .map_err(|e| format!("additional_suffixes: {e}"))?
         .with_acl(acl, cfg.access.keep_default_rules)
@@ -1477,6 +1478,11 @@ fn hsts_layer(app: axum::Router, value: Option<String>) -> axum::Router {
     ))
 }
 
+/// Operator warnings from talaan-core (e.g. a stored hash too costly to check) into the log.
+fn warnings_to_log() -> talaan_core::WarningSink {
+    Arc::new(|m: &str| tracing::warn!("{m}"))
+}
+
 /// Password checks hold `m_kib` each, up to `max` at once. Refuse to start when that (plus room
 /// for the rest of the server) can't fit the container's memory limit: an out-of-memory kill
 /// loop is worse than a clear error (Patrick). Unlimited or unknown: a line in the log.
@@ -1778,6 +1784,95 @@ mod tests {
         assert!(
             head.contains("location: https://id.example.org/ui/change-password"),
             "{head}"
+        );
+    }
+
+    /// A stored hash too costly to check (imported before 0.6.0; here over the caps, t=11): every
+    /// login with it is counted in talaan_password_checks_skipped_total, and the log names the
+    /// account once (rate-limited), so it isn't a silent "wrong password".
+    #[cfg(feature = "metrics")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hash_too_costly_to_check_is_counted_and_logged_once() {
+        use talaan_core::EntryStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let ted = "uid=ted,dc=example,dc=org";
+        {
+            // Planted straight into the store: an import of it is refused since core 0.4.13.
+            let s = RedbStore::open(&data.join("talaan.redb")).unwrap();
+            let e = talaan_core::Entry::new(ted)
+                .with("objectClass", &["inetOrgPerson"])
+                .with("uid", &["ted"])
+                .with("cn", &["Ted"])
+                .with("sn", &["T"])
+                .with(
+                    "userPassword",
+                    &["{ARGON2}$argon2id$v=19$m=19456,t=11,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g"],
+                );
+            s.import(&talaan_core::DirectoryEvent {
+                seq: s.head().unwrap() + 1,
+                at_ms: 1,
+                actor: "cn=admin,dc=example,dc=org".into(),
+                dn: ted.into(),
+                kind: talaan_core::EventKind::Added,
+                entry: Some(e),
+                from: None,
+            })
+            .unwrap();
+        }
+        let http_port = free_port();
+        let text = format!(
+            "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
+             [ldap]\nlisten = \"127.0.0.1:0\"\n[http]\nlisten = \"127.0.0.1:{http_port}\"\n\
+             [modules]\nmetrics = true\n"
+        );
+        let mut cfg: Config = toml::from_str(&text).unwrap();
+        cfg.data_dir = data;
+        cfg.resolve().unwrap();
+        let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
+
+        // The log, captured on this thread: the binds below run here.
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        {
+            let _g = tracing::subscriber::set_default(sub);
+            let c = talaan_core::Client::default();
+            assert!(r.directory.bind(&c, ted, "anything").is_err());
+            assert!(r.directory.bind(&c, ted, "anything").is_err());
+        }
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            log.matches("password check skipped for").count(),
+            1,
+            "{log}"
+        );
+        assert!(log.contains("WARN") && log.contains(ted), "{log}");
+
+        let (st, _, body) = http(
+            r.http_addr.expect("http"),
+            "GET /metrics HTTP/1.1\r\nhost: m.test\r\nconnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(
+            body.contains(r#"talaan_password_checks_skipped_total{reason="over_budget"} 2"#),
+            "{body}"
         );
     }
 

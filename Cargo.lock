@@ -2458,9 +2458,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.13"
+version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b60ee30c2c9e94ee303d1bb541c66c408dbfffc7c0ceea1de3058e050a34d91"
+checksum = "647b5d9872c5e7bafe74535d76520f18c8f34726289a96aa32a802d8c8e119c4"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2520,9 +2520,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-metrics"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e327f3783a0936a26b8d56e50ec1e7d7645932f8c996de63f25d0ab5a789fd4f"
+checksum = "5807c289c9c80380f73d09b0b961e190ebacc5805698b83589f87190ed69f274"
 dependencies = [
  "prometheus-client",
  "talaan-core",

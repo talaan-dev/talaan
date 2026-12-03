@@ -46,11 +46,17 @@ All notable changes to this project are documented here. The format follows
   clients that logged in with a clear-text password in the last hour. Behind a balancer that terminates TLS, binds
   count as `plain`: read it together with your network path before setting `[security] require_tls_for_bind`.
 
+- **A login whose stored hash is too costly to check is no longer silent** (talaan-core 0.4.14): such a hash (more
+  memory than `limits.max_concurrent_hashes` × `[password] argon2_memory_kib`, or over the caps: 1 GiB, t=10, p=16;
+  usually imported from another system) is never checked, so the login fails like a wrong password. Each one is now
+  counted in `talaan_password_checks_skipped_total{reason="over_budget"}`, and the log warns, naming the account and
+  the fix (raise those settings, or reset the password), at most once per account every 10 minutes.
+
 ### Changed
 - **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
   default): before upgrading, as the admin, find them with `(pwdReset=TRUE)` and clear stale marks (talaan-migrate
   0.4.1's dry run lists them), or set `enforce_must_change = false` to keep 0.5.x's behaviour.
-- talaan-core 0.4.13, talaan-ldap 0.4.2, talaan-metrics 0.4.3, talaan-gateway 0.6.0 (from 0.5.1), talaan-web 0.5.5
+- talaan-core 0.4.14, talaan-ldap 0.4.2, talaan-metrics 0.4.4, talaan-gateway 0.6.0 (from 0.5.1), talaan-web 0.5.5
   (from 0.4.2).
 - **New passwords need 8 characters on every path.** The `[password]` default `min_length` (8) applies to SCIM and
   LDAP provisioning and to admin resets too, which accepted any length before; a provisioning tool that sets short
