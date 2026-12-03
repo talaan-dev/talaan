@@ -53,7 +53,7 @@ All notable changes to this project are documented here. The format follows
   the fix (raise those settings, or reset the password), at most once per account every 10 minutes.
 
 - `deploy/monitoring/prometheus/talaan-spray-alerts.yaml`: `TalaanSlowPasswordSpray` (failed logins across all
-  members above 1 per 10 s for 30 minutes; it counts wrong API tokens too) `TalaanIpLocked` (an address locked out)
+  members above 1 per 10 s for 30 minutes; it counts wrong API tokens too), `TalaanIpLocked` (an address locked out)
   and `TalaanPasswordChecksSkipped` (logins hitting a stored hash too costly to check: more memory than the password
   checks are budgeted for, or over the caps). The same file the Helm chart installs.
 
