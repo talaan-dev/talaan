@@ -206,9 +206,8 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     if !cfg.access.admin_only_account_state && cfg.rules_write_account_state() {
         tracing::warn!(
             "access: a rule lets non-admins lock, unlock or disable accounts (talaanLockedUntil, \
-             pwdAccountLockedTime, SCIM active). From 0.6.0 only the admin can: set \
-             [access] admin_only_account_state = true now if you don't delegate this, or use the \
-             API token; a delegated unlock right is planned for 0.7.0"
+             pwdAccountLockedTime, SCIM active), because [access] admin_only_account_state is \
+             off; on (the default) only the admin can. A delegated unlock right is planned for 0.7.0"
         );
     }
     let sec = &cfg.security;
@@ -795,13 +794,13 @@ fn check_raft_security(
             );
         }
         if c.raft_listen.is_none() && !c.legacy_raft_on_http_port {
-            tracing::warn!(
-                raft_url = %me.raft_url,
-                "Raft between members is plain HTTP on the HTTP port (directory data, password \
-                 hashes, forwarded passwords, the cluster secret): move it to cluster.raft_listen \
-                 with TLS. Deprecated: Talaan 0.6.0 refuses this layout unless \
-                 cluster.legacy_raft_on_http_port = true (which silences this warning; the traffic stays unencrypted)"
-            );
+            return Err(format!(
+                "Raft between members would be plain HTTP on the HTTP port ({}): directory data, \
+                 password hashes, forwarded passwords and the cluster secret unencrypted. Move it \
+                 to cluster.raft_listen with TLS, or set http.tls_cert; to keep the 0.4 layout \
+                 knowingly, set cluster.legacy_raft_on_http_port = true",
+                me.raft_url
+            ));
         }
         return Ok(());
     }
@@ -1651,6 +1650,16 @@ mod tests {
     /// A one-member cluster with `[cluster] max_message_mib = 1`: Raft on its own port, or (the
     /// 0.4 layout) on the HTTP port.
     async fn one_member(own_port: bool) -> (Running, tempfile::TempDir) {
+        let (cfg, tmp) = member_config(own_port, true);
+        (
+            start_with(&cfg, &StartOptions::default()).await.unwrap(),
+            tmp,
+        )
+    }
+
+    /// A one-member cluster's config: Raft on its own port, or on the HTTP port (the 0.4
+    /// layout, with `legacy_raft_on_http_port` as `legacy` says).
+    fn member_config(own_port: bool, legacy: bool) -> (Config, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
         let (http, raft) = (free_port(), free_port());
         let raft_url = if own_port {
@@ -1661,7 +1670,7 @@ mod tests {
         let own = if own_port {
             format!("raft_listen = \"127.0.0.1:{raft}\"\ninsecure_raft = true\n")
         } else {
-            String::new()
+            format!("legacy_raft_on_http_port = {legacy}\n")
         };
         let text = format!(
             "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
@@ -1675,10 +1684,19 @@ mod tests {
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().into();
         cfg.resolve().unwrap();
-        (
-            start_with(&cfg, &StartOptions::default()).await.unwrap(),
-            tmp,
-        )
+        (cfg, tmp)
+    }
+
+    #[cfg(feature = "raft")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_http_raft_on_the_http_port_needs_the_legacy_flag() {
+        // 0.6.0: the 0.4 layout (no raft_listen, no http.tls_cert) is refused without the flag.
+        let (cfg, _t) = member_config(false, false);
+        let e = start_with(&cfg, &StartOptions::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(e.contains("legacy_raft_on_http_port = true"), "{e}");
     }
 
     /// One HTTP/1.1 exchange (Connection: close): status, raw head, body.
