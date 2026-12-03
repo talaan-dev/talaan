@@ -30,6 +30,10 @@ All notable changes to this project are documented here. The format follows
   `enforce_must_change`. With `[access] admin_only_account_state`, only the admin writes `pwdReset` directly; a
   password reset may still mark it. Until the ppolicy bind control (0.7.0), SSSD logins still succeed without asking
   for the change, and nss-pam-ldapd (nslcd) logins fail until it's changed.
+  Forward-auth (`/gateway/auth`, talaan-gateway 0.6.0) refuses such a user until they've changed it: a 403 with
+  `X-Talaan-Reason: password-change-required`, or with `[gateway] change_password_url` a 303 there (Traefik, Caddy;
+  with nginx `auth_request` leave it unset and redirect only that 403). `[gateway] allow_pending_password_change`
+  lets them through. Start-up refuses a `change_password_url` that isn't an http(s) URL or a path starting with `/`.
 - Monitoring (the same files the chart installs): the dashboard's "LDAP logins by transport" panel, and
   `deploy/monitoring/prometheus/talaan-transport-alerts.yaml`, the opt-in info alert `TalaanPlainLdapBinds` for LDAP
   clients that logged in with a clear-text password in the last hour. Behind a balancer that terminates TLS, binds
@@ -39,7 +43,7 @@ All notable changes to this project are documented here. The format follows
 - **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
   default): before upgrading, as the admin, find them with `(pwdReset=TRUE)` and clear stale marks (talaan-migrate
   0.4.1's dry run lists them), or set `enforce_must_change = false` to keep 0.5.x's behaviour.
-- talaan-web 0.5.1 (from 0.4.2).
+- talaan-web 0.5.4 (from 0.4.2), talaan-gateway 0.6.0 (from 0.5.1), talaan-core 0.4.12.
 - **New passwords need 8 characters on every path.** The `[password]` default `min_length` (8) applies to SCIM and
   LDAP provisioning and to admin resets too, which accepted any length before; a provisioning tool that sets short
   initial passwords now gets LDAP constraintViolation (19) / SCIM 400. Give it longer passwords, let the server

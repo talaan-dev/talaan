@@ -34,7 +34,7 @@ mcp = ["http", "dep:talaan-mcp"]
 legacy-hashes = ["talaan-core/legacy-hashes"]
 
 [dependencies]
-talaan-core = { version = "0.4.11" }
+talaan-core = { version = "0.4.12" }
 talaan-store-redb = { version = "0.4.0" }
 talaan-ldap = { version = "0.4.1", default-features = false }
 talaan-api = { version = "0.4.1", optional = true }
@@ -42,9 +42,9 @@ talaan-scim = { version = "0.4.1", optional = true }
 talaan-metrics = { version = "0.4.2", optional = true }
 talaan-webhook = { version = "0.4.0", optional = true }
 talaan-replica = { version = "0.4.0", optional = true }
-talaan-gateway = { version = "0.5.1", optional = true }
+talaan-gateway = { version = "0.6.0", optional = true }
 talaan-raft = { version = "0.5.1", optional = true }
-talaan-web = { version = "0.5.1", optional = true }
+talaan-web = { version = "0.5.4", optional = true }
 talaan-mcp = { version = "0.4.0", optional = true }
 # PROXY protocol on every listener; inert until [proxy] trusted is set.
 talaan-proxy = { version = "0.4.0", features = ["axum"] }

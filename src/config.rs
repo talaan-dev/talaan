@@ -150,6 +150,12 @@ pub struct GatewayConfig {
     pub cache_ttl: String,
     /// Proxies whose X-Forwarded-For is trusted for the client address ("10.0.0.0/8" or an IP).
     pub trusted_proxies: Vec<String>,
+    /// Must change at next login: send such users here with a 303 (e.g. the web UI's
+    /// /ui/change-password). Unset: a 403 with X-Talaan-Reason: password-change-required (nginx
+    /// auth_request needs that: it turns a 303 into a 500).
+    pub change_password_url: Option<String>,
+    /// Let users whose password must change through anyway (apps that can't send them anywhere).
+    pub allow_pending_password_change: bool,
 }
 
 impl Default for GatewayConfig {
@@ -157,6 +163,28 @@ impl Default for GatewayConfig {
         Self {
             cache_ttl: "30s".into(),
             trusted_proxies: vec![],
+            change_password_url: None,
+            allow_pending_password_change: false,
+        }
+    }
+}
+
+impl GatewayConfig {
+    /// A change_password_url the gateway can send: an http(s) URL or an absolute path, nothing a
+    /// Location header can't carry (talaan-gateway would silently fall back to the 403).
+    pub fn validate(&self) -> Result<(), String> {
+        match &self.change_password_url {
+            Some(u)
+                if !(u.starts_with("https://")
+                    || u.starts_with("http://")
+                    || u.starts_with('/'))
+                    || u.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+            {
+                Err(format!(
+                    "gateway.change_password_url {u:?}: must be an http(s) URL or a path starting with /, without spaces"
+                ))
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -815,6 +843,7 @@ impl Config {
     /// Read secret files and check what must be present.
     pub fn resolve(&mut self) -> Result<(), String> {
         self.password.validate()?;
+        self.gateway.validate()?;
         if let Some(p) = &self.admin_password_file {
             self.admin_password = Some(read_secret(p)?);
         }
@@ -1793,6 +1822,27 @@ mod password_config_tests {
             bad("[password]\nmax_length = 4\nmin_length = 4\n")
                 .contains("max_length must be at least 8")
         );
+        // [gateway] change_password_url: an http(s) URL or a path, else refused at start-up.
+        let gw = |u: &str| {
+            GatewayConfig {
+                change_password_url: Some(u.into()),
+                ..Default::default()
+            }
+            .validate()
+        };
+        assert!(gw("https://id.example.org/ui/change-password").is_ok());
+        assert!(gw("/ui/change-password").is_ok());
+        for bad in [
+            "id.example.org/x",
+            "https://x/a b",
+            "/x\n",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                gw(bad).unwrap_err().contains("change_password_url"),
+                "{bad}"
+            );
+        }
         // Must change at next login: enforced by default; marking every reset needs it.
         let d: Config = toml::from_str("").unwrap();
         assert!(d.password.enforce_must_change && !d.password.must_change_after_reset);
