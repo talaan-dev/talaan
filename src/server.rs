@@ -581,6 +581,9 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             ));
         }
         let https_on = cfg.http.tls_cert.is_some();
+        // HSTS on every response of this listener when it serves HTTPS (web UI, API, SCIM, MCP,
+        // gateway, metrics, probes alike): browsers then never fall back to plain HTTP here.
+        let app = hsts_layer(app, cfg.http.hsts());
         // Tell the handlers who is calling (for lockout and rate limits); never from a header.
         let app = app.layer(axum::middleware::from_fn(
             move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1433,6 +1436,24 @@ mod founder_tests {
     }
 }
 
+/// Adds Strict-Transport-Security to every response (`value`: from `HttpConfig::hsts`).
+#[cfg(feature = "http")]
+fn hsts_layer(app: axum::Router, value: Option<String>) -> axum::Router {
+    let Some(v) = value.and_then(|v| axum::http::HeaderValue::from_str(&v).ok()) else {
+        return app;
+    };
+    app.layer(axum::middleware::map_response(
+        move |mut r: axum::response::Response| {
+            let v = v.clone();
+            async move {
+                r.headers_mut()
+                    .insert(axum::http::header::STRICT_TRANSPORT_SECURITY, v);
+                r
+            }
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1453,6 +1474,39 @@ mod tests {
         let dse = r.directory.root_dse();
         assert_eq!(dse.first("vendorVersion"), Some(env!("CARGO_PKG_VERSION")));
         assert_eq!(dse.first("vendorName"), Some("Talaan"));
+    }
+
+    #[cfg(feature = "http")]
+    #[tokio::test]
+    async fn hsts_is_on_every_response_only_when_set() {
+        let serve = |value: Option<String>| async move {
+            let app = hsts_layer(
+                axum::Router::new().route("/livez", axum::routing::get(|| async { "ok" })),
+                value,
+            );
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            a
+        };
+        let get = |p: &str| format!("GET {p} HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\r\n");
+        let hsts = |head: &str| {
+            head.lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("strict-transport-security"))
+                })
+                .map(|(_, v)| v.trim().to_string())
+        };
+        let on = serve(Some("max-age=31536000".into())).await;
+        for p in ["/livez", "/nope"] {
+            // Every answer carries it, a not-found too.
+            let (_, head, _) = http(on, &get(p)).await;
+            assert_eq!(hsts(&head).as_deref(), Some("max-age=31536000"), "{p}");
+        }
+        let off = serve(None).await;
+        let (_, head, _) = http(off, &get("/livez")).await;
+        assert_eq!(hsts(&head), None);
     }
 
     fn free_port() -> u16 {
