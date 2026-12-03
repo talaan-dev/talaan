@@ -44,7 +44,7 @@ talaan-webhook = { version = "0.4.0", optional = true }
 talaan-replica = { version = "0.4.0", optional = true }
 talaan-gateway = { version = "0.5.1", optional = true }
 talaan-raft = { version = "0.5.1", optional = true }
-talaan-web = { version = "0.4.2", optional = true }
+talaan-web = { version = "0.5.1", optional = true }
 talaan-mcp = { version = "0.4.0", optional = true }
 # PROXY protocol on every listener; inert until [proxy] trusted is set.
 talaan-proxy = { version = "0.4.0", features = ["axum"] }

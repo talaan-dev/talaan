@@ -391,6 +391,24 @@ pub struct WebUiConfig {
     /// warn in 0.5.x; 0.6.0 refuses under 32).
     #[serde(skip)]
     pub session_secret: Option<Vec<u8>>,
+    /// Which web UI: `classic` (server-rendered pages, the default) or `tailwind` (the modern UI:
+    /// its built files from `assets_dir` under /ui, and its JSON API under /ui/api).
+    pub ui: WebUi,
+    /// With `ui = "tailwind"`: the directory holding talaan-web-tailwind's built files (its
+    /// image copies them there). Mount it read-only into Talaan.
+    pub assets_dir: Option<PathBuf>,
+    /// A `TALAAN_WEB_UI` value that is neither `classic` nor `tailwind`: refused by `resolve`, as
+    /// the same typo in the file is.
+    #[serde(skip)]
+    pub ui_from_env_invalid: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebUi {
+    #[default]
+    Classic,
+    Tailwind,
 }
 
 /// `[mcp]`: the MCP server (module `mcp`) at `/mcp`.
@@ -617,6 +635,13 @@ impl Config {
             "TALAAN_WEB_SESSION_SECRET_FILE",
         );
         path(&mut self.ldap.client_ca, "TALAAN_CLIENT_CA");
+        path(&mut self.web.assets_dir, "TALAAN_WEB_ASSETS_DIR");
+        match get("TALAAN_WEB_UI").as_deref() {
+            Some("tailwind") => self.web.ui = WebUi::Tailwind,
+            Some("classic") => self.web.ui = WebUi::Classic,
+            Some(other) => self.web.ui_from_env_invalid = Some(other.to_string()),
+            None => {}
+        }
         if let Some(url) = get("TALAAN_WEBHOOK_URL") {
             self.webhooks.push(WebhookConfig {
                 url,
@@ -702,6 +727,30 @@ impl Config {
                 );
             }
             self.web.session_secret = Some(key.to_vec());
+        }
+        if let Some(v) = &self.web.ui_from_env_invalid {
+            return Err(format!(
+                "TALAAN_WEB_UI must be classic or tailwind, not {v:?}"
+            ));
+        }
+        if self.web.ui == WebUi::Tailwind {
+            match &self.web.assets_dir {
+                Some(d) if d.join("index.html").is_file() => {}
+                Some(d) => {
+                    return Err(format!(
+                        "web.assets_dir {} has no index.html: point it at talaan-web-tailwind's \
+                         built files (the image copies them to the directory you mount)",
+                        d.display()
+                    ));
+                }
+                None => {
+                    return Err(
+                        "web.ui = \"tailwind\" needs web.assets_dir: the directory with \
+                                talaan-web-tailwind's built files"
+                            .into(),
+                    );
+                }
+            }
         }
         match &self.admin_password {
             Some(p) if p.len() >= 12 => {}
@@ -1237,6 +1286,39 @@ mod tests {
         // Raw random bytes (not UTF-8), as `head -c 48 /dev/urandom` writes, are a valid key.
         let raw: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(37) | 0x80).collect();
         assert_eq!(with(&raw).unwrap(), raw);
+    }
+
+    #[test]
+    fn the_tailwind_ui_needs_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = |toml_web: &str| {
+            let mut c: Config =
+                toml::from_str(&format!("suffix = \"dc=x\"\n[web]\n{toml_web}")).unwrap();
+            c.admin_password = Some("long-enough-pass".into());
+            c.resolve().map(|_| c.web.ui)
+        };
+        assert_eq!(with("").unwrap(), WebUi::Classic);
+        let e = with("ui = \"tailwind\"").unwrap_err();
+        assert!(e.contains("needs web.assets_dir"), "{e}");
+        // A TOML literal string ('…'): a Windows path's backslashes stay as they are.
+        let d = dir.path().display();
+        let e = with(&format!("ui = \"tailwind\"\nassets_dir = '{d}'")).unwrap_err();
+        assert!(e.contains("no index.html"), "{e}");
+        std::fs::write(dir.path().join("index.html"), "<div id=root></div>").unwrap();
+        assert_eq!(
+            with(&format!("ui = \"tailwind\"\nassets_dir = '{d}'")).unwrap(),
+            WebUi::Tailwind
+        );
+        assert!(toml::from_str::<Config>("suffix = \"dc=x\"\n[web]\nui = \"fancy\"").is_err());
+        // The same typo in the environment is an error too, not a silent fallback to classic.
+        let mut c: Config = toml::from_str("suffix = \"dc=x\"").unwrap();
+        c.admin_password = Some("long-enough-pass".into());
+        c.apply_env(|k| (k == "TALAAN_WEB_UI").then(|| "tailwnd".to_string()));
+        let e = c.resolve().unwrap_err();
+        assert!(
+            e.contains("TALAAN_WEB_UI must be classic or tailwind"),
+            "{e}"
+        );
     }
 
     #[test]

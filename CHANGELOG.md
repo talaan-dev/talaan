@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **The modern web UI**: `[web] ui = "tailwind"` with `assets_dir` (or `TALAAN_WEB_UI` and `TALAAN_WEB_ASSETS_DIR`)
+  serves talaan-web-tailwind's built files under `/ui` and its JSON API under `/ui/api` (talaan-web 0.5.1), instead
+  of the classic pages (`ui = "classic"`, the default). Every page carries a fresh CSP nonce and strict headers. In a
+  cluster, the configured admin's Cluster page shows the Raft status of the member it asks. Directory managers (users
+  the access rules let read and write everything) get the admin views and the change feed; the Cluster page and
+  unlocking stay the configured admin's. Start-up fails when `assets_dir` has no `index.html`. `assets_dir` must
+  hold only the UI's build output (it's served as is, symlinks and dotfiles included): mount it read-only. An unknown
+  `ui` value, in the file or in `TALAAN_WEB_UI`, is refused.
+
+### Changed
+- talaan-web 0.5.1 (from 0.4.2).
+
 ## [0.5.3] - 2026-12-01
 
 ### Fixed
