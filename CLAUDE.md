@@ -1,13 +1,14 @@
 # Talaan
 
-Talaan's server binary. The modules are separate repos under github.com/talaan-dev, pulled
-in by git tag (see Cargo.toml). Local clones live in ~/talaan-dev/<repo>. Plan: docs/PLAN.md.
+Talaan's server binary. The modules are separate repos under github.com/talaan-dev, taken from
+crates.io (see Cargo.toml). Clone the ones you work on side by side, e.g. in one parent
+directory. Plan: docs/PLAN.md.
 
 ## Commands
 
-- Build: `cargo build -j2` (WSL has ~5 GB free; keep -j2)
-- Test: `cargo test -j2` (unit tests); end-to-end and load tests live in
-  ~/talaan-dev/talaan-e2e (patch it to this checkout, see its README)
+- Build: `cargo build -j2` (a full build is several GB; lower -j on a small machine)
+- Test: `cargo test -j2` (unit tests); end-to-end and load tests live in the
+  talaan-e2e repo (patch it to this checkout, see its README)
 - Lint: `cargo fmt --check && cargo clippy -j2 --all-targets -- -D warnings`
 - Every module alone (CI does this): `cargo clippy -j2 --no-default-features --features <f> -- -D warnings`
 - Run: `TALAAN_ADMIN_PASSWORD=... cargo run`
@@ -51,4 +52,5 @@ in by git tag (see Cargo.toml). Local clones live in ~/talaan-dev/<repo>. Plan: 
 - Since 0.4.1 the binary takes its talaan-* dependencies from crates.io (version only), so a
   patch release of one crate reaches the binary without re-tagging every crate (Cargo refuses a
   [patch] that points to the same git URL). For cross-repo dev, add [patch.crates-io] entries
-  pointing at the local paths in ~/talaan-dev/.cargo/config.toml.
+  pointing at your local clones in a `.cargo/config.toml` in their parent directory, outside every
+  repo, and never commit a Cargo.lock written while it's active (it records the patches).
