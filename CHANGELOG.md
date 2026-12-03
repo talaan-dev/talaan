@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+- **`talaan restore` no longer stores values under a protected attribute's numeric OID** again (security review N1,
+  LOW; talaan-core 0.4.15, which also covers replicas): a backup from 0.5.3 or earlier may carry `userPassword`
+  written as `2.5.4.35`. The restore drops such values, keeps the rest of the entry, and logs how many it dropped.
+  Treat any such `userPassword` value as disclosed (see the upgrade notes). A replica's log now differs from its
+  primary's for those events.
+
+### Changed
+- talaan-core 0.4.15.
+
 ### Added
 - **HSTS over HTTPS**: when Talaan serves HTTPS itself (`[http] tls_cert`), every response of that listener (web
   UI, API, SCIM, MCP, gateway, metrics, probes) carries `Strict-Transport-Security: max-age=31536000`, so browsers

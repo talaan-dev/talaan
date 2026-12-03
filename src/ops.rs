@@ -350,12 +350,13 @@ pub fn restore(cfg: &Config, file: &Path, until: Option<&str>) -> Result<(u64, u
     }
     let f = std::fs::File::open(file).map_err(|e| format!("opening {}: {e}", file.display()))?;
     let mut n = 0;
+    let mut dropped = 0;
     for (i, line) in std::io::BufReader::new(f).lines().enumerate() {
         let line = line.map_err(|e| e.to_string())?;
         if line.trim().is_empty() {
             continue;
         }
-        let ev: DirectoryEvent = serde_json::from_str(&line)
+        let mut ev: DirectoryEvent = serde_json::from_str(&line)
             .map_err(|e| format!("{}:{}: {e}", file.display(), i + 1))?;
         let past = match until {
             Some(AsOf::Seq(s)) => ev.seq > s,
@@ -365,8 +366,19 @@ pub fn restore(cfg: &Config, file: &Path, until: Option<&str>) -> Result<(u64, u
         if past {
             break;
         }
+        // Values under a protected attribute's numeric OID, written by Talaan 0.5.3 or earlier
+        // (the server refuses them now): not stored again (security review N1).
+        dropped += talaan_core::drop_protected_oids(&mut ev);
         store.import(&ev).map_err(|e| e.0)?;
         n += 1;
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            dropped,
+            "restore: dropped {dropped} values stored under a protected attribute's numeric OID \
+             (e.g. 2.5.4.35 for userPassword, written by Talaan 0.5.3 or earlier); see \
+             \"Upgrading to 0.6.0\" in the docs: treat any such userPassword value as disclosed"
+        );
     }
     Ok((n, store.head().map_err(|e| e.0)?))
 }
@@ -511,6 +523,48 @@ pub async fn check_login(url: &str, auth: &Auth) -> Result<(), String> {
 
 #[cfg(test)]
 mod login_tests {
+
+    /// Security review N1: a backup from 0.5.3 or earlier may carry a value under userPassword's
+    /// OID; restoring it doesn't store that value again (the rest of the entry is kept).
+    #[test]
+    fn restore_drops_values_under_protected_oids() {
+        use talaan_core::{DirectoryEvent, Entry, EntryStore, EventKind};
+        let tmp = tempfile::tempdir().unwrap();
+        let mut e = Entry::new("uid=ora,dc=example,dc=org")
+            .with("objectClass", &["inetOrgPerson"])
+            .with("uid", &["ora"])
+            .with("cn", &["Ora"])
+            .with("sn", &["O"])
+            .with("2.5.4.35", &["clear-text"]);
+        e.set("pwdReset", vec!["TRUE".into()]);
+        let ev = DirectoryEvent {
+            seq: 1,
+            at_ms: 1,
+            actor: "cn=admin,dc=example,dc=org".into(),
+            dn: "uid=ora,dc=example,dc=org".into(),
+            kind: EventKind::Added,
+            entry: Some(e),
+            from: None,
+        };
+        let backup = tmp.path().join("b.jsonl");
+        std::fs::write(
+            &backup,
+            format!("{}\n", serde_json::to_string(&ev).unwrap()),
+        )
+        .unwrap();
+        let cfg = crate::config::Config {
+            data_dir: tmp.path().join("data"),
+            ..Default::default()
+        };
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        let (n, head) = super::restore(&cfg, &backup, None).unwrap();
+        assert_eq!((n, head), (1, 1));
+        let store = crate::server::open_store(&cfg).unwrap();
+        let got = store.get("uid=ora,dc=example,dc=org").unwrap().unwrap();
+        assert!(got.get("2.5.4.35").is_none(), "the OID value is dropped");
+        assert_eq!(got.first("cn"), Some("Ora"));
+        assert_eq!(got.first("pwdReset"), Some("TRUE"), "by name it's kept");
+    }
 
     #[test]
     fn compact_and_restore_refuse_a_cluster_member_and_name_the_way_out() {
