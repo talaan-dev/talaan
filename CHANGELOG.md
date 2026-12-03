@@ -96,18 +96,19 @@ All notable changes to this project are documented here. The format follows
   `false` to let the rules decide, as in 0.5.x.
 
 ### Fixed
-- **A config file's `data_dir` is no longer overridden by the image.** The container image (and the systemd unit) set
-  `TALAAN_DATA_DIR=/var/lib/talaan`, which beat a `data_dir` in the file, so a server could open a different data
-  directory than its config says. They now set `TALAAN_DEFAULT_DATA_DIR`, used only when the file sets none. Order,
-  highest first: `TALAAN_DATA_DIR`, the file's `data_dir`, `TALAAN_DEFAULT_DATA_DIR`, then `./data`. `talaan config
-  show` prints where `data_dir` came from, and an error opening the data file names the file and that source. If you
-  relied on the image's variable overriding a `data_dir` in your file, set `TALAAN_DATA_DIR` yourself. **Before
-  upgrading:** if you mount your own talaan.toml, make its `data_dir` match where your volume is mounted (or remove
-  the line), or the server starts on an empty directory; nothing is deleted.
+- **A config file's `data_dir` is no longer overridden by the image.** The container image (and the systemd unit)
+  set `TALAAN_DATA_DIR=/var/lib/talaan`, which beat a `data_dir` in the file, so a server could open a different
+  data directory than its config says. They now set `TALAAN_DEFAULT_DATA_DIR`, used only when the file sets none.
+  Order, highest first: `TALAAN_DATA_DIR`, the file's `data_dir`, `TALAAN_DEFAULT_DATA_DIR`, then `./data`. `talaan
+  config show` prints where `data_dir` came from, and an error opening the data file names the file and that source.
+  If you relied on the image's variable overriding a `data_dir` in your file, set `TALAAN_DATA_DIR` yourself.
+  **Before upgrading:** if you mount your own talaan.toml, make its `data_dir` match where your volume is mounted
+  (or remove the line), or the server starts on an empty directory; nothing is deleted.
 - **`talaan backup -o <file>` never leaves a short file under the real name.** It writes `<file>.part`, syncs it,
   then moves it into place without ever replacing an existing `<file>`. An error before it's complete (or the server
-  going away) removes the `.part`; a complete backup is never deleted (if `<file>` appeared meanwhile, the command fails,
-  exit 2, and says the complete backup is kept as `<file>.part`). A leftover `.part` from a killed run is reported instead of overwritten.
+  going away) removes the `.part`; a complete backup is never deleted (if `<file>` appeared meanwhile, the command
+  fails, exit 2, and says the complete backup is kept as `<file>.part`). A leftover `.part` from a killed run is
+  reported instead of overwritten.
 
 ## [0.5.3] - 2026-12-01
 
