@@ -15,12 +15,13 @@ All notable changes to this project are documented here. The format follows
   HTTP never sends it: behind a TLS-terminating proxy, let the proxy set it.
 - **The modern web UI**: `[web] ui = "tailwind"` with `assets_dir` (or `TALAAN_WEB_UI` and `TALAAN_WEB_ASSETS_DIR`)
   serves talaan-web-tailwind's built files under `/ui` and its JSON API under `/ui/api` (talaan-web 0.5.1), instead
-  of the classic pages (`ui = "classic"`, the default). Every page carries a fresh CSP nonce and strict headers. In a
-  cluster, the configured admin's Cluster page shows the Raft status of the member it asks. Directory managers (users
-  the access rules let read and write everything) get the admin views and the change feed; the Cluster page and
-  unlocking stay the configured admin's. Start-up fails when `assets_dir` has no `index.html`. `assets_dir` must
-  hold only the UI's build output (it's served as is, symlinks and dotfiles included): mount it read-only. An unknown
-  `ui` value, in the file or in `TALAAN_WEB_UI`, is refused.
+  of the classic pages (`ui = "classic"`, the default). Every page carries a fresh CSP nonce and strict headers. In
+  a cluster, the configured admin's Cluster page shows the Raft status of the member it asks. Directory managers
+  (users the access rules let read and write everything) get the admin views and the change feed; the Cluster page
+  and unlocking stay the configured admin's. Start-up fails when `assets_dir` has no `index.html`, or when anything
+  under it is a symlink or another non-regular file (talaan-web 0.5.5; copy the build with `cp -RL`, as the
+  talaan-web-tailwind image does). `assets_dir` must hold only the UI's build output (dotfiles are served too):
+  mount it read-only. An unknown `ui` value, in the file or in `TALAAN_WEB_UI`, is refused.
 - `[password]` (talaan-core 0.4.10): `min_length` (8), `max_length` (1024), `require_classes` (0), `forbid_uid`
   (false) for every new password, and `argon2_memory_kib` / `argon2_iterations` / `argon2_parallelism`
   (19456 / 2 / 1) for new hashes, which can only be raised. Start-up refuses when the password checks
@@ -49,7 +50,8 @@ All notable changes to this project are documented here. The format follows
 - **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
   default): before upgrading, as the admin, find them with `(pwdReset=TRUE)` and clear stale marks (talaan-migrate
   0.4.1's dry run lists them), or set `enforce_must_change = false` to keep 0.5.x's behaviour.
-- talaan-web 0.5.4 (from 0.4.2), talaan-gateway 0.6.0 (from 0.5.1), talaan-core 0.4.12.
+- talaan-core 0.4.13, talaan-ldap 0.4.2, talaan-metrics 0.4.3, talaan-gateway 0.6.0 (from 0.5.1), talaan-web 0.5.5
+  (from 0.4.2).
 - **New passwords need 8 characters on every path.** The `[password]` default `min_length` (8) applies to SCIM and
   LDAP provisioning and to admin resets too, which accepted any length before; a provisioning tool that sets short
   initial passwords now gets LDAP constraintViolation (19) / SCIM 400. Give it longer passwords, let the server
