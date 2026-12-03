@@ -1560,7 +1560,7 @@ mod tests {
             "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
              api_token = \"{token}\"\n\
              [ldap]\nlisten = \"127.0.0.1:0\"\n[http]\nlisten = \"127.0.0.1:{http_port}\"\n\
-             [modules]\nweb = true\napi = true\nscim = true\n[web]\nui = \"tailwind\"\nassets_dir = \"{a}\"\n\
+             [modules]\nweb = true\napi = true\nscim = true\n[web]\nui = \"tailwind\"\nassets_dir = '{a}'\n\
              [cluster]\nid = 1\nsecret = \"{secret}\"\nraft_listen = \"127.0.0.1:{raft_port}\"\n\
              insecure_raft = true\n[cluster.members]\n1 = {{ raft_url = \"http://127.0.0.1:{raft_port}\", \
              ldap_url = \"ldap://127.0.0.1:389\", api_url = \"http://127.0.0.1:{http_port}\" }}\n",

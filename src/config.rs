@@ -1300,12 +1300,13 @@ mod tests {
         assert_eq!(with("").unwrap(), WebUi::Classic);
         let e = with("ui = \"tailwind\"").unwrap_err();
         assert!(e.contains("needs web.assets_dir"), "{e}");
+        // A TOML literal string ('…'): a Windows path's backslashes stay as they are.
         let d = dir.path().display();
-        let e = with(&format!("ui = \"tailwind\"\nassets_dir = \"{d}\"")).unwrap_err();
+        let e = with(&format!("ui = \"tailwind\"\nassets_dir = '{d}'")).unwrap_err();
         assert!(e.contains("no index.html"), "{e}");
         std::fs::write(dir.path().join("index.html"), "<div id=root></div>").unwrap();
         assert_eq!(
-            with(&format!("ui = \"tailwind\"\nassets_dir = \"{d}\"")).unwrap(),
+            with(&format!("ui = \"tailwind\"\nassets_dir = '{d}'")).unwrap(),
             WebUi::Tailwind
         );
         assert!(toml::from_str::<Config>("suffix = \"dc=x\"\n[web]\nui = \"fancy\"").is_err());
