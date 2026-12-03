@@ -375,7 +375,7 @@ pub fn restore(cfg: &Config, file: &Path, until: Option<&str>) -> Result<(u64, u
     if dropped > 0 {
         tracing::warn!(
             dropped,
-            "restore: dropped {dropped} values stored under a protected attribute's numeric OID \
+            "restore: dropped {dropped} attributes stored under a protected attribute's numeric OID \
              (e.g. 2.5.4.35 for userPassword, written by Talaan 0.5.3 or earlier); see \
              \"Upgrading to 0.6.0\" in the docs: treat any such userPassword value as disclosed"
         );
