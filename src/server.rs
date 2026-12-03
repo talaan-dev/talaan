@@ -215,6 +215,10 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     let admin_dn = cfg.admin_dn.clone().unwrap_or_default();
     let admin_pw = cfg.admin_password.clone().unwrap_or_default();
     // Before the first password is hashed (Directory::new hashes the admin password).
+    let cost = cfg.password.cost();
+    if !talaan_core::domain::password::configure_argon2(cost)? {
+        tracing::warn!("password: the Argon2 cost was already set; using that");
+    }
     let lim = &cfg.limits;
     if !talaan_core::domain::password::configure_gate(talaan_core::domain::password::GateLimits {
         max_concurrent: lim.max_concurrent_hashes,
@@ -223,6 +227,11 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     }) {
         tracing::warn!("limits: the password-check limits were already set; using those");
     }
+    check_hash_memory(
+        cost.m_kib,
+        talaan_core::domain::password::gate_stats().max,
+        cgroup_memory_limit(),
+    )?;
     let mut dir = Directory::new(store, sinks, &cfg.suffix, &admin_dn, &admin_pw)
         .map_err(|e| e.to_string())?
         // The root DSE's vendorVersion: this server's version, not talaan-core's.
@@ -232,6 +241,8 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         .with_suffixes(&cfg.additional_suffixes)
         .map_err(|e| format!("additional_suffixes: {e}"))?
         .with_acl(acl, cfg.access.keep_default_rules)
+        .with_password_policy(cfg.password.policy())
+        .map_err(|e| format!("password: {e}"))?
         .with_admin_only_account_state(cfg.access.admin_only_account_state)
         .with_schema(cfg.schema.enforce)
         .with_nested_groups(cfg.schema.nested_groups)
@@ -1433,9 +1444,157 @@ mod founder_tests {
     }
 }
 
+/// Password checks hold `m_kib` each, up to `max` at once. Refuse to start when that (plus room
+/// for the rest of the server) can't fit the container's memory limit: an out-of-memory kill
+/// loop is worse than a clear error (Patrick). Unlimited or unknown: a line in the log.
+fn check_hash_memory(m_kib: u32, max: usize, limit: Option<u64>) -> Result<(), String> {
+    const HEADROOM: u64 = 64 << 20;
+    let need = u64::from(m_kib) * 1024 * max as u64;
+    tracing::info!(
+        "password: Argon2id at {m_kib} KiB per check, up to {max} at once: {} MiB for password checks{}",
+        need >> 20,
+        limit
+            .map(|l| format!(" (memory limit {} MiB)", l >> 20))
+            .unwrap_or_default()
+    );
+    match limit {
+        Some(l) if need + HEADROOM > l => Err(format!(
+            "password: {max} password checks at once × {m_kib} KiB = {} MiB, plus {} MiB for the server, \
+             exceeds the memory limit of {} MiB: raise the limit, lower password.argon2_memory_kib, \
+             or lower limits.max_concurrent_hashes",
+            need >> 20,
+            HEADROOM >> 20,
+            l >> 20
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// This process's memory limit in bytes (container or systemd unit), from cgroup v2 or v1.
+fn cgroup_memory_limit() -> Option<u64> {
+    memory_limit_with(|p| std::fs::read_to_string(p).ok())
+}
+
+/// `cgroup_memory_limit` with file reads as a function (tests).
+fn memory_limit_with(read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    let own = read("/proc/self/cgroup").unwrap_or_default();
+    // v2 ("0::/system.slice/talaan.service", "/" in a container): the effective limit is the
+    // smallest memory.max from our cgroup up to the root ("max" = none on that level).
+    if let Some(p) = own.lines().find_map(|l| l.strip_prefix("0::")) {
+        let mut dir = p.trim().trim_end_matches('/').to_string();
+        let mut best: Option<u64> = None;
+        loop {
+            if let Some(l) = read(&format!("/sys/fs/cgroup{dir}/memory.max"))
+                .and_then(|s| parse_memory_limit(&s))
+            {
+                best = Some(best.map_or(l, |b| b.min(l)));
+            }
+            match dir.rfind('/') {
+                Some(i) => dir.truncate(i),
+                None => break,
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    // v1 (or a hybrid host without the v2 memory controller): our own memory cgroup, then the
+    // mount's root (a container sees its own cgroup there).
+    let v1 = |dir: &str| {
+        read(&format!("/sys/fs/cgroup/memory{dir}/memory.limit_in_bytes"))
+            .and_then(|s| parse_memory_limit(&s))
+    };
+    own.lines()
+        .find_map(|l| {
+            let (_, rest) = l.split_once(':')?;
+            let (ctrls, path) = rest.split_once(':')?;
+            ctrls
+                .split(',')
+                .any(|c| c == "memory")
+                .then(|| path.trim().trim_end_matches('/'))
+        })
+        .and_then(&v1)
+        .or_else(|| v1(""))
+}
+
+fn parse_memory_limit(s: &str) -> Option<u64> {
+    // cgroup v1 reports "no limit" as a huge number near i64::MAX.
+    s.trim().parse::<u64>().ok().filter(|&b| b < (1 << 60))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_memory_fits_the_container_or_refuses() {
+        assert_eq!(parse_memory_limit("max\n"), None, "cgroup v2: no limit");
+        assert_eq!(parse_memory_limit("268435456\n"), Some(256 << 20));
+        assert_eq!(
+            parse_memory_limit("9223372036854771712"),
+            None,
+            "cgroup v1: no limit"
+        );
+        // 4 × 19 MiB + 64 MiB fits 256 MiB; 4 × 64 MiB + 64 MiB doesn't; no limit always fits.
+        assert!(check_hash_memory(19456, 4, Some(256 << 20)).is_ok());
+        let e = check_hash_memory(65536, 4, Some(256 << 20)).unwrap_err();
+        assert!(e.contains("exceeds the memory limit of 256 MiB"), "{e}");
+        assert!(check_hash_memory(1 << 20, 16, None).is_ok());
+    }
+
+    #[test]
+    fn the_memory_limit_is_found_on_cgroup_v2_v1_and_in_a_systemd_unit() {
+        let fs = |files: &'static [(&'static str, &'static str)]| {
+            move |p: &str| {
+                files
+                    .iter()
+                    .find(|(n, _)| *n == p)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        // A container on v2: its own cgroup is the namespace root.
+        let v2 = fs(&[
+            ("/proc/self/cgroup", "0::/\n"),
+            ("/sys/fs/cgroup/memory.max", "268435456\n"),
+        ]);
+        assert_eq!(memory_limit_with(v2), Some(256 << 20));
+        // The systemd unit on v2 (MemoryMax=): the service's own file, not the root's "max";
+        // a smaller limit on a parent slice wins.
+        let unit = fs(&[
+            ("/proc/self/cgroup", "0::/system.slice/talaan.service\n"),
+            (
+                "/sys/fs/cgroup/system.slice/talaan.service/memory.max",
+                "536870912\n",
+            ),
+            ("/sys/fs/cgroup/system.slice/memory.max", "268435456\n"),
+            ("/sys/fs/cgroup/memory.max", "max\n"),
+        ]);
+        assert_eq!(memory_limit_with(unit), Some(256 << 20));
+        let unlimited = fs(&[
+            ("/proc/self/cgroup", "0::/\n"),
+            ("/sys/fs/cgroup/memory.max", "max\n"),
+        ]);
+        assert_eq!(memory_limit_with(unlimited), None);
+        // v1, no memory.max anywhere (Patrick: the v1 branch used to be unreachable).
+        let v1 = fs(&[
+            ("/proc/self/cgroup", "12:memory:/kubepods/pod1/c1\n0::/\n"),
+            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "134217728\n"),
+        ]);
+        assert_eq!(memory_limit_with(v1), Some(128 << 20));
+        let v1_none = fs(&[
+            ("/proc/self/cgroup", "4:cpu,memory:/\n"),
+            (
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                "9223372036854771712\n",
+            ),
+        ]);
+        assert_eq!(memory_limit_with(v1_none), None);
+        assert_eq!(
+            memory_limit_with(fs(&[])),
+            None,
+            "no cgroup files at all (macOS, Windows)"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_root_dse_names_this_servers_version() {
