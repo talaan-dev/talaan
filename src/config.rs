@@ -244,13 +244,13 @@ pub struct PasswordConfig {
 
 impl Default for PasswordConfig {
     fn default() -> Self {
-        let p = talaan_core::PasswordPolicy::default();
+        // Not core's default (1 / no max, kept for 0.4.x compatibility): 0.6.0 asks for 8.
         let c = talaan_core::Argon2Cost::MIN;
         Self {
-            min_length: p.min_length,
-            max_length: p.max_length,
-            require_classes: p.require_classes,
-            forbid_uid: p.forbid_uid,
+            min_length: 8,
+            max_length: 1024,
+            require_classes: 0,
+            forbid_uid: false,
             argon2_memory_kib: c.m_kib,
             argon2_iterations: c.t,
             argon2_parallelism: c.p,
@@ -1679,7 +1679,8 @@ mod password_config_tests {
     #[test]
     fn password_section_defaults_parse_and_bounds() {
         let c: Config = toml::from_str("").unwrap();
-        assert_eq!(c.password.policy(), talaan_core::PasswordPolicy::default());
+        let p = c.password.policy();
+        assert_eq!((p.min_length, p.max_length, p.require_classes, p.forbid_uid), (8, 1024, 0, false));
         assert_eq!(c.password.cost(), talaan_core::Argon2Cost::MIN);
         c.password.validate().unwrap();
         let c: Config = toml::from_str(

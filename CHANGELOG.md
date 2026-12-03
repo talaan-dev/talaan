@@ -24,6 +24,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 - talaan-web 0.5.1 (from 0.4.2).
+- **New passwords need 8 characters on every path.** The `[password]` default `min_length` (8) applies to SCIM and
+  LDAP provisioning and to admin resets too, which accepted any length before; a provisioning tool that sets short
+  initial passwords now gets LDAP constraintViolation (19) / SCIM 400. Give it longer passwords, let the server
+  generate one (Password Modify without a new password), or lower `min_length` (at least 1).
 
 ## [0.5.3] - 2026-12-01
 
