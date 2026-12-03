@@ -30,6 +30,10 @@ All notable changes to this project are documented here. The format follows
   `enforce_must_change`. With `[access] admin_only_account_state`, only the admin writes `pwdReset` directly; a
   password reset may still mark it. Until the ppolicy bind control (0.7.0), SSSD logins still succeed without asking
   for the change, and nss-pam-ldapd (nslcd) logins fail until it's changed.
+- Monitoring (the same files the chart installs): the dashboard's "LDAP logins by transport" panel, and
+  `deploy/monitoring/prometheus/talaan-transport-alerts.yaml`, the opt-in info alert `TalaanPlainLdapBinds` for LDAP
+  clients that logged in with a clear-text password in the last hour. Behind a balancer that terminates TLS, binds
+  count as `plain`: read it together with your network path before setting `[security] require_tls_for_bind`.
 
 ### Changed
 - **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
