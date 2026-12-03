@@ -28,7 +28,8 @@ All notable changes to this project are documented here. The format follows
   the new `userPassword`; the web UIs' reset option). `[password] must_change_after_reset` (default `false`) marks
   every password someone other than the user sets, LDAP and SCIM provisioning included; start-up refuses it without
   `enforce_must_change`. With `[access] admin_only_account_state`, only the admin writes `pwdReset` directly; a
-  password reset may still mark it.
+  password reset may still mark it. Until the ppolicy bind control (0.7.0), SSSD logins still succeed without asking
+  for the change, and nss-pam-ldapd (nslcd) logins fail until it's changed.
 
 ### Changed
 - **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
