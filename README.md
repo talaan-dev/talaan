@@ -121,9 +121,12 @@ Any HTTP module also adds `/livez` and `/readyz`.
 Ready-made Grafana dashboard and Prometheus alerts, checked against a real Prometheus:
 
 - [deploy/monitoring/grafana/talaan-overview.json](deploy/monitoring/grafana/talaan-overview.json):
-  throughput, latency percentiles and heatmap, errors, failed binds, writes, webhooks, resources
+  throughput, latency percentiles and heatmap, errors, failed binds, LDAP logins by transport, writes, webhooks,
+  resources
 - [deploy/monitoring/prometheus/talaan-alerts.yaml](deploy/monitoring/prometheus/talaan-alerts.yaml):
   down, error ratio, slow searches, bind-failure spikes, webhook failures
+- [deploy/monitoring/prometheus/talaan-transport-alerts.yaml](deploy/monitoring/prometheus/talaan-transport-alerts.yaml)
+  (opt-in, 0.6.0+): LDAP logins with clear-text passwords, the evidence before `[security] require_tls_for_bind`
 
 On Kubernetes the Helm chart installs both (`grafanaDashboard.enabled`, `prometheusRule.enabled`).
 
