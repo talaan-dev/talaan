@@ -19,8 +19,8 @@ All notable changes to this project are documented here. The format follows
   `max_concurrent_hashes` × `argon2_memory_kib` or the caps (1 GiB, t=10, p=16), and refuses to import it.
 - Found before release, so no released version was affected: forward auth let a user who must change their password
   through (HIGH; talaan#40), a reset's change had to be a real one, a forwarded reset is re-checked on the leader,
-  `forbid_uid` sees the names the whole write leaves, a re-hash happens only on the writer, and symlinks under
-  `[web] assets_dir` are refused (talaan-web 0.5.5).
+  `forbid_uid` sees the names the whole write leaves, and symlinks under `[web] assets_dir` are refused (talaan-web
+  0.5.5).
 
 ### Added
 - **HSTS over HTTPS**: when Talaan serves HTTPS itself (`[http] tls_cert`), every response of that listener (web
@@ -102,6 +102,9 @@ All notable changes to this project are documented here. The format follows
 - `TalaanBindFailureSpike` counts failed logins over any protocol (`talaan_logins_total`), not only LDAP binds.
 
 ### Fixed
+- A cluster follower no longer re-hashes a legacy password at every login only to discard it (it can't write the new
+  hash): up to 0.5.3 that cost one extra password check per such login; now only the member that writes upgrades a
+  hash.
 - **A config file's `data_dir` is no longer overridden by the image.** The container image (and the systemd unit)
   set `TALAAN_DATA_DIR=/var/lib/talaan`, which beat a `data_dir` in the file, so a server could open a different
   data directory than its config says. They now set `TALAAN_DEFAULT_DATA_DIR`, used only when the file sets none.
