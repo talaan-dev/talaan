@@ -152,7 +152,8 @@ A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
 |---|---|
 | `TALAAN_CONFIG` | config file path (default `./talaan.toml` if present) |
 | `TALAAN_SUFFIX` | `suffix` |
-| `TALAAN_DATA_DIR` | `data_dir` |
+| `TALAAN_DATA_DIR` | `data_dir` (overrides the file) |
+| `TALAAN_DEFAULT_DATA_DIR` | `data_dir` when the file sets none (the image and the systemd unit set `/var/lib/talaan`); else `./data` |
 | `TALAAN_ADMIN_DN` | `admin_dn` (default `cn=admin,<suffix>`) |
 | `TALAAN_ADMIN_PASSWORD`, `TALAAN_ADMIN_PASSWORD_FILE` | admin password, at least 12 characters |
 | `TALAAN_API_TOKEN`, `TALAAN_API_TOKEN_FILE` | Bearer token for API/SCIM, at least 32 characters |

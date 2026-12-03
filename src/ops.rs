@@ -76,9 +76,10 @@ pub fn init_config(path: &Path) -> Result<(), String> {
 
 pub fn show(cfg: &Config) -> String {
     let mut out = format!(
-        "suffix      {}\ndata_dir    {}\nldap        {}\nldaps       {}\nhttp        {}\napi_token   {}\nwebhooks    {} target(s)\nmodules:\n",
+        "suffix      {}\ndata_dir    {} (from {})\nldap        {}\nldaps       {}\nhttp        {}\napi_token   {}\nwebhooks    {} target(s)\nmodules:\n",
         cfg.suffix,
         cfg.data_dir.display(),
+        cfg.data_dir_source,
         cfg.ldap.listen,
         cfg.ldap.ldaps_listen.as_deref().unwrap_or("off"),
         cfg.http.listen,
@@ -116,25 +117,131 @@ pub fn resolve_output(path: &Path) -> std::path::PathBuf {
     }
 }
 
-fn open_output(path: &Path) -> Result<Box<dyn Write>, String> {
-    if path == Path::new("-") {
-        return Ok(Box::new(std::io::stdout().lock()));
+/// Where a backup goes. A file is written as `<file>.part`, synced, then renamed into place, so an
+/// interrupted or failed backup never leaves a short file under the real name; the `.part` is
+/// removed on any error (Drop).
+enum Output {
+    Stdout(std::io::StdoutLock<'static>),
+    File {
+        w: std::io::BufWriter<std::fs::File>,
+        part: std::path::PathBuf,
+        path: std::path::PathBuf,
+        done: bool,
+    },
+}
+
+impl Output {
+    fn open(path: &Path) -> Result<Output, String> {
+        if path == Path::new("-") {
+            return Ok(Output::Stdout(std::io::stdout().lock()));
+        }
+        if path.exists() {
+            return Err(format!(
+                "{} already exists: pick a new name or a directory",
+                path.display()
+            ));
+        }
+        let mut part = path.as_os_str().to_owned();
+        part.push(".part");
+        let part = std::path::PathBuf::from(part);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600); // holds password hashes
+        let f = opts.open(&part).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!(
+                    "{} exists (an earlier backup was interrupted?): remove it, then retry",
+                    part.display()
+                )
+            } else {
+                format!("creating {}: {e}", part.display())
+            }
+        })?;
+        Ok(Output::File {
+            w: std::io::BufWriter::new(f),
+            part,
+            path: path.to_path_buf(),
+            done: false,
+        })
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600); // holds password hashes
-    let f = opts
-        .open(path)
-        .map_err(|e| format!("creating {}: {e}", path.display()))?;
-    Ok(Box::new(std::io::BufWriter::new(f)))
+
+    /// Flush, sync, then rename `<file>.part` to `<file>` (and sync the directory).
+    fn finish(mut self) -> Result<(), String> {
+        match &mut self {
+            Output::Stdout(s) => s.flush().map_err(|e| e.to_string()),
+            Output::File {
+                w,
+                part,
+                path,
+                done,
+            } => {
+                let ctx = |e: std::io::Error| format!("{}: {e}", part.display());
+                w.flush().map_err(ctx)?;
+                w.get_ref().sync_all().map_err(ctx)?;
+                // Complete and synced from here on: whatever fails next, keep it (Drop won't delete).
+                *done = true;
+                let kept = |why: String| format!("{why}: the backup is kept in {}", part.display());
+                // A hard link never replaces an existing file; then drop the .part name.
+                match std::fs::hard_link(&*part, &*path) {
+                    Ok(()) => {
+                        let _ = std::fs::remove_file(&*part);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(kept(format!("{} appeared meanwhile", path.display())));
+                    }
+                    // A filesystem without hard links: rename, after checking (a small race).
+                    Err(_) => {
+                        if path.exists() {
+                            return Err(kept(format!("{} appeared meanwhile", path.display())));
+                        }
+                        std::fs::rename(&*part, &*path)
+                            .map_err(|e| kept(format!("renaming to {}: {e}", path.display())))?;
+                    }
+                }
+                #[cfg(unix)]
+                if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    // The rename itself survives a crash only once the directory is synced.
+                    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Output::Stdout(s) => s.write(buf),
+            Output::File { w, .. } => w.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Output::Stdout(s) => s.flush(),
+            Output::File { w, .. } => w.flush(),
+        }
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        // Not finished (an error, or the server went away): leave no half backup behind.
+        if let Output::File {
+            part, done: false, ..
+        } = self
+        {
+            let _ = std::fs::remove_file(&*part);
+        }
+    }
 }
 
 /// Offline backup: read the log straight from the data directory (server stopped).
 pub fn backup_offline(cfg: &Config, out: &Path) -> Result<u64, String> {
     let store = crate::server::open_store(cfg)
         .map_err(|e| format!("{e} (is the server running? use --url for an online backup)"))?;
-    let mut w = open_output(out)?;
+    let mut w = Output::open(out)?;
     let (mut after, mut n) = (0, 0);
     loop {
         let page = store.events_after(after, 1000).map_err(|e| e.0)?;
@@ -150,7 +257,7 @@ pub fn backup_offline(cfg: &Config, out: &Path) -> Result<u64, String> {
             n += 1;
         }
     }
-    w.flush().map_err(|e| e.to_string())?;
+    w.finish()?;
     Ok(n)
 }
 
@@ -178,7 +285,7 @@ pub fn http_client(url: &str) -> Result<reqwest::Client, String> {
 #[cfg(feature = "api")]
 pub async fn backup_online(url: &str, auth: Auth, out: &Path) -> Result<u64, String> {
     let client = http_client(url)?;
-    let mut w = open_output(out)?;
+    let mut w = Output::open(out)?;
     let (mut after, mut n) = (0u64, 0u64);
     loop {
         let req = client
@@ -209,7 +316,7 @@ pub async fn backup_online(url: &str, auth: Auth, out: &Path) -> Result<u64, Str
             n += 1;
         }
     }
-    w.flush().map_err(|e| e.to_string())?;
+    w.finish()?;
     Ok(n)
 }
 
@@ -493,4 +600,51 @@ pub async fn cluster_call(
         }
     }
     Err("the leader changed while asking; try again".into())
+}
+
+#[cfg(test)]
+mod output_tests {
+    use super::*;
+
+    #[test]
+    fn a_backup_file_appears_only_when_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("b.jsonl");
+        let part = dir.path().join("b.jsonl.part");
+        // Finished: the file, no .part.
+        let mut w = Output::open(&out).unwrap();
+        writeln!(w, "{{}}").unwrap();
+        assert!(part.exists() && !out.exists(), "written as .part first");
+        w.finish().unwrap();
+        assert!(out.exists() && !part.exists());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "{}\n");
+        // An existing file is never overwritten.
+        let e = Output::open(&out).err().unwrap();
+        assert!(e.contains("already exists"), "{e}");
+        // An error midway (dropped unfinished): neither the file nor a .part is left.
+        let out2 = dir.path().join("c.jsonl");
+        {
+            let mut w = Output::open(&out2).unwrap();
+            writeln!(w, "partial").unwrap();
+        }
+        assert!(!out2.exists() && !dir.path().join("c.jsonl.part").exists());
+        // The target appears while the backup runs: the finished backup is kept as .part, the
+        // other file untouched (Franco's catch: Drop used to delete it).
+        let out3 = dir.path().join("e.jsonl");
+        let part3 = dir.path().join("e.jsonl.part");
+        let mut w = Output::open(&out3).unwrap();
+        writeln!(w, "kept").unwrap();
+        std::fs::write(&out3, "someone else's").unwrap();
+        let e = w.finish().unwrap_err();
+        assert!(
+            e.contains("appeared meanwhile") && e.contains("kept in"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&part3).unwrap(), "kept\n");
+        assert_eq!(std::fs::read_to_string(&out3).unwrap(), "someone else's");
+        // A stale .part (a killed run): a clear error naming it, not a silent overwrite.
+        std::fs::write(dir.path().join("d.jsonl.part"), "old").unwrap();
+        let e = Output::open(&dir.path().join("d.jsonl")).err().unwrap();
+        assert!(e.contains("d.jsonl.part exists"), "{e}");
+    }
 }
