@@ -280,7 +280,11 @@ impl PasswordConfig {
     /// ceiling: checked at start-up and by `talaan config show`.
     pub fn validate(&self) -> Result<(), String> {
         self.policy().validate()?;
-        let (c, lo, hi) = (self.cost(), talaan_core::Argon2Cost::MIN, talaan_core::Argon2Cost::MAX);
+        let (c, lo, hi) = (
+            self.cost(),
+            talaan_core::Argon2Cost::MIN,
+            talaan_core::Argon2Cost::MAX,
+        );
         if c.m_kib < lo.m_kib || c.t < lo.t || c.p < lo.p {
             return Err(format!(
                 "[password] argon2 cost below the minimum ({} KiB, {} iterations, parallelism {}): it can only be raised",
@@ -1680,7 +1684,10 @@ mod password_config_tests {
     fn password_section_defaults_parse_and_bounds() {
         let c: Config = toml::from_str("").unwrap();
         let p = c.password.policy();
-        assert_eq!((p.min_length, p.max_length, p.require_classes, p.forbid_uid), (8, 1024, 0, false));
+        assert_eq!(
+            (p.min_length, p.max_length, p.require_classes, p.forbid_uid),
+            (8, 1024, 0, false)
+        );
         assert_eq!(c.password.cost(), talaan_core::Argon2Cost::MIN);
         c.password.validate().unwrap();
         let c: Config = toml::from_str(
@@ -1689,10 +1696,22 @@ mod password_config_tests {
         .unwrap();
         c.password.validate().unwrap();
         assert_eq!(c.password.policy().min_length, 12);
-        let bad = |t: &str| toml::from_str::<Config>(t).unwrap().password.validate().unwrap_err();
+        let bad = |t: &str| {
+            toml::from_str::<Config>(t)
+                .unwrap()
+                .password
+                .validate()
+                .unwrap_err()
+        };
         assert!(bad("[password]\nargon2_memory_kib = 8192\n").contains("can only be raised"));
         assert!(bad("[password]\nargon2_iterations = 11\n").contains("above the maximum"));
-        assert!(bad("[password]\nmax_length = 4\nmin_length = 4\n").contains("max_length must be at least 8"));
-        assert!(toml::from_str::<Config>("[password]\nlanes = 2\n").is_err(), "unknown keys refused");
+        assert!(
+            bad("[password]\nmax_length = 4\nmin_length = 4\n")
+                .contains("max_length must be at least 8")
+        );
+        assert!(
+            toml::from_str::<Config>("[password]\nlanes = 2\n").is_err(),
+            "unknown keys refused"
+        );
     }
 }

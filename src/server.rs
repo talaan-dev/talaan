@@ -227,7 +227,11 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     }) {
         tracing::warn!("limits: the password-check limits were already set; using those");
     }
-    check_hash_memory(cost.m_kib, talaan_core::domain::password::gate_stats().max)?;
+    check_hash_memory(
+        cost.m_kib,
+        talaan_core::domain::password::gate_stats().max,
+        cgroup_memory_limit(),
+    )?;
     let mut dir = Directory::new(store, sinks, &cfg.suffix, &admin_dn, &admin_pw)
         .map_err(|e| e.to_string())?
         // The root DSE's vendorVersion: this server's version, not talaan-core's.
@@ -1443,14 +1447,15 @@ mod founder_tests {
 /// Password checks hold `m_kib` each, up to `max` at once. Refuse to start when that (plus room
 /// for the rest of the server) can't fit the container's memory limit: an out-of-memory kill
 /// loop is worse than a clear error (Patrick). Unlimited or unknown: a line in the log.
-fn check_hash_memory(m_kib: u32, max: usize) -> Result<(), String> {
+fn check_hash_memory(m_kib: u32, max: usize, limit: Option<u64>) -> Result<(), String> {
     const HEADROOM: u64 = 64 << 20;
     let need = u64::from(m_kib) * 1024 * max as u64;
-    let limit = cgroup_memory_limit();
     tracing::info!(
         "password: Argon2id at {m_kib} KiB per check, up to {max} at once: {} MiB for password checks{}",
         need >> 20,
-        limit.map(|l| format!(" (memory limit {} MiB)", l >> 20)).unwrap_or_default()
+        limit
+            .map(|l| format!(" (memory limit {} MiB)", l >> 20))
+            .unwrap_or_default()
     );
     match limit {
         Some(l) if need + HEADROOM > l => Err(format!(
@@ -1487,14 +1492,17 @@ mod tests {
     fn hash_memory_fits_the_container_or_refuses() {
         assert_eq!(parse_memory_limit("max\n"), None, "cgroup v2: no limit");
         assert_eq!(parse_memory_limit("268435456\n"), Some(256 << 20));
-        assert_eq!(parse_memory_limit("9223372036854771712"), None, "cgroup v1: no limit");
-        // 4 × 19 MiB + 64 MiB fits 256 MiB; 4 × 64 MiB + 64 MiB doesn't (the check is the
-        // arithmetic in check_hash_memory, against the limit it reads).
-        let fits = |m_kib: u64, max: u64, limit: u64| m_kib * 1024 * max + (64 << 20) <= limit;
-        assert!(fits(19456, 4, 256 << 20));
-        assert!(!fits(65536, 4, 256 << 20));
+        assert_eq!(
+            parse_memory_limit("9223372036854771712"),
+            None,
+            "cgroup v1: no limit"
+        );
+        // 4 × 19 MiB + 64 MiB fits 256 MiB; 4 × 64 MiB + 64 MiB doesn't; no limit always fits.
+        assert!(check_hash_memory(19456, 4, Some(256 << 20)).is_ok());
+        let e = check_hash_memory(65536, 4, Some(256 << 20)).unwrap_err();
+        assert!(e.contains("exceeds the memory limit of 256 MiB"), "{e}");
+        assert!(check_hash_memory(1 << 20, 16, None).is_ok());
     }
-    use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_root_dse_names_this_servers_version() {
