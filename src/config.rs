@@ -104,10 +104,8 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub raft_on_http_port: bool,
     /// Keep Raft on the plain-HTTP port (the 0.4 layout) of a cluster that already runs it.
-    /// 0.5.x accepts that layout without it, with a warning that this flag silences (the traffic
-    /// stays unencrypted); 0.6.0 will
-    /// require it: Raft and forwarded writes carry password hashes, passwords and the cluster
-    /// secret.
+    /// Required from 0.6.0 for that layout (the traffic stays unencrypted): Raft and forwarded
+    /// writes carry password hashes, passwords and the cluster secret.
     #[serde(default)]
     pub legacy_raft_on_http_port: bool,
     /// id -> how to reach that member: the founding members (not needed with `join`).
@@ -209,12 +207,12 @@ pub struct LimitsConfig {
     /// Open LDAP connections in total / per client IP (0 = unlimited).
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
-    /// 0.5.1: entries one search by anyone but the admin returns (0 = unlimited, the default in
-    /// 0.5.x; recommended 5000); past it, the first ones and sizeLimitExceeded.
+    /// Entries one search by anyone but the admin returns (default 5000 from 0.6.0; 0 =
+    /// unlimited); past it, the first ones and sizeLimitExceeded.
     pub max_search_entries: usize,
-    /// 0.5.1: entries a paged search returns in all (0 = unlimited).
+    /// Entries a paged search returns in all (default 50000; 0 = unlimited).
     pub max_paged_entries: usize,
-    /// 0.5.1: how long one search may run (0 = unlimited); past it, timeLimitExceeded.
+    /// How long one search may run (default 10000 ms; 0 = unlimited); past it, timeLimitExceeded.
     pub search_time_limit_ms: u64,
     /// 0.5.1: DNs, and groups whose members, the search limits don't apply to (sync accounts
     /// such as Keycloak, Authentik or SSSD). Limits only: access rules still apply.
@@ -328,7 +326,7 @@ pub struct AccessConfig {
     pub keep_default_rules: bool,
     /// Only the configured admin (and the API token) may lock, unlock or disable accounts
     /// (`talaanLockedUntil`, `pwdAccountLockedTime`, SCIM `active`), whatever the rules say.
-    /// Off by default in 0.5.x (rules decide, as in 0.5.1); 0.6.0 turns it on. Set it the same
+    /// On by default from 0.6.0 (off: the rules decide, as in 0.5.x). Set it the same
     /// on every cluster member: the leader applies writes, but any member answers the web UI.
     pub admin_only_account_state: bool,
 }
@@ -388,10 +386,10 @@ impl Default for LimitsConfig {
             burst: 0.0,
             max_connections: 4096,
             max_connections_per_ip: 0,
-            // Off in 0.5.x (on from 0.6.0); recommended: 5000 / 50000 / 10000, sync accounts exempt.
-            max_search_entries: 0,
-            max_paged_entries: 0,
-            search_time_limit_ms: 0,
+            // On by default from 0.6.0 (core's recommended values); 0 turns one off.
+            max_search_entries: 5_000,
+            max_paged_entries: 50_000,
+            search_time_limit_ms: 10_000,
             exempt: vec![],
             max_concurrent_hashes: 0,
             hash_wait_ms: 2_000,
@@ -417,7 +415,7 @@ impl Default for AccessConfig {
     fn default() -> Self {
         Self {
             keep_default_rules: true,
-            admin_only_account_state: false,
+            admin_only_account_state: true,
         }
     }
 }
@@ -465,8 +463,7 @@ pub struct WebUiConfig {
     pub session_secret_file: Option<PathBuf>,
     /// Mark cookies Secure (HTTPS only). Default: on when this server serves HTTPS.
     pub secure_cookie: Option<bool>,
-    /// The key read from `session_secret_file` by `resolve`: trimmed, at least 16 bytes (16 to 31
-    /// warn in 0.5.x; 0.6.0 refuses under 32).
+    /// The key read from `session_secret_file` by `resolve`: trimmed, at least 32 bytes.
     #[serde(skip)]
     pub session_secret: Option<Vec<u8>>,
     /// Which web UI: `classic` (server-rendered pages, the default) or `tailwind` (the modern UI:
@@ -788,23 +785,14 @@ impl Config {
             // guessed offline from one captured cookie.
             let raw = std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
             let key = raw.trim_ascii();
-            if key.len() < 16 {
+            if key.len() < 32 {
                 return Err(format!(
                     "web.session_secret_file {} holds {} bytes: it signs login sessions, and a key \
-                     under 16 bytes can be guessed from one captured cookie. Put at least 32 random \
+                     under 32 bytes can be guessed from one captured cookie. Put at least 32 random \
                      characters in it (`openssl rand -base64 48`)",
                     p.display(),
                     key.len()
                 ));
-            }
-            if key.len() < 32 {
-                tracing::warn!(
-                    file = %p.display(),
-                    length = key.len(),
-                    "web.session_secret_file is shorter than 32 bytes: a short key can be guessed \
-                     from one captured session cookie. Use `openssl rand -base64 48`; Talaan 0.6.0 \
-                     refuses keys under 32 bytes"
-                );
             }
             self.web.session_secret = Some(key.to_vec());
         }
@@ -1351,15 +1339,12 @@ mod tests {
             c.web.session_secret_file = Some(f);
             c.resolve().map(|_| c.web.session_secret.unwrap())
         };
-        // Empty, whitespace-only or under 16 bytes: guessable from one cookie, refused.
-        let k15 = "k".repeat(15);
-        for weak in [&b""[..], b"\n", b"   \r\n", k15.as_bytes()] {
+        // Empty, whitespace-only or under 32 bytes (0.6.0): guessable from one cookie, refused.
+        let (k15, k31) = ("k".repeat(15), format!("  {}  \n", "k".repeat(31)));
+        for weak in [&b""[..], b"\n", b"   \r\n", k15.as_bytes(), k31.as_bytes()] {
             let e = with(weak).unwrap_err();
-            assert!(e.contains("under 16 bytes"), "{weak:?}: {e}");
+            assert!(e.contains("under 32 bytes"), "{weak:?}: {e}");
         }
-        // 16 to 31 only warn in 0.5.x (refused from 0.6.0), and are used trimmed.
-        let short = format!("  {}  \n", "k".repeat(16));
-        assert_eq!(with(short.as_bytes()).unwrap(), "k".repeat(16).as_bytes());
         // Trimmed, so a trailing newline from `echo` or an editor doesn't change the key.
         let k32 = format!("{}\n", "k".repeat(32));
         assert_eq!(with(k32.as_bytes()).unwrap(), "k".repeat(32).as_bytes());
@@ -1410,7 +1395,14 @@ mod tests {
         c.admin_password = Some("long-enough-pass".into());
         c.resolve().unwrap();
         assert_eq!(c.limits.max_search_entries, 0, "0 = unlimited");
-        assert_eq!(c.limits.max_paged_entries, 0, "off by default in 0.5.x");
+        // The others keep 0.6.0's defaults (on, core's recommended values).
+        assert_eq!(c.limits.max_paged_entries, 50_000);
+        assert_eq!(c.limits.search_time_limit_ms, 10_000);
+        let d: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            d.limits.max_search_entries, 5_000,
+            "on by default from 0.6.0"
+        );
         assert_eq!(c.limits.hash_wait_ms, 2_000);
         c.limits.exempt = vec!["not a dn".into()];
         assert!(c.resolve().unwrap_err().contains("limits.exempt"));
@@ -1648,15 +1640,12 @@ mod account_state_tests {
     use super::*;
 
     #[test]
-    fn admin_only_account_state_is_off_by_default_and_rules_that_write_it_are_found() {
+    fn admin_only_account_state_is_on_by_default_and_rules_that_write_it_are_found() {
         let c: Config = toml::from_str("").unwrap();
-        assert!(
-            !c.access.admin_only_account_state,
-            "0.5.x keeps 0.5.1's behaviour"
-        );
+        assert!(c.access.admin_only_account_state, "on from 0.6.0");
         assert!(!c.rules_write_account_state());
-        let on: Config = toml::from_str("[access]\nadmin_only_account_state = true\n").unwrap();
-        assert!(on.access.admin_only_account_state);
+        let off: Config = toml::from_str("[access]\nadmin_only_account_state = false\n").unwrap();
+        assert!(!off.access.admin_only_account_state);
         let rule = |allow: &str, attrs: &str| -> Config {
             toml::from_str(&format!(
                 "[[acl]]\nsubtree = \"ou=people,dc=x\"\nwho = \"group:cn=helpdesk,dc=x\"\nallow = [{allow}]\n{attrs}"
