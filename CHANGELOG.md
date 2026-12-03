@@ -8,6 +8,20 @@ All notable changes to this project are documented here. The format follows
 
 ## [0.6.0] - 2026-12-04
 
+### Security
+- **Protected attributes can't be written by their numeric OID** (MEDIUM; talaan-core 0.4.13). Up to 0.5.3,
+  `userPassword` written as `2.5.4.35` (by the admin or a rule that writes every attribute) was stored in clear text
+  and readable by anyone who could read the entry, and didn't change the password. **Before upgrading,** find and
+  delete such values and change those users' passwords (see the upgrade notes): 0.6.0 hides them, but they stay in
+  the event log and backups.
+- **Password checks stay within the memory budget** (MEDIUM; talaan-core 0.4.13). Up to 0.5.3, a stored Argon2 hash
+  (only the admin can import one) made each login allocate whatever it asked for; 0.6.0 never checks one over
+  `max_concurrent_hashes` × `argon2_memory_kib` or the caps (1 GiB, t=10, p=16), and refuses to import it.
+- Found before release, so no released version was affected: forward auth let a user who must change their password
+  through (HIGH; talaan#40), a reset's change had to be a real one, a forwarded reset is re-checked on the leader,
+  `forbid_uid` sees the names the whole write leaves, a re-hash happens only on the writer, and symlinks under
+  `[web] assets_dir` are refused (talaan-web 0.5.5).
+
 ### Added
 - **HSTS over HTTPS**: when Talaan serves HTTPS itself (`[http] tls_cert`), every response of that listener (web
   UI, API, SCIM, MCP, gateway, metrics, probes) carries `Strict-Transport-Security: max-age=31536000`, so browsers
@@ -55,6 +69,11 @@ All notable changes to this project are documented here. The format follows
   the fix (raise those settings, or reset the password), at most once per account every 10 minutes.
 
 ### Changed
+- **Imported Argon2 hashes above the password-check budget no longer log in** (`limits.max_concurrent_hashes` ×
+  `[password] argon2_memory_kib`; with the defaults ~76 MiB on 4+ CPUs, ~38 MiB on 2, ~19 MiB on 1). On 0.5.3 such
+  users could log in; on 0.6.0 the login fails like a wrong password, and the server logs a warning naming the
+  account. Raise those settings or reset those passwords; check a backup's hash costs before upgrading (see the
+  upgrade notes). Hashes Talaan made itself are always within the budget.
 - **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
   default): before upgrading, as the admin, find them with `(pwdReset=TRUE)` and clear stale marks (talaan-migrate
   0.4.1's dry run lists them), or set `enforce_must_change = false` to keep 0.5.x's behaviour.
