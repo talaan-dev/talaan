@@ -25,7 +25,9 @@ All notable changes to this project are documented here. The format follows
   directory than its config says. They now set `TALAAN_DEFAULT_DATA_DIR`, used only when the file sets none. Order,
   highest first: `TALAAN_DATA_DIR`, the file's `data_dir`, `TALAAN_DEFAULT_DATA_DIR`, then `./data`. `talaan config
   show` prints where `data_dir` came from, and an error opening the data file names the file and that source. If you
-  relied on the image's variable overriding a `data_dir` in your file, set `TALAAN_DATA_DIR` yourself.
+  relied on the image's variable overriding a `data_dir` in your file, set `TALAAN_DATA_DIR` yourself. **Before
+  upgrading:** if you mount your own talaan.toml, make its `data_dir` match where your volume is mounted (or remove
+  the line), or the server starts on an empty directory; nothing is deleted.
 - **`talaan backup -o <file>` never leaves a short file under the real name.** It writes `<file>.part`, syncs it,
   then renames it into place; on any error (or if the server goes away) the `.part` is removed. A leftover `.part`
   from a killed run is reported instead of overwritten, and an existing `<file>` is never replaced.
