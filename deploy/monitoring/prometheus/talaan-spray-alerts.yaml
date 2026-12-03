@@ -1,0 +1,23 @@
+# Password-spray signals (Talaan 0.6.0+): talaan_logins_total counts every login with a password, whatever
+# the protocol (LDAP, HTTP Basic, the web UI, MCP, the gateway). Load it beside talaan-alerts.yaml.
+# The Helm chart (0.7.0+) carries the same rules.
+groups:
+  - name: talaan-spray
+    rules:
+      - alert: TalaanSlowPasswordSpray
+        # Summed over the whole release (every member): a spray spread across members behind a load balancer
+        # stays under the threshold on each one (Patrick). The job is the release's main Service.
+        expr: sum by (namespace, job) (rate(talaan_logins_total{result="invalid_credentials"}[30m])) > 0.1
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Failed logins have stayed above 1 per 10 s for 30 minutes across {{ $labels.namespace }}/{{ $labels.job }}"
+          description: "A slow password spray across accounts (under the per-account lockout), or a client with a wrong password. It counts wrong API tokens too (protocol=http_token): check talaan_logins_total by protocol before hunting a user-password spray. Talaan's logs show the accounts and addresses."
+      - alert: TalaanIpLocked
+        expr: sum by (instance) (increase(talaan_throttled_total{reason="ip_locked"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A client address was locked out after repeated failed logins on {{ $labels.instance }}"
+          description: "ip_lockout_failures failed logins from one address. Spraying from one address trips this before any account lockout."

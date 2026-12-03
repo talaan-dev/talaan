@@ -16,8 +16,12 @@ All notable changes to this project are documented here. The format follows
   hold only the UI's build output (it's served as is, symlinks and dotfiles included): mount it read-only. An unknown
   `ui` value, in the file or in `TALAAN_WEB_UI`, is refused.
 
+- `deploy/monitoring/prometheus/talaan-spray-alerts.yaml`: `TalaanSlowPasswordSpray` (failed logins across all members
+  above 1 per 10 s for 30 minutes; it counts wrong API tokens too) and `TalaanIpLocked` (an address locked out).
+
 ### Changed
 - talaan-web 0.5.1 (from 0.4.2).
+- `TalaanBindFailureSpike` counts failed logins over any protocol (`talaan_logins_total`), not only LDAP binds.
 
 ## [0.5.3] - 2026-12-01
 

@@ -36,13 +36,13 @@ groups:
           description: "Searches scan every entry in v0.1; large directories or broad filters slow them down."
 
       - alert: TalaanBindFailureSpike
-        expr: sum by (instance) (rate(talaan_ldap_operations_total{op="bind",result="InvalidCredentials"}[5m])) > 1
+        expr: sum by (instance) (rate(talaan_logins_total{result="invalid_credentials"}[5m])) > 1
         for: 5m
         labels:
           severity: warning
         annotations:
-          summary: "More than 1 failed bind per second on {{ $labels.instance }}"
-          description: "A client with a wrong password, or someone guessing passwords. Talaan v0.1 has no bind rate limit."
+          summary: "More than 1 failed login per second on {{ $labels.instance }}"
+          description: "A client with a wrong password, or someone guessing passwords, over any protocol (talaan_logins_total by protocol shows which)."
 
       - alert: TalaanWebhookDeliveryFailures
         expr: sum by (instance) (rate(talaan_webhook_deliveries_total{outcome=~"failed|dropped"}[10m])) > 0
