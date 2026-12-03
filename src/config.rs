@@ -233,6 +233,13 @@ pub struct PasswordConfig {
     pub require_classes: u8,
     /// Refuse a password containing the user's own uid, cn or mail local part.
     pub forbid_uid: bool,
+    /// Must change at next login: an account marked `pwdReset: TRUE` (by a reset that asks for
+    /// it) may bind, but do nothing else until it changes its own password. On by default;
+    /// false keeps `pwdReset` an ordinary attribute, as in 0.5.x.
+    pub enforce_must_change: bool,
+    /// Mark every password someone other than the user sets (resets, LDAP and SCIM
+    /// provisioning). Off by default; needs `enforce_must_change`.
+    pub must_change_after_reset: bool,
     /// The Argon2id cost of new hashes; it can only be raised from the defaults. Each password
     /// check holds `argon2_memory_kib` while it runs, up to `limits.max_concurrent_hashes` at once.
     pub argon2_memory_kib: u32,
@@ -249,6 +256,8 @@ impl Default for PasswordConfig {
             max_length: 1024,
             require_classes: 0,
             forbid_uid: false,
+            enforce_must_change: true,
+            must_change_after_reset: false,
             argon2_memory_kib: c.m_kib,
             argon2_iterations: c.t,
             argon2_parallelism: c.p,
@@ -278,6 +287,13 @@ impl PasswordConfig {
     /// ceiling: checked at start-up and by `talaan config show`.
     pub fn validate(&self) -> Result<(), String> {
         self.policy().validate()?;
+        if self.must_change_after_reset && !self.enforce_must_change {
+            return Err(
+                "[password] must_change_after_reset needs enforce_must_change = true: without it, \
+                 the mark would do nothing"
+                    .into(),
+            );
+        }
         let (c, lo, hi) = (
             self.cost(),
             talaan_core::Argon2Cost::MIN,
@@ -1697,6 +1713,13 @@ mod password_config_tests {
         assert!(
             bad("[password]\nmax_length = 4\nmin_length = 4\n")
                 .contains("max_length must be at least 8")
+        );
+        // Must change at next login: enforced by default; marking every reset needs it.
+        let d: Config = toml::from_str("").unwrap();
+        assert!(d.password.enforce_must_change && !d.password.must_change_after_reset);
+        assert!(
+            bad("[password]\nenforce_must_change = false\nmust_change_after_reset = true\n")
+                .contains("needs enforce_must_change")
         );
         assert!(
             toml::from_str::<Config>("[password]\nlanes = 2\n").is_err(),
