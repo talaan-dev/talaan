@@ -14,13 +14,18 @@ restore to any point in time.
   ([how we measured](https://talaan-dev.github.io/docs/performance/benchmarks.html)).
 - **Grows with you:** read replicas, a Raft cluster with automatic failover, several domains,
   access rules, login lockout and rate limits, PROXY protocol behind load balancers.
-- **A web UI and an MCP server** (optional): browse, search, edit and travel back in time from a
-  browser, or let an AI assistant read the directory.
+- **Web UIs and an MCP server** (optional): browse, search, edit and travel back in time from a
+  browser, with the classic UI or the modern one (0.6.0: an org chart with a time slider,
+  self-service), or let an AI assistant read the directory.
 - **Easy to move to:** `talaan-migrate` brings users and groups from OpenLDAP, 389-DS, FreeIPA or
   Active Directory, and users keep their passwords (except from AD).
 - **SCIM 2.0 on the same data:** a user created over SCIM logs in over LDAP right away.
 - **Modular:** each feature is a separate crate, picked at build time and switched on or
   off in the config.
+
+![The modern web UI's org view: who reports to whom, with a time slider below that steps back through every change](docs/images/web-ui-org.png)
+
+*The optional modern web UI (0.6.0). [Choosing a web UI](https://talaan-dev.github.io/docs/guides/choosing-a-web-ui.html).*
 
 ## How it compares
 
@@ -47,14 +52,18 @@ Or over HTTP: `GET /api/v1/search?filter=(uid=juan)&asOf=2026-11-29T10:00:00Z`.
 
 ## Quick start
 
+<!-- Release: replace {{talaan_version}} with the tag's version (e.g. 0.6.0) when tagging. -->
+
 ```sh
-cargo build --release
-export TALAAN_ADMIN_PASSWORD='a-long-admin-passphrase'
-./target/release/talaan            # LDAP on :3389, HTTP on :8080, data in ./data
-ldapwhoami -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -w "$TALAAN_ADMIN_PASSWORD"
+docker run -d --name talaan -p 3389:3389 -p 8080:8080 -v talaan:/var/lib/talaan \
+  -e TALAAN_ADMIN_PASSWORD='a-long-admin-passphrase' ghcr.io/talaan-dev/talaan:{{talaan_version}}
+ldapwhoami -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -w 'a-long-admin-passphrase'   # once it's up
+ldapsearch -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -w 'a-long-admin-passphrase' -b dc=example,dc=org
 ```
 
-On first start Talaan creates the suffix entry and `ou=people` and `ou=groups` under it.
+On first start Talaan creates the suffix entry and `ou=people` and `ou=groups` under it. Next:
+[first steps](https://talaan-dev.github.io/docs/guides/first-steps.html). To build from source:
+`cargo build --release`, then run `./target/release/talaan` (data in `./data`).
 
 ## Deploy
 
@@ -219,6 +228,12 @@ talaan-core = { path = "../talaan-core" }
 ```
 
 ## Documentation and status
+
+- [Documentation](https://talaan-dev.github.io/docs/)
+- [How Talaan compares](https://talaan-dev.github.io/docs/about/what-makes-us-different.html) with
+  OpenLDAP, 389 DS, Active Directory, lldap, Kanidm and others
+- [Security advisories](https://talaan-dev.github.io/docs/reference/security-advisories.html), and
+  how to report a vulnerability: [SECURITY.md](SECURITY.md)
 
 Full documentation, including integrations (Keycloak, Entra ID, Okta, Grafana, SSSD, ...),
 replication, speed tests and every known issue with its plan:
