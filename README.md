@@ -121,11 +121,15 @@ Any HTTP module also adds `/livez` and `/readyz`.
 Ready-made Grafana dashboard and Prometheus alerts, checked against a real Prometheus:
 
 - [deploy/monitoring/grafana/talaan-overview.json](deploy/monitoring/grafana/talaan-overview.json):
-  throughput, latency percentiles and heatmap, errors, failed binds, writes, webhooks, resources
+  throughput, latency percentiles and heatmap, errors, failed binds, LDAP logins by transport, writes, webhooks,
+  resources
 - [deploy/monitoring/prometheus/talaan-alerts.yaml](deploy/monitoring/prometheus/talaan-alerts.yaml):
   down, error ratio, slow searches, bind-failure spikes, webhook failures
 - [deploy/monitoring/prometheus/talaan-spray-alerts.yaml](deploy/monitoring/prometheus/talaan-spray-alerts.yaml):
-  a slow password spray across the cluster, an address locked out (0.6.0)
+  a slow password spray across the cluster, an address locked out, logins hitting a stored hash too costly to
+  check (0.6.0)
+- [deploy/monitoring/prometheus/talaan-transport-alerts.yaml](deploy/monitoring/prometheus/talaan-transport-alerts.yaml)
+  (opt-in, 0.6.0+): LDAP logins with clear-text passwords, the evidence before `[security] require_tls_for_bind`
 
 On Kubernetes the Helm chart installs both (`grafanaDashboard.enabled`, `prometheusRule.enabled`).
 
@@ -151,15 +155,17 @@ A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
 |---|---|
 | `TALAAN_CONFIG` | config file path (default `./talaan.toml` if present) |
 | `TALAAN_SUFFIX` | `suffix` |
-| `TALAAN_DATA_DIR` | `data_dir` |
+| `TALAAN_DATA_DIR` | `data_dir` (overrides the file) |
+| `TALAAN_DEFAULT_DATA_DIR` | `data_dir` when the file sets none (the image and the systemd unit set `/var/lib/talaan`); else `./data` |
 | `TALAAN_ADMIN_DN` | `admin_dn` (default `cn=admin,<suffix>`) |
 | `TALAAN_ADMIN_PASSWORD`, `TALAAN_ADMIN_PASSWORD_FILE` | admin password, at least 12 characters |
 | `TALAAN_API_TOKEN`, `TALAAN_API_TOKEN_FILE` | Bearer token for API/SCIM, at least 32 characters |
 | `TALAAN_LDAP_LISTEN`, `TALAAN_LDAPS_LISTEN` | listeners |
 | `TALAAN_TLS_CERT`, `TALAAN_TLS_KEY` | PEM files for LDAPS |
 | `TALAAN_HTTP_TLS_CERT`, `TALAAN_HTTP_TLS_KEY` | PEM files for HTTPS on the HTTP port |
+| `TALAAN_HTTP_HSTS_MAX_AGE` | `[http] hsts_max_age`: Strict-Transport-Security over HTTPS, seconds (default one year, `0` off) |
 | `TALAAN_CLIENT_CA` | CA for client certificates (SASL EXTERNAL) |
-| `TALAAN_WEB_SESSION_SECRET_FILE` | key that signs web UI sessions: at least 16 bytes from 0.5.1 (32 recommended; 0.6.0 requires 32) |
+| `TALAAN_WEB_SESSION_SECRET_FILE` | key that signs web UI sessions: at least 32 bytes (`openssl rand -base64 48`) |
 | `TALAAN_HTTP_LISTEN` | HTTP listener |
 | `TALAAN_WEBHOOK_URL`, `TALAAN_WEBHOOK_SECRET` | one webhook target |
 | `TALAAN_LOG`, `TALAAN_LOG_FORMAT` | log filter (`info`, `debug`…), `json` or `text` |

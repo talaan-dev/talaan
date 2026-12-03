@@ -7,21 +7,92 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **HSTS over HTTPS**: when Talaan serves HTTPS itself (`[http] tls_cert`), every response of that listener (web
+  UI, API, SCIM, MCP, gateway, metrics, probes) carries `Strict-Transport-Security: max-age=31536000`, so browsers
+  never fall back to plain HTTP for this host. `[http] hsts_max_age` (seconds; `0` turns it off;
+  `TALAAN_HTTP_HSTS_MAX_AGE`), `hsts_include_subdomains` and `hsts_preload` (both off; `hsts_preload` needs
+  `hsts_include_subdomains = true` and `hsts_max_age` of at least 31536000, or the server refuses to start). Plain
+  HTTP never sends it: behind a TLS-terminating proxy, let the proxy set it.
 - **The modern web UI**: `[web] ui = "tailwind"` with `assets_dir` (or `TALAAN_WEB_UI` and `TALAAN_WEB_ASSETS_DIR`)
   serves talaan-web-tailwind's built files under `/ui` and its JSON API under `/ui/api` (talaan-web 0.5.1), instead
-  of the classic pages (`ui = "classic"`, the default). Every page carries a fresh CSP nonce and strict headers. In a
-  cluster, the configured admin's Cluster page shows the Raft status of the member it asks. Directory managers (users
-  the access rules let read and write everything) get the admin views and the change feed; the Cluster page and
-  unlocking stay the configured admin's. Start-up fails when `assets_dir` has no `index.html`. `assets_dir` must
-  hold only the UI's build output (it's served as is, symlinks and dotfiles included): mount it read-only. An unknown
-  `ui` value, in the file or in `TALAAN_WEB_UI`, is refused.
+  of the classic pages (`ui = "classic"`, the default). Every page carries a fresh CSP nonce and strict headers. In
+  a cluster, the configured admin's Cluster page shows the Raft status of the member it asks. Directory managers
+  (users the access rules let read and write everything) get the admin views and the change feed; the Cluster page
+  and unlocking stay the configured admin's. Start-up fails when `assets_dir` has no `index.html`, or when anything
+  under it is a symlink or another non-regular file (talaan-web 0.5.5; copy the build with `cp -RL`, as the
+  talaan-web-tailwind image does). `assets_dir` must hold only the UI's build output (dotfiles are served too):
+  mount it read-only. An unknown `ui` value, in the file or in `TALAAN_WEB_UI`, is refused.
+- `[password]` (talaan-core 0.4.10): `min_length` (8), `max_length` (1024), `require_classes` (0), `forbid_uid`
+  (false) for every new password, and `argon2_memory_kib` / `argon2_iterations` / `argon2_parallelism`
+  (19456 / 2 / 1) for new hashes, which can only be raised. Start-up refuses when the password checks
+  (`argon2_memory_kib` × the number of checks at once: `limits.max_concurrent_hashes`, or when that is 0, the CPUs,
+  at most 4) plus 64 MiB don't fit the memory limit of the container or of the systemd unit (`MemoryMax=`, on the
+  unit or its slice; cgroup v2 or v1), and logs that figure either way.
+- **Must change at next login** (talaan-core 0.4.11): `[password] enforce_must_change` (default `true`) makes an
+  account marked `pwdReset: TRUE` change its own password before anything else: its bind succeeds, every other
+  operation made as that user gets LDAP 53 "change your password first" until it does (Password Modify with the
+  current password, or the web UI). A reset asks for it per reset (over LDAP, the admin writes `pwdReset: TRUE` with
+  the new `userPassword`; the web UIs' reset option). `[password] must_change_after_reset` (default `false`) marks
+  every password someone other than the user sets, LDAP and SCIM provisioning included; start-up refuses it without
+  `enforce_must_change`. With `[access] admin_only_account_state`, only the admin writes `pwdReset` directly; a
+  password reset may still mark it. Until the ppolicy bind control (0.7.0), SSSD logins still succeed without asking
+  for the change, and nss-pam-ldapd (nslcd) logins fail until it's changed.
+  Forward-auth (`/gateway/auth`, talaan-gateway 0.6.0) refuses such a user until they've changed it: a 403 with
+  `X-Talaan-Reason: password-change-required`, or with `[gateway] change_password_url` a 303 there (Traefik, Caddy;
+  with nginx `auth_request` leave it unset and redirect only that 403). `[gateway] allow_pending_password_change`
+  lets them through. Start-up refuses a `change_password_url` that isn't an http(s) URL or a path starting with `/`.
+- Monitoring (the same files the chart installs): the dashboard's "LDAP logins by transport" panel, and
+  `deploy/monitoring/prometheus/talaan-transport-alerts.yaml`, the opt-in info alert `TalaanPlainLdapBinds` for LDAP
+  clients that logged in with a clear-text password in the last hour. Behind a balancer that terminates TLS, binds
+  count as `plain`: read it together with your network path before setting `[security] require_tls_for_bind`.
 
-- `deploy/monitoring/prometheus/talaan-spray-alerts.yaml`: `TalaanSlowPasswordSpray` (failed logins across all members
-  above 1 per 10 s for 30 minutes; it counts wrong API tokens too) and `TalaanIpLocked` (an address locked out).
+- **A login whose stored hash is too costly to check is no longer silent** (talaan-core 0.4.14): such a hash (more
+  memory than `limits.max_concurrent_hashes` × `[password] argon2_memory_kib`, or over the caps: 1 GiB, t=10, p=16;
+  usually imported from another system) is never checked, so the login fails like a wrong password. Each one is now
+  counted in `talaan_password_checks_skipped_total{reason="over_budget"}`, and the log warns, naming the account and
+  the fix (raise those settings, or reset the password), at most once per account every 10 minutes.
+
+- `deploy/monitoring/prometheus/talaan-spray-alerts.yaml`: `TalaanSlowPasswordSpray` (failed logins across all
+  members above 1 per 10 s for 30 minutes; it counts wrong API tokens too) `TalaanIpLocked` (an address locked out)
+  and `TalaanPasswordChecksSkipped` (logins hitting a stored hash too costly to check: more memory than the password
+  checks are budgeted for, or over the caps). The same file the Helm chart installs.
 
 ### Changed
-- talaan-web 0.5.1 (from 0.4.2).
+- **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
+  default): before upgrading, as the admin, find them with `(pwdReset=TRUE)` and clear stale marks (talaan-migrate
+  0.4.1's dry run lists them), or set `enforce_must_change = false` to keep 0.5.x's behaviour.
+- talaan-core 0.4.14, talaan-ldap 0.4.2, talaan-metrics 0.4.4, talaan-gateway 0.6.0 (from 0.5.1), talaan-web 0.5.5
+  (from 0.4.2).
+- **New passwords need 8 characters on every path.** The `[password]` default `min_length` (8) applies to SCIM and
+  LDAP provisioning and to admin resets too, which accepted any length before; a provisioning tool that sets short
+  initial passwords now gets LDAP constraintViolation (19) / SCIM 400. Give it longer passwords, let the server
+  generate one (Password Modify without a new password), or lower `min_length` (at least 1).
+- **Refused at start-up (0.6.0):** a `[web] session_secret_file` under 32 bytes (0.5.1 refused under 16 and warned
+  up to 31): replace it with `openssl rand -base64 48`; web logins end once.
+- **Refused at start-up (0.6.0):** a cluster whose Raft would be plain HTTP on the HTTP port (neither `[cluster]
+  raft_listen` nor `[http] tls_cert`), unless `[cluster] legacy_raft_on_http_port = true` (0.5.x warned). Better:
+  move Raft to `raft_listen` with TLS, then rotate the cluster secret.
+- **Search limits on by default:** `[limits]` `max_search_entries` 5000, `max_paged_entries` 50000,
+  `search_time_limit_ms` 10000 (0 turns one off, as 0.5.x had them) for everyone but the admin and `exempt`. Put
+  sync accounts (Keycloak, Authentik, SSSD with enumeration) in `[limits] exempt` before upgrading.
+- **`[access] admin_only_account_state` on by default:** only the configured admin (and the API token) sets or
+  clears `talaanLockedUntil` and `pwdAccountLockedTime` (so SCIM `active`), whatever the access rules say. Set it to
+  `false` to let the rules decide, as in 0.5.x.
 - `TalaanBindFailureSpike` counts failed logins over any protocol (`talaan_logins_total`), not only LDAP binds.
+
+### Fixed
+- **A config file's `data_dir` is no longer overridden by the image.** The container image (and the systemd unit) set
+  `TALAAN_DATA_DIR=/var/lib/talaan`, which beat a `data_dir` in the file, so a server could open a different data
+  directory than its config says. They now set `TALAAN_DEFAULT_DATA_DIR`, used only when the file sets none. Order,
+  highest first: `TALAAN_DATA_DIR`, the file's `data_dir`, `TALAAN_DEFAULT_DATA_DIR`, then `./data`. `talaan config
+  show` prints where `data_dir` came from, and an error opening the data file names the file and that source. If you
+  relied on the image's variable overriding a `data_dir` in your file, set `TALAAN_DATA_DIR` yourself. **Before
+  upgrading:** if you mount your own talaan.toml, make its `data_dir` match where your volume is mounted (or remove
+  the line), or the server starts on an empty directory; nothing is deleted.
+- **`talaan backup -o <file>` never leaves a short file under the real name.** It writes `<file>.part`, syncs it,
+  then moves it into place without ever replacing an existing `<file>`. An error before it's complete (or the server
+  going away) removes the `.part`; a complete backup is never deleted (if `<file>` appeared meanwhile, the command fails,
+  exit 2, and says the complete backup is kept as `<file>.part`). A leftover `.part` from a killed run is reported instead of overwritten.
 
 ## [0.5.3] - 2026-12-01
 

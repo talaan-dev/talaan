@@ -29,6 +29,9 @@ gateway = false                                   # /gateway/auth forward-auth f
 # [gateway]
 # cache_ttl = "30s"                               # reuse a decision this long; "0s" turns the cache off
 # trusted_proxies = ["10.0.0.0/8"]                # whose X-Forwarded-For names the real client
+# change_password_url = "https://id.example.org/ui/change-password"  # a user who must change their password: a
+#                                                 # 303 there (unset: 403 + X-Talaan-Reason; use that with nginx)
+# allow_pending_password_change = false           # let such users through anyway
 
 # [schema]
 # enforce = true                                  # required attributes and syntax of standard classes

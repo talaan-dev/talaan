@@ -1,6 +1,6 @@
-# Password-spray signals (Talaan 0.6.0+): talaan_logins_total counts every login with a password, whatever
-# the protocol (LDAP, HTTP Basic, the web UI, MCP, the gateway). Load it beside talaan-alerts.yaml.
-# The Helm chart (0.7.0+) carries the same rules.
+# Password-spray signals, for images that export talaan_logins_total (Talaan 0.6.0+): every login with a
+# password, whatever the protocol (LDAP, HTTP Basic, the web UI, MCP, the gateway). Added to the rules by
+# templates/prometheusrule.yaml only for such images (an older one doesn't export the counter).
 groups:
   - name: talaan-spray
     rules:
@@ -21,3 +21,14 @@ groups:
         annotations:
           summary: "A client address was locked out after repeated failed logins on {{ $labels.instance }}"
           description: "ip_lockout_failures failed logins from one address. Spraying from one address trips this before any account lockout."
+  - name: talaan-passwords
+    rules:
+      - alert: TalaanPasswordChecksSkipped
+        # A stored hash too costly to check (over the memory budget, or over the caps) is never checked
+        # (Talaan 0.6.0): that user can't log in, and it looks like a wrong password to them.
+        expr: sum by (namespace, job) (increase(talaan_password_checks_skipped_total[1h])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Logins fail because a stored password hash is too costly to check, in {{ $labels.namespace }}/{{ $labels.job }}"
+          description: "{{ $value | humanize }} logins in the last hour hit a stored hash too costly to check (more memory than limits.max_concurrent_hashes × [password] argon2_memory_kib, or over the caps: 1 GiB, t=10, p=16; usually a hash imported from another system). Talaan's log names each account. Raise those settings (and the memory limit with them) or reset those passwords."
