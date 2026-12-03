@@ -21,8 +21,19 @@ All notable changes to this project are documented here. The format follows
   (`argon2_memory_kib` × the number of checks at once: `limits.max_concurrent_hashes`, or when that is 0, the CPUs,
   at most 4) plus 64 MiB don't fit the memory limit of the container or of the systemd unit (`MemoryMax=`, on the
   unit or its slice; cgroup v2 or v1), and logs that figure either way.
+- **Must change at next login** (talaan-core 0.4.11): `[password] enforce_must_change` (default `true`) makes an
+  account marked `pwdReset: TRUE` change its own password before anything else: its bind succeeds, every other
+  operation made as that user gets LDAP 53 "change your password first" until it does (Password Modify with the
+  current password, or the web UI). A reset asks for it per reset (over LDAP, the admin writes `pwdReset: TRUE` with
+  the new `userPassword`; the web UIs' reset option). `[password] must_change_after_reset` (default `false`) marks
+  every password someone other than the user sets, LDAP and SCIM provisioning included; start-up refuses it without
+  `enforce_must_change`. With `[access] admin_only_account_state`, only the admin writes `pwdReset` directly; a
+  password reset may still mark it.
 
 ### Changed
+- **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
+  default): before upgrading, as the admin, find them with `(pwdReset=TRUE)` and clear stale marks (talaan-migrate
+  0.4.1's dry run lists them), or set `enforce_must_change = false` to keep 0.5.x's behaviour.
 - talaan-web 0.5.1 (from 0.4.2).
 - **New passwords need 8 characters on every path.** The `[password]` default `min_length` (8) applies to SCIM and
   LDAP provisioning and to admin resets too, which accepted any length before; a provisioning tool that sets short

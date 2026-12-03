@@ -241,6 +241,8 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         .with_suffixes(&cfg.additional_suffixes)
         .map_err(|e| format!("additional_suffixes: {e}"))?
         .with_acl(acl, cfg.access.keep_default_rules)
+        .with_enforce_must_change(cfg.password.enforce_must_change)
+        .with_must_change_after_reset(cfg.password.must_change_after_reset)
         .with_password_policy(cfg.password.policy())
         .map_err(|e| format!("password: {e}"))?
         .with_admin_only_account_state(cfg.access.admin_only_account_state)
