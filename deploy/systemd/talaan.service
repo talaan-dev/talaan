@@ -14,7 +14,8 @@ LoadCredential=admin-password:/etc/talaan/admin-password
 Environment=TALAAN_ADMIN_PASSWORD_FILE=%d/admin-password
 DynamicUser=yes
 StateDirectory=talaan
-Environment=TALAAN_DATA_DIR=/var/lib/talaan
+# The default data_dir (StateDirectory): the config file's data_dir still wins.
+Environment=TALAAN_DEFAULT_DATA_DIR=/var/lib/talaan
 Restart=on-failure
 RestartSec=2s
 

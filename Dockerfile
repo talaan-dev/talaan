@@ -33,7 +33,8 @@ LABEL org.opencontainers.image.title="talaan" \
       org.opencontainers.image.source="https://github.com/talaan-dev/talaan" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY --from=bin --chmod=0755 /out/talaan /usr/local/bin/talaan
-ENV TALAAN_DATA_DIR=/var/lib/talaan
+# The default data_dir: a config file's data_dir, or TALAAN_DATA_DIR, still wins.
+ENV TALAAN_DEFAULT_DATA_DIR=/var/lib/talaan
 VOLUME ["/var/lib/talaan"]
 EXPOSE 3389 3636 8080
 USER nonroot:nonroot

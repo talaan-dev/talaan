@@ -19,6 +19,17 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - talaan-web 0.5.1 (from 0.4.2).
 
+### Fixed
+- **A config file's `data_dir` is no longer overridden by the image.** The container image (and the systemd unit) set
+  `TALAAN_DATA_DIR=/var/lib/talaan`, which beat a `data_dir` in the file, so a server could open a different data
+  directory than its config says. They now set `TALAAN_DEFAULT_DATA_DIR`, used only when the file sets none. Order,
+  highest first: `TALAAN_DATA_DIR`, the file's `data_dir`, `TALAAN_DEFAULT_DATA_DIR`, then `./data`. `talaan config
+  show` prints where `data_dir` came from, and an error opening the data file names the file and that source. If you
+  relied on the image's variable overriding a `data_dir` in your file, set `TALAAN_DATA_DIR` yourself.
+- **`talaan backup -o <file>` never leaves a short file under the real name.** It writes `<file>.part`, syncs it,
+  then renames it into place; on any error (or if the server goes away) the `.part` is removed. A leftover `.part`
+  from a killed run is reported instead of overwritten, and an existing `<file>` is never replaced.
+
 ## [0.5.3] - 2026-12-01
 
 ### Fixed
