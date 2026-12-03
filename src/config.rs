@@ -32,6 +32,8 @@ pub struct Config {
     pub index: IndexConfig,
     pub security: SecurityConfig,
     pub limits: LimitsConfig,
+    /// 0.6.0: the rules for new passwords, and the Argon2id cost of new hashes.
+    pub password: PasswordConfig,
     pub replication: ReplicationConfig,
     pub access: AccessConfig,
     /// Access rules, added to the built-in ones unless `access.keep_default_rules = false`.
@@ -106,10 +108,8 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub raft_on_http_port: bool,
     /// Keep Raft on the plain-HTTP port (the 0.4 layout) of a cluster that already runs it.
-    /// 0.5.x accepts that layout without it, with a warning that this flag silences (the traffic
-    /// stays unencrypted); 0.6.0 will
-    /// require it: Raft and forwarded writes carry password hashes, passwords and the cluster
-    /// secret.
+    /// Required from 0.6.0 for that layout (the traffic stays unencrypted): Raft and forwarded
+    /// writes carry password hashes, passwords and the cluster secret.
     #[serde(default)]
     pub legacy_raft_on_http_port: bool,
     /// id -> how to reach that member: the founding members (not needed with `join`).
@@ -211,12 +211,12 @@ pub struct LimitsConfig {
     /// Open LDAP connections in total / per client IP (0 = unlimited).
     pub max_connections: usize,
     pub max_connections_per_ip: usize,
-    /// 0.5.1: entries one search by anyone but the admin returns (0 = unlimited, the default in
-    /// 0.5.x; recommended 5000); past it, the first ones and sizeLimitExceeded.
+    /// Entries one search by anyone but the admin returns (default 5000 from 0.6.0; 0 =
+    /// unlimited); past it, the first ones and sizeLimitExceeded.
     pub max_search_entries: usize,
-    /// 0.5.1: entries a paged search returns in all (0 = unlimited).
+    /// Entries a paged search returns in all (default 50000; 0 = unlimited).
     pub max_paged_entries: usize,
-    /// 0.5.1: how long one search may run (0 = unlimited); past it, timeLimitExceeded.
+    /// How long one search may run (default 10000 ms; 0 = unlimited); past it, timeLimitExceeded.
     pub search_time_limit_ms: u64,
     /// 0.5.1: DNs, and groups whose members, the search limits don't apply to (sync accounts
     /// such as Keycloak, Authentik or SSSD). Limits only: access rules still apply.
@@ -225,6 +225,98 @@ pub struct LimitsConfig {
     pub max_concurrent_hashes: usize,
     /// 0.5.1: how long a password check may wait for a slot before "busy" (LDAP 51, HTTP 429).
     pub hash_wait_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PasswordConfig {
+    /// Characters (not bytes) a new password needs at least / at most.
+    pub min_length: usize,
+    pub max_length: usize,
+    /// How many of lowercase, uppercase, digits and other characters (ASCII; 0-4) it must use.
+    pub require_classes: u8,
+    /// Refuse a password containing the user's own uid, cn or mail local part.
+    pub forbid_uid: bool,
+    /// Must change at next login: an account marked `pwdReset: TRUE` (by a reset that asks for
+    /// it) may bind, but do nothing else until it changes its own password. On by default;
+    /// false keeps `pwdReset` an ordinary attribute, as in 0.5.x.
+    pub enforce_must_change: bool,
+    /// Mark every password someone other than the user sets (resets, LDAP and SCIM
+    /// provisioning). Off by default; needs `enforce_must_change`.
+    pub must_change_after_reset: bool,
+    /// The Argon2id cost of new hashes; it can only be raised from the defaults. Each password
+    /// check holds `argon2_memory_kib` while it runs, up to `limits.max_concurrent_hashes` at once.
+    pub argon2_memory_kib: u32,
+    pub argon2_iterations: u32,
+    pub argon2_parallelism: u32,
+}
+
+impl Default for PasswordConfig {
+    fn default() -> Self {
+        // Not core's default (1 / no max, kept for 0.4.x compatibility): 0.6.0 asks for 8.
+        let c = talaan_core::Argon2Cost::MIN;
+        Self {
+            min_length: 8,
+            max_length: 1024,
+            require_classes: 0,
+            forbid_uid: false,
+            enforce_must_change: true,
+            must_change_after_reset: false,
+            argon2_memory_kib: c.m_kib,
+            argon2_iterations: c.t,
+            argon2_parallelism: c.p,
+        }
+    }
+}
+
+impl PasswordConfig {
+    pub fn policy(&self) -> talaan_core::PasswordPolicy {
+        talaan_core::PasswordPolicy {
+            min_length: self.min_length,
+            max_length: self.max_length,
+            require_classes: self.require_classes,
+            forbid_uid: self.forbid_uid,
+        }
+    }
+
+    pub fn cost(&self) -> talaan_core::Argon2Cost {
+        talaan_core::Argon2Cost {
+            m_kib: self.argon2_memory_kib,
+            t: self.argon2_iterations,
+            p: self.argon2_parallelism,
+        }
+    }
+
+    /// The policy makes sense and the cost is within talaan-core's floor (only stronger) and
+    /// ceiling: checked at start-up and by `talaan config show`.
+    pub fn validate(&self) -> Result<(), String> {
+        self.policy().validate()?;
+        if self.must_change_after_reset && !self.enforce_must_change {
+            return Err(
+                "[password] must_change_after_reset needs enforce_must_change = true: without it, \
+                 the mark would do nothing"
+                    .into(),
+            );
+        }
+        let (c, lo, hi) = (
+            self.cost(),
+            talaan_core::Argon2Cost::MIN,
+            talaan_core::Argon2Cost::MAX,
+        );
+        if c.m_kib < lo.m_kib || c.t < lo.t || c.p < lo.p {
+            return Err(format!(
+                "[password] argon2 cost below the minimum ({} KiB, {} iterations, parallelism {}): it can only be raised",
+                lo.m_kib, lo.t, lo.p
+            ));
+        }
+        if c.m_kib > hi.m_kib || c.t > hi.t || c.p > hi.p {
+            return Err(format!(
+                "[password] argon2 cost above the maximum ({} KiB, {} iterations, parallelism {})",
+                hi.m_kib, hi.t, hi.p
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -254,7 +346,7 @@ pub struct AccessConfig {
     pub keep_default_rules: bool,
     /// Only the configured admin (and the API token) may lock, unlock or disable accounts
     /// (`talaanLockedUntil`, `pwdAccountLockedTime`, SCIM `active`), whatever the rules say.
-    /// Off by default in 0.5.x (rules decide, as in 0.5.1); 0.6.0 turns it on. Set it the same
+    /// On by default from 0.6.0 (off: the rules decide, as in 0.5.x). Set it the same
     /// on every cluster member: the leader applies writes, but any member answers the web UI.
     pub admin_only_account_state: bool,
 }
@@ -314,10 +406,10 @@ impl Default for LimitsConfig {
             burst: 0.0,
             max_connections: 4096,
             max_connections_per_ip: 0,
-            // Off in 0.5.x (on from 0.6.0); recommended: 5000 / 50000 / 10000, sync accounts exempt.
-            max_search_entries: 0,
-            max_paged_entries: 0,
-            search_time_limit_ms: 0,
+            // On by default from 0.6.0 (core's recommended values); 0 turns one off.
+            max_search_entries: 5_000,
+            max_paged_entries: 50_000,
+            search_time_limit_ms: 10_000,
             exempt: vec![],
             max_concurrent_hashes: 0,
             hash_wait_ms: 2_000,
@@ -343,7 +435,7 @@ impl Default for AccessConfig {
     fn default() -> Self {
         Self {
             keep_default_rules: true,
-            admin_only_account_state: false,
+            admin_only_account_state: true,
         }
     }
 }
@@ -391,8 +483,7 @@ pub struct WebUiConfig {
     pub session_secret_file: Option<PathBuf>,
     /// Mark cookies Secure (HTTPS only). Default: on when this server serves HTTPS.
     pub secure_cookie: Option<bool>,
-    /// The key read from `session_secret_file` by `resolve`: trimmed, at least 16 bytes (16 to 31
-    /// warn in 0.5.x; 0.6.0 refuses under 32).
+    /// The key read from `session_secret_file` by `resolve`: trimmed, at least 32 bytes.
     #[serde(skip)]
     pub session_secret: Option<Vec<u8>>,
     /// Which web UI: `classic` (server-rendered pages, the default) or `tailwind` (the modern UI:
@@ -494,6 +585,7 @@ impl Default for Config {
             index: IndexConfig::default(),
             security: SecurityConfig::default(),
             limits: LimitsConfig::default(),
+            password: PasswordConfig::default(),
             replication: ReplicationConfig::default(),
             access: AccessConfig::default(),
             acl: vec![],
@@ -722,6 +814,7 @@ impl Config {
 
     /// Read secret files and check what must be present.
     pub fn resolve(&mut self) -> Result<(), String> {
+        self.password.validate()?;
         if let Some(p) = &self.admin_password_file {
             self.admin_password = Some(read_secret(p)?);
         }
@@ -738,23 +831,14 @@ impl Config {
             // guessed offline from one captured cookie.
             let raw = std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
             let key = raw.trim_ascii();
-            if key.len() < 16 {
+            if key.len() < 32 {
                 return Err(format!(
                     "web.session_secret_file {} holds {} bytes: it signs login sessions, and a key \
-                     under 16 bytes can be guessed from one captured cookie. Put at least 32 random \
+                     under 32 bytes can be guessed from one captured cookie. Put at least 32 random \
                      characters in it (`openssl rand -base64 48`)",
                     p.display(),
                     key.len()
                 ));
-            }
-            if key.len() < 32 {
-                tracing::warn!(
-                    file = %p.display(),
-                    length = key.len(),
-                    "web.session_secret_file is shorter than 32 bytes: a short key can be guessed \
-                     from one captured session cookie. Use `openssl rand -base64 48`; Talaan 0.6.0 \
-                     refuses keys under 32 bytes"
-                );
             }
             self.web.session_secret = Some(key.to_vec());
         }
@@ -1301,15 +1385,12 @@ mod tests {
             c.web.session_secret_file = Some(f);
             c.resolve().map(|_| c.web.session_secret.unwrap())
         };
-        // Empty, whitespace-only or under 16 bytes: guessable from one cookie, refused.
-        let k15 = "k".repeat(15);
-        for weak in [&b""[..], b"\n", b"   \r\n", k15.as_bytes()] {
+        // Empty, whitespace-only or under 32 bytes (0.6.0): guessable from one cookie, refused.
+        let (k15, k31) = ("k".repeat(15), format!("  {}  \n", "k".repeat(31)));
+        for weak in [&b""[..], b"\n", b"   \r\n", k15.as_bytes(), k31.as_bytes()] {
             let e = with(weak).unwrap_err();
-            assert!(e.contains("under 16 bytes"), "{weak:?}: {e}");
+            assert!(e.contains("under 32 bytes"), "{weak:?}: {e}");
         }
-        // 16 to 31 only warn in 0.5.x (refused from 0.6.0), and are used trimmed.
-        let short = format!("  {}  \n", "k".repeat(16));
-        assert_eq!(with(short.as_bytes()).unwrap(), "k".repeat(16).as_bytes());
         // Trimmed, so a trailing newline from `echo` or an editor doesn't change the key.
         let k32 = format!("{}\n", "k".repeat(32));
         assert_eq!(with(k32.as_bytes()).unwrap(), "k".repeat(32).as_bytes());
@@ -1360,7 +1441,14 @@ mod tests {
         c.admin_password = Some("long-enough-pass".into());
         c.resolve().unwrap();
         assert_eq!(c.limits.max_search_entries, 0, "0 = unlimited");
-        assert_eq!(c.limits.max_paged_entries, 0, "off by default in 0.5.x");
+        // The others keep 0.6.0's defaults (on, core's recommended values).
+        assert_eq!(c.limits.max_paged_entries, 50_000);
+        assert_eq!(c.limits.search_time_limit_ms, 10_000);
+        let d: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            d.limits.max_search_entries, 5_000,
+            "on by default from 0.6.0"
+        );
         assert_eq!(c.limits.hash_wait_ms, 2_000);
         c.limits.exempt = vec!["not a dn".into()];
         assert!(c.resolve().unwrap_err().contains("limits.exempt"));
@@ -1598,15 +1686,12 @@ mod account_state_tests {
     use super::*;
 
     #[test]
-    fn admin_only_account_state_is_off_by_default_and_rules_that_write_it_are_found() {
+    fn admin_only_account_state_is_on_by_default_and_rules_that_write_it_are_found() {
         let c: Config = toml::from_str("").unwrap();
-        assert!(
-            !c.access.admin_only_account_state,
-            "0.5.x keeps 0.5.1's behaviour"
-        );
+        assert!(c.access.admin_only_account_state, "on from 0.6.0");
         assert!(!c.rules_write_account_state());
-        let on: Config = toml::from_str("[access]\nadmin_only_account_state = true\n").unwrap();
-        assert!(on.access.admin_only_account_state);
+        let off: Config = toml::from_str("[access]\nadmin_only_account_state = false\n").unwrap();
+        assert!(!off.access.admin_only_account_state);
         let rule = |allow: &str, attrs: &str| -> Config {
             toml::from_str(&format!(
                 "[[acl]]\nsubtree = \"ou=people,dc=x\"\nwho = \"group:cn=helpdesk,dc=x\"\nallow = [{allow}]\n{attrs}"
@@ -1672,5 +1757,52 @@ mod data_dir_tests {
         assert_eq!(read(&without, none), ("./data".into(), "default".into()));
         let c = Config::read_with(None, env(image)).unwrap();
         assert_eq!(c.data_dir, Path::new("/image"));
+    }
+}
+
+#[cfg(test)]
+mod password_config_tests {
+    use super::*;
+
+    #[test]
+    fn password_section_defaults_parse_and_bounds() {
+        let c: Config = toml::from_str("").unwrap();
+        let p = c.password.policy();
+        assert_eq!(
+            (p.min_length, p.max_length, p.require_classes, p.forbid_uid),
+            (8, 1024, 0, false)
+        );
+        assert_eq!(c.password.cost(), talaan_core::Argon2Cost::MIN);
+        c.password.validate().unwrap();
+        let c: Config = toml::from_str(
+            "[password]\nmin_length = 12\nrequire_classes = 3\nforbid_uid = true\nargon2_memory_kib = 65536\nargon2_iterations = 3\n",
+        )
+        .unwrap();
+        c.password.validate().unwrap();
+        assert_eq!(c.password.policy().min_length, 12);
+        let bad = |t: &str| {
+            toml::from_str::<Config>(t)
+                .unwrap()
+                .password
+                .validate()
+                .unwrap_err()
+        };
+        assert!(bad("[password]\nargon2_memory_kib = 8192\n").contains("can only be raised"));
+        assert!(bad("[password]\nargon2_iterations = 11\n").contains("above the maximum"));
+        assert!(
+            bad("[password]\nmax_length = 4\nmin_length = 4\n")
+                .contains("max_length must be at least 8")
+        );
+        // Must change at next login: enforced by default; marking every reset needs it.
+        let d: Config = toml::from_str("").unwrap();
+        assert!(d.password.enforce_must_change && !d.password.must_change_after_reset);
+        assert!(
+            bad("[password]\nenforce_must_change = false\nmust_change_after_reset = true\n")
+                .contains("needs enforce_must_change")
+        );
+        assert!(
+            toml::from_str::<Config>("[password]\nlanes = 2\n").is_err(),
+            "unknown keys refused"
+        );
     }
 }

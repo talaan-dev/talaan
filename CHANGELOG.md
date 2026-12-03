@@ -15,9 +15,42 @@ All notable changes to this project are documented here. The format follows
   unlocking stay the configured admin's. Start-up fails when `assets_dir` has no `index.html`. `assets_dir` must
   hold only the UI's build output (it's served as is, symlinks and dotfiles included): mount it read-only. An unknown
   `ui` value, in the file or in `TALAAN_WEB_UI`, is refused.
+- `[password]` (talaan-core 0.4.10): `min_length` (8), `max_length` (1024), `require_classes` (0), `forbid_uid`
+  (false) for every new password, and `argon2_memory_kib` / `argon2_iterations` / `argon2_parallelism`
+  (19456 / 2 / 1) for new hashes, which can only be raised. Start-up refuses when the password checks
+  (`argon2_memory_kib` × the number of checks at once: `limits.max_concurrent_hashes`, or when that is 0, the CPUs,
+  at most 4) plus 64 MiB don't fit the memory limit of the container or of the systemd unit (`MemoryMax=`, on the
+  unit or its slice; cgroup v2 or v1), and logs that figure either way.
+- **Must change at next login** (talaan-core 0.4.11): `[password] enforce_must_change` (default `true`) makes an
+  account marked `pwdReset: TRUE` change its own password before anything else: its bind succeeds, every other
+  operation made as that user gets LDAP 53 "change your password first" until it does (Password Modify with the
+  current password, or the web UI). A reset asks for it per reset (over LDAP, the admin writes `pwdReset: TRUE` with
+  the new `userPassword`; the web UIs' reset option). `[password] must_change_after_reset` (default `false`) marks
+  every password someone other than the user sets, LDAP and SCIM provisioning included; start-up refuses it without
+  `enforce_must_change`. With `[access] admin_only_account_state`, only the admin writes `pwdReset` directly; a
+  password reset may still mark it. Until the ppolicy bind control (0.7.0), SSSD logins still succeed without asking
+  for the change, and nss-pam-ldapd (nslcd) logins fail until it's changed.
 
 ### Changed
+- **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
+  default): before upgrading, as the admin, find them with `(pwdReset=TRUE)` and clear stale marks (talaan-migrate
+  0.4.1's dry run lists them), or set `enforce_must_change = false` to keep 0.5.x's behaviour.
 - talaan-web 0.5.1 (from 0.4.2).
+- **New passwords need 8 characters on every path.** The `[password]` default `min_length` (8) applies to SCIM and
+  LDAP provisioning and to admin resets too, which accepted any length before; a provisioning tool that sets short
+  initial passwords now gets LDAP constraintViolation (19) / SCIM 400. Give it longer passwords, let the server
+  generate one (Password Modify without a new password), or lower `min_length` (at least 1).
+- **Refused at start-up (0.6.0):** a `[web] session_secret_file` under 32 bytes (0.5.1 refused under 16 and warned
+  up to 31): replace it with `openssl rand -base64 48`; web logins end once.
+- **Refused at start-up (0.6.0):** a cluster whose Raft would be plain HTTP on the HTTP port (neither `[cluster]
+  raft_listen` nor `[http] tls_cert`), unless `[cluster] legacy_raft_on_http_port = true` (0.5.x warned). Better:
+  move Raft to `raft_listen` with TLS, then rotate the cluster secret.
+- **Search limits on by default:** `[limits]` `max_search_entries` 5000, `max_paged_entries` 50000,
+  `search_time_limit_ms` 10000 (0 turns one off, as 0.5.x had them) for everyone but the admin and `exempt`. Put
+  sync accounts (Keycloak, Authentik, SSSD with enumeration) in `[limits] exempt` before upgrading.
+- **`[access] admin_only_account_state` on by default:** only the configured admin (and the API token) sets or
+  clears `talaanLockedUntil` and `pwdAccountLockedTime` (so SCIM `active`), whatever the access rules say. Set it to
+  `false` to let the rules decide, as in 0.5.x.
 
 ### Fixed
 - **A config file's `data_dir` is no longer overridden by the image.** The container image (and the systemd unit) set

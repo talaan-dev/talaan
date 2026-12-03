@@ -158,7 +158,7 @@ A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
 | `TALAAN_TLS_CERT`, `TALAAN_TLS_KEY` | PEM files for LDAPS |
 | `TALAAN_HTTP_TLS_CERT`, `TALAAN_HTTP_TLS_KEY` | PEM files for HTTPS on the HTTP port |
 | `TALAAN_CLIENT_CA` | CA for client certificates (SASL EXTERNAL) |
-| `TALAAN_WEB_SESSION_SECRET_FILE` | key that signs web UI sessions: at least 16 bytes from 0.5.1 (32 recommended; 0.6.0 requires 32) |
+| `TALAAN_WEB_SESSION_SECRET_FILE` | key that signs web UI sessions: at least 32 bytes (`openssl rand -base64 48`) |
 | `TALAAN_HTTP_LISTEN` | HTTP listener |
 | `TALAAN_WEBHOOK_URL`, `TALAAN_WEBHOOK_SECRET` | one webhook target |
 | `TALAAN_LOG`, `TALAAN_LOG_FORMAT` | log filter (`info`, `debug`…), `json` or `text` |
