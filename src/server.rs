@@ -215,6 +215,10 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     let admin_dn = cfg.admin_dn.clone().unwrap_or_default();
     let admin_pw = cfg.admin_password.clone().unwrap_or_default();
     // Before the first password is hashed (Directory::new hashes the admin password).
+    let cost = cfg.password.cost();
+    if !talaan_core::domain::password::configure_argon2(cost)? {
+        tracing::warn!("password: the Argon2 cost was already set; using that");
+    }
     let lim = &cfg.limits;
     if !talaan_core::domain::password::configure_gate(talaan_core::domain::password::GateLimits {
         max_concurrent: lim.max_concurrent_hashes,
@@ -223,6 +227,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     }) {
         tracing::warn!("limits: the password-check limits were already set; using those");
     }
+    check_hash_memory(cost.m_kib, talaan_core::domain::password::gate_stats().max)?;
     let mut dir = Directory::new(store, sinks, &cfg.suffix, &admin_dn, &admin_pw)
         .map_err(|e| e.to_string())?
         // The root DSE's vendorVersion: this server's version, not talaan-core's.
@@ -232,6 +237,8 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         .with_suffixes(&cfg.additional_suffixes)
         .map_err(|e| format!("additional_suffixes: {e}"))?
         .with_acl(acl, cfg.access.keep_default_rules)
+        .with_password_policy(cfg.password.policy())
+        .map_err(|e| format!("password: {e}"))?
         .with_admin_only_account_state(cfg.access.admin_only_account_state)
         .with_schema(cfg.schema.enforce)
         .with_nested_groups(cfg.schema.nested_groups)
@@ -1433,8 +1440,60 @@ mod founder_tests {
     }
 }
 
+/// Password checks hold `m_kib` each, up to `max` at once. Refuse to start when that (plus room
+/// for the rest of the server) can't fit the container's memory limit: an out-of-memory kill
+/// loop is worse than a clear error (Patrick). Unlimited or unknown: a line in the log.
+fn check_hash_memory(m_kib: u32, max: usize) -> Result<(), String> {
+    const HEADROOM: u64 = 64 << 20;
+    let need = u64::from(m_kib) * 1024 * max as u64;
+    let limit = cgroup_memory_limit();
+    tracing::info!(
+        "password: Argon2id at {m_kib} KiB per check, up to {max} at once: {} MiB for password checks{}",
+        need >> 20,
+        limit.map(|l| format!(" (memory limit {} MiB)", l >> 20)).unwrap_or_default()
+    );
+    match limit {
+        Some(l) if need + HEADROOM > l => Err(format!(
+            "password: {max} password checks at once × {m_kib} KiB = {} MiB, plus {} MiB for the server, \
+             exceeds the memory limit of {} MiB: raise the limit, lower password.argon2_memory_kib, \
+             or lower limits.max_concurrent_hashes",
+            need >> 20,
+            HEADROOM >> 20,
+            l >> 20
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The container's memory limit in bytes, from cgroup v2 (`memory.max`, "max" = none) or v1.
+fn cgroup_memory_limit() -> Option<u64> {
+    parse_memory_limit(&std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok()?).or_else(|| {
+        std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+            .ok()
+            .and_then(|s| parse_memory_limit(&s))
+    })
+}
+
+fn parse_memory_limit(s: &str) -> Option<u64> {
+    // cgroup v1 reports "no limit" as a huge number near i64::MAX.
+    s.trim().parse::<u64>().ok().filter(|&b| b < (1 << 60))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_memory_fits_the_container_or_refuses() {
+        assert_eq!(parse_memory_limit("max\n"), None, "cgroup v2: no limit");
+        assert_eq!(parse_memory_limit("268435456\n"), Some(256 << 20));
+        assert_eq!(parse_memory_limit("9223372036854771712"), None, "cgroup v1: no limit");
+        // 4 × 19 MiB + 64 MiB fits 256 MiB; 4 × 64 MiB + 64 MiB doesn't (the check is the
+        // arithmetic in check_hash_memory, against the limit it reads).
+        let fits = |m_kib: u64, max: u64, limit: u64| m_kib * 1024 * max + (64 << 20) <= limit;
+        assert!(fits(19456, 4, 256 << 20));
+        assert!(!fits(65536, 4, 256 << 20));
+    }
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

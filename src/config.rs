@@ -28,6 +28,8 @@ pub struct Config {
     pub index: IndexConfig,
     pub security: SecurityConfig,
     pub limits: LimitsConfig,
+    /// 0.6.0: the rules for new passwords, and the Argon2id cost of new hashes.
+    pub password: PasswordConfig,
     pub replication: ReplicationConfig,
     pub access: AccessConfig,
     /// Access rules, added to the built-in ones unless `access.keep_default_rules = false`.
@@ -221,6 +223,78 @@ pub struct LimitsConfig {
     pub max_concurrent_hashes: usize,
     /// 0.5.1: how long a password check may wait for a slot before "busy" (LDAP 51, HTTP 429).
     pub hash_wait_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PasswordConfig {
+    /// Characters (not bytes) a new password needs at least / at most.
+    pub min_length: usize,
+    pub max_length: usize,
+    /// How many of lowercase, uppercase, digits and other characters (ASCII; 0-4) it must use.
+    pub require_classes: u8,
+    /// Refuse a password containing the user's own uid, cn or mail local part.
+    pub forbid_uid: bool,
+    /// The Argon2id cost of new hashes; it can only be raised from the defaults. Each password
+    /// check holds `argon2_memory_kib` while it runs, up to `limits.max_concurrent_hashes` at once.
+    pub argon2_memory_kib: u32,
+    pub argon2_iterations: u32,
+    pub argon2_parallelism: u32,
+}
+
+impl Default for PasswordConfig {
+    fn default() -> Self {
+        let p = talaan_core::PasswordPolicy::default();
+        let c = talaan_core::Argon2Cost::MIN;
+        Self {
+            min_length: p.min_length,
+            max_length: p.max_length,
+            require_classes: p.require_classes,
+            forbid_uid: p.forbid_uid,
+            argon2_memory_kib: c.m_kib,
+            argon2_iterations: c.t,
+            argon2_parallelism: c.p,
+        }
+    }
+}
+
+impl PasswordConfig {
+    pub fn policy(&self) -> talaan_core::PasswordPolicy {
+        talaan_core::PasswordPolicy {
+            min_length: self.min_length,
+            max_length: self.max_length,
+            require_classes: self.require_classes,
+            forbid_uid: self.forbid_uid,
+        }
+    }
+
+    pub fn cost(&self) -> talaan_core::Argon2Cost {
+        talaan_core::Argon2Cost {
+            m_kib: self.argon2_memory_kib,
+            t: self.argon2_iterations,
+            p: self.argon2_parallelism,
+        }
+    }
+
+    /// The policy makes sense and the cost is within talaan-core's floor (only stronger) and
+    /// ceiling: checked at start-up and by `talaan config show`.
+    pub fn validate(&self) -> Result<(), String> {
+        self.policy().validate()?;
+        let (c, lo, hi) = (self.cost(), talaan_core::Argon2Cost::MIN, talaan_core::Argon2Cost::MAX);
+        if c.m_kib < lo.m_kib || c.t < lo.t || c.p < lo.p {
+            return Err(format!(
+                "[password] argon2 cost below the minimum ({} KiB, {} iterations, parallelism {}): it can only be raised",
+                lo.m_kib, lo.t, lo.p
+            ));
+        }
+        if c.m_kib > hi.m_kib || c.t > hi.t || c.p > hi.p {
+            return Err(format!(
+                "[password] argon2 cost above the maximum ({} KiB, {} iterations, parallelism {})",
+                hi.m_kib, hi.t, hi.p
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -489,6 +563,7 @@ impl Default for Config {
             index: IndexConfig::default(),
             security: SecurityConfig::default(),
             limits: LimitsConfig::default(),
+            password: PasswordConfig::default(),
             replication: ReplicationConfig::default(),
             access: AccessConfig::default(),
             acl: vec![],
@@ -692,6 +767,7 @@ impl Config {
 
     /// Read secret files and check what must be present.
     pub fn resolve(&mut self) -> Result<(), String> {
+        self.password.validate()?;
         if let Some(p) = &self.admin_password_file {
             self.admin_password = Some(read_secret(p)?);
         }
@@ -1593,5 +1669,29 @@ mod account_state_tests {
         );
         assert!(!rule("\"write\"", "attributes = [\"mail\"]").rules_write_account_state());
         assert!(!rule("\"read\"", "").rules_write_account_state());
+    }
+}
+
+#[cfg(test)]
+mod password_config_tests {
+    use super::*;
+
+    #[test]
+    fn password_section_defaults_parse_and_bounds() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.password.policy(), talaan_core::PasswordPolicy::default());
+        assert_eq!(c.password.cost(), talaan_core::Argon2Cost::MIN);
+        c.password.validate().unwrap();
+        let c: Config = toml::from_str(
+            "[password]\nmin_length = 12\nrequire_classes = 3\nforbid_uid = true\nargon2_memory_kib = 65536\nargon2_iterations = 3\n",
+        )
+        .unwrap();
+        c.password.validate().unwrap();
+        assert_eq!(c.password.policy().min_length, 12);
+        let bad = |t: &str| toml::from_str::<Config>(t).unwrap().password.validate().unwrap_err();
+        assert!(bad("[password]\nargon2_memory_kib = 8192\n").contains("can only be raised"));
+        assert!(bad("[password]\nargon2_iterations = 11\n").contains("above the maximum"));
+        assert!(bad("[password]\nmax_length = 4\nmin_length = 4\n").contains("max_length must be at least 8"));
+        assert!(toml::from_str::<Config>("[password]\nlanes = 2\n").is_err(), "unknown keys refused");
     }
 }

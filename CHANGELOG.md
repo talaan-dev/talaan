@@ -16,6 +16,12 @@ All notable changes to this project are documented here. The format follows
   hold only the UI's build output (it's served as is, symlinks and dotfiles included): mount it read-only. An unknown
   `ui` value, in the file or in `TALAAN_WEB_UI`, is refused.
 
+- `[password]` (talaan-core 0.4.10): `min_length` (8), `max_length` (1024), `require_classes` (0), `forbid_uid` (false)
+  for every new password, and `argon2_memory_kib` / `argon2_iterations` / `argon2_parallelism` (19456 / 2 / 1) for
+  new hashes, which can only be raised. Start-up refuses when the password checks
+  (`argon2_memory_kib` × `limits.max_concurrent_hashes`) plus 64 MiB don't fit the container's memory limit, and logs
+  that figure either way.
+
 ### Changed
 - talaan-web 0.5.1 (from 0.4.2).
 
