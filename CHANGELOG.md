@@ -10,9 +10,9 @@ All notable changes to this project are documented here. The format follows
 - **HSTS over HTTPS**: when Talaan serves HTTPS itself (`[http] tls_cert`), every response of that listener (web
   UI, API, SCIM, MCP, gateway, metrics, probes) carries `Strict-Transport-Security: max-age=31536000`, so browsers
   never fall back to plain HTTP for this host. `[http] hsts_max_age` (seconds; `0` turns it off;
-  `TALAAN_HTTP_HSTS_MAX_AGE`), `hsts_include_subdomains` and `hsts_preload` (both off; preload needs
-  includeSubDomains and at least a year). Plain HTTP never sends it: behind a TLS-terminating proxy, let the proxy
-  set it.
+  `TALAAN_HTTP_HSTS_MAX_AGE`), `hsts_include_subdomains` and `hsts_preload` (both off; `hsts_preload` needs
+  `hsts_include_subdomains = true` and `hsts_max_age` of at least 31536000, or the server refuses to start). Plain
+  HTTP never sends it: behind a TLS-terminating proxy, let the proxy set it.
 - **The modern web UI**: `[web] ui = "tailwind"` with `assets_dir` (or `TALAAN_WEB_UI` and `TALAAN_WEB_ASSETS_DIR`)
   serves talaan-web-tailwind's built files under `/ui` and its JSON API under `/ui/api` (talaan-web 0.5.1), instead
   of the classic pages (`ui = "classic"`, the default). Every page carries a fresh CSP nonce and strict headers. In a
