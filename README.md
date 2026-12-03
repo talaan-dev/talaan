@@ -15,17 +15,17 @@ restore to any point in time.
 - **Grows with you:** read replicas, a Raft cluster with automatic failover, several domains,
   access rules, login lockout and rate limits, PROXY protocol behind load balancers.
 - **Web UIs and an MCP server** (optional): browse, search, edit and travel back in time from a
-  browser, with the classic UI or the modern one (0.6.0: an org chart with a time slider, and
-  each person's own page and password change), or let an AI assistant read the directory.
+  browser, with the classic UI or the modern one (0.6.0: an org chart, each person's own page and
+  password change, and for directory managers a time slider), or let an AI assistant read the directory.
 - **Easy to move to:** `talaan-migrate` brings users and groups from OpenLDAP, 389-DS, FreeIPA or
   Active Directory, and users keep their passwords (except from AD).
 - **SCIM 2.0 on the same data:** a user created over SCIM logs in over LDAP right away.
 - **Modular:** each feature is a separate crate, picked at build time and switched on or
   off in the config.
 
-![The modern web UI's org view: who reports to whom, with a time slider below that steps back through every change](docs/images/web-ui-org.png)
+![The modern web UI's org view as a directory manager sees it: who reports to whom, with a time slider below that steps back through every change](docs/images/web-ui-org.png)
 
-*The optional modern web UI (0.6.0). [Choosing a web UI](https://talaan-dev.github.io/docs/guides/choosing-a-web-ui.html).*
+*The optional modern web UI (0.6.0), as a directory manager sees it. [Choosing a web UI](https://talaan-dev.github.io/docs/guides/choosing-a-web-ui.html).*
 
 ## How it compares
 
