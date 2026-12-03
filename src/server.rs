@@ -33,7 +33,16 @@ pub fn open_store(cfg: &Config) -> Result<RedbStore, String> {
         None => DEFAULT_INDEXED.iter().map(|s| s.to_string()).collect(),
     };
     let attrs: Vec<&str> = attrs.iter().map(String::as_str).collect();
-    RedbStore::open_with(&store_path(cfg), &attrs).map_err(|e| e.0)
+    let path = store_path(cfg);
+    // Name the file and where data_dir came from: a wrong or unwritable data_dir is the usual cause.
+    RedbStore::open_with(&path, &attrs).map_err(|e| {
+        format!(
+            "{}: {} (data_dir from {})",
+            path.display(),
+            e.0,
+            cfg.data_dir_source
+        )
+    })
 }
 
 /// How `talaan serve` was asked to start.

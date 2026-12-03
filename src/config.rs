@@ -10,6 +10,10 @@ pub struct Config {
     /// Base DN of the directory, e.g. `dc=example,dc=org`.
     pub suffix: String,
     pub data_dir: PathBuf,
+    /// Where `data_dir` came from, for `talaan config show` and start-up errors: TALAAN_DATA_DIR,
+    /// the config file, TALAAN_DEFAULT_DATA_DIR (the image's or unit's default), or ./data.
+    #[serde(skip)]
+    pub data_dir_source: String,
     /// Root DN, not stored as an entry. Defaults to `cn=admin,<suffix>`.
     pub admin_dn: Option<String>,
     pub admin_password: Option<String>,
@@ -591,6 +595,7 @@ impl Default for Config {
         Self {
             suffix: "dc=example,dc=org".into(),
             data_dir: "./data".into(),
+            data_dir_source: "default".into(),
             admin_dn: None,
             admin_password: None,
             admin_password_file: None,
@@ -698,15 +703,39 @@ impl ClusterConfig {
 impl Config {
     /// Parse the file and apply the environment, without checking secrets.
     pub fn read(path: Option<&Path>) -> Result<Config, String> {
+        Self::read_with(path, |k| std::env::var(k).ok())
+    }
+
+    /// `read` with the environment as a function (tests). data_dir, highest first:
+    /// TALAAN_DATA_DIR, the file's `data_dir`, TALAAN_DEFAULT_DATA_DIR (what the image or the
+    /// systemd unit sets, so it never overrides the file), then ./data.
+    pub fn read_with(
+        path: Option<&Path>,
+        get: impl Fn(&str) -> Option<String>,
+    ) -> Result<Config, String> {
         let mut c: Config = match path {
             Some(p) => {
                 let text = std::fs::read_to_string(p)
                     .map_err(|e| format!("reading {}: {e}", p.display()))?;
-                toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?
+                let mut c: Config =
+                    toml::from_str(&text).map_err(|e| format!("{}: {e}", p.display()))?;
+                if text
+                    .parse::<toml::Table>()
+                    .is_ok_and(|t| t.contains_key("data_dir"))
+                {
+                    c.data_dir_source = format!("the config file {}", p.display());
+                }
+                c
             }
             None => Config::default(),
         };
-        c.apply_env(|k| std::env::var(k).ok());
+        if c.data_dir_source == "default"
+            && let Some(d) = get("TALAAN_DEFAULT_DATA_DIR").filter(|d| !d.is_empty())
+        {
+            c.data_dir = d.into();
+            c.data_dir_source = "TALAAN_DEFAULT_DATA_DIR".into();
+        }
+        c.apply_env(get);
         Ok(c)
     }
 
@@ -729,6 +758,7 @@ impl Config {
         set(&mut self.log_format, "TALAAN_LOG_FORMAT");
         if let Some(v) = get("TALAAN_DATA_DIR") {
             self.data_dir = v.into();
+            self.data_dir_source = "TALAAN_DATA_DIR".into();
         }
         let opt = |slot: &mut Option<String>, k: &str| {
             if let Some(v) = get(k) {
@@ -1747,6 +1777,55 @@ mod hsts_tests {
         let mut c = Config::default();
         c.apply_env(|k| (k == "TALAAN_HTTP_HSTS_MAX_AGE").then(|| "600".to_string()));
         assert_eq!(c.http.hsts_max_age, 600);
+    }
+}
+
+#[cfg(test)]
+mod data_dir_tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_precedence_env_file_default_dot_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let with_file = dir.path().join("with.toml");
+        std::fs::write(&with_file, "suffix = \"dc=x\"\ndata_dir = \"/from/file\"\n").unwrap();
+        let without = dir.path().join("without.toml");
+        std::fs::write(&without, "suffix = \"dc=x\"\n").unwrap();
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        let both: &[(&str, &str)] = &[
+            ("TALAAN_DATA_DIR", "/from/env"),
+            ("TALAAN_DEFAULT_DATA_DIR", "/image"),
+        ];
+        let image: &[(&str, &str)] = &[("TALAAN_DEFAULT_DATA_DIR", "/image")];
+        let none: &[(&str, &str)] = &[];
+        let read = |p: &Path, e: &'static [(&'static str, &'static str)]| {
+            let c = Config::read_with(Some(p), env(e)).unwrap();
+            (c.data_dir.display().to_string(), c.data_dir_source)
+        };
+        // TALAAN_DATA_DIR wins over everything.
+        assert_eq!(
+            read(&with_file, both),
+            ("/from/env".into(), "TALAAN_DATA_DIR".into())
+        );
+        // The file beats the image's default (the bug: the image's TALAAN_DATA_DIR overrode it).
+        let (d, src) = read(&with_file, image);
+        assert_eq!(d, "/from/file");
+        assert!(src.starts_with("the config file"), "{src}");
+        // No data_dir in the file: the image's default, else ./data.
+        assert_eq!(
+            read(&without, image),
+            ("/image".into(), "TALAAN_DEFAULT_DATA_DIR".into())
+        );
+        assert_eq!(read(&without, none), ("./data".into(), "default".into()));
+        let c = Config::read_with(None, env(image)).unwrap();
+        assert_eq!(c.data_dir, Path::new("/image"));
     }
 }
 

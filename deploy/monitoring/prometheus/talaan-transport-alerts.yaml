@@ -1,0 +1,12 @@
+# Opt-in (Talaan 0.6.0+): LDAP logins that sent a password in clear text. Info, not a page: the
+# evidence to collect before setting [security] require_tls_for_bind, which refuses them.
+groups:
+  - name: talaan-transport
+    rules:
+      - alert: TalaanPlainLdapBinds
+        expr: sum by (namespace, job) (increase(talaan_logins_total{protocol="ldap",transport="plain",result="success"}[1h])) > 0
+        labels:
+          severity: info
+        annotations:
+          summary: "LDAP clients log in with clear-text passwords"
+          description: "{{ $value | humanize }} successful LDAP binds in the last hour came in plain (no StartTLS or LDAPS). Find the clients (the server log names the peer) and move them to LDAPS or StartTLS before setting [security] require_tls_for_bind. Behind a balancer that terminates TLS, binds count as plain."

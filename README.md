@@ -121,9 +121,12 @@ Any HTTP module also adds `/livez` and `/readyz`.
 Ready-made Grafana dashboard and Prometheus alerts, checked against a real Prometheus:
 
 - [deploy/monitoring/grafana/talaan-overview.json](deploy/monitoring/grafana/talaan-overview.json):
-  throughput, latency percentiles and heatmap, errors, failed binds, writes, webhooks, resources
+  throughput, latency percentiles and heatmap, errors, failed binds, LDAP logins by transport, writes, webhooks,
+  resources
 - [deploy/monitoring/prometheus/talaan-alerts.yaml](deploy/monitoring/prometheus/talaan-alerts.yaml):
   down, error ratio, slow searches, bind-failure spikes, webhook failures
+- [deploy/monitoring/prometheus/talaan-transport-alerts.yaml](deploy/monitoring/prometheus/talaan-transport-alerts.yaml)
+  (opt-in, 0.6.0+): LDAP logins with clear-text passwords, the evidence before `[security] require_tls_for_bind`
 
 On Kubernetes the Helm chart installs both (`grafanaDashboard.enabled`, `prometheusRule.enabled`).
 
@@ -149,7 +152,8 @@ A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
 |---|---|
 | `TALAAN_CONFIG` | config file path (default `./talaan.toml` if present) |
 | `TALAAN_SUFFIX` | `suffix` |
-| `TALAAN_DATA_DIR` | `data_dir` |
+| `TALAAN_DATA_DIR` | `data_dir` (overrides the file) |
+| `TALAAN_DEFAULT_DATA_DIR` | `data_dir` when the file sets none (the image and the systemd unit set `/var/lib/talaan`); else `./data` |
 | `TALAAN_ADMIN_DN` | `admin_dn` (default `cn=admin,<suffix>`) |
 | `TALAAN_ADMIN_PASSWORD`, `TALAAN_ADMIN_PASSWORD_FILE` | admin password, at least 12 characters |
 | `TALAAN_API_TOKEN`, `TALAAN_API_TOKEN_FILE` | Bearer token for API/SCIM, at least 32 characters |
