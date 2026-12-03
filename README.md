@@ -15,8 +15,8 @@ restore to any point in time.
 - **Grows with you:** read replicas, a Raft cluster with automatic failover, several domains,
   access rules, login lockout and rate limits, PROXY protocol behind load balancers.
 - **Web UIs and an MCP server** (optional): browse, search, edit and travel back in time from a
-  browser, with the classic UI or the modern one (0.6.0: an org chart with a time slider,
-  self-service), or let an AI assistant read the directory.
+  browser, with the classic UI or the modern one (0.6.0: an org chart with a time slider, and
+  each person's own page and password change), or let an AI assistant read the directory.
 - **Easy to move to:** `talaan-migrate` brings users and groups from OpenLDAP, 389-DS, FreeIPA or
   Active Directory, and users keep their passwords (except from AD).
 - **SCIM 2.0 on the same data:** a user created over SCIM logs in over LDAP right away.
