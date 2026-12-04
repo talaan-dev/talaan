@@ -5,8 +5,8 @@ that remembers everything. Every change is kept in an append-only log, so you ca
 directory what it looked like at any moment, see who changed an entry and when, and
 restore to any point in time.
 
-- **Small:** one binary of 14.1 MiB with every module (7.7 MiB LDAP and LDAPS only), 29–34 MiB
-  of memory at idle, no database or runtime to install.
+- **Small:** one binary of 15.0 MiB with every module (7.8 MiB LDAP and LDAPS only; Linux x86_64,
+  0.6.1), 29–34 MiB of memory at idle, no database or runtime to install.
 - **Real LDAP:** bind (simple, SASL PLAIN and EXTERNAL), search with indexes and paged results,
   add, modify, delete, rename, compare, WhoAmI, Password Modify, LDAPS and StartTLS, referrals,
   a subschema entry.
@@ -54,7 +54,7 @@ Or over HTTP: `GET /api/v1/search?filter=(uid=juan)&asOf=2026-11-29T10:00:00Z`.
 
 ```sh
 docker run -d --name talaan -p 3389:3389 -p 8080:8080 -v talaan:/var/lib/talaan \
-  -e TALAAN_ADMIN_PASSWORD='a-long-admin-passphrase' ghcr.io/talaan-dev/talaan:0.6.0
+  -e TALAAN_ADMIN_PASSWORD='a-long-admin-passphrase' ghcr.io/talaan-dev/talaan:0.6.1
 ldapwhoami -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -w 'a-long-admin-passphrase'   # once it's up
 ldapsearch -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -w 'a-long-admin-passphrase' -b dc=example,dc=org
 ```
