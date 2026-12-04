@@ -2477,9 +2477,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-gateway"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "991daae5179307ff887d2202dbd93a50e7b1b1564d72753eeedd7f39149110a7"
+checksum = "e2b2bd72370e6b63b16266fa823eb13326e713661f1745b04c87736bb7729956"
 dependencies = [
  "axum",
  "sha2 0.11.2",

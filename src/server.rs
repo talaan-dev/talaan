@@ -22,6 +22,16 @@ async fn bind(addr: &str) -> Result<TcpListener, String> {
         .map_err(|e| format!("listen {addr}: {e}"))
 }
 
+#[cfg(feature = "gateway")]
+fn gateway_group_dns_header(form: crate::config::GroupDnsHeader) -> talaan_gateway::GroupDnsHeader {
+    use crate::config::GroupDnsHeader as Form;
+    match form {
+        Form::Semicolon => talaan_gateway::GroupDnsHeader::Semicolon,
+        Form::Json => talaan_gateway::GroupDnsHeader::Json,
+        Form::Repeated => talaan_gateway::GroupDnsHeader::Repeated,
+    }
+}
+
 pub fn store_path(cfg: &Config) -> std::path::PathBuf {
     cfg.data_dir.join("talaan.redb")
 }
@@ -527,6 +537,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 trusted_proxies: trusted,
                 change_password_url: cfg.gateway.change_password_url.clone(),
                 allow_pending_password_change: cfg.gateway.allow_pending_password_change,
+                group_dns_header: gateway_group_dns_header(cfg.gateway.group_dns_header),
                 ..Default::default()
             };
             app = app.merge(talaan_gateway::router(dir.clone(), c, gw));
@@ -2450,5 +2461,15 @@ mod tests {
             big.contains(" 413 "),
             "over the limit on the HTTP port: {big}"
         );
+    }
+
+    #[cfg(feature = "gateway")]
+    #[test]
+    fn group_dns_header_forms_map_to_the_gateway() {
+        use crate::config::GroupDnsHeader as Form;
+        use talaan_gateway::GroupDnsHeader as Gw;
+        assert_eq!(gateway_group_dns_header(Form::Semicolon), Gw::Semicolon);
+        assert_eq!(gateway_group_dns_header(Form::Json), Gw::Json);
+        assert_eq!(gateway_group_dns_header(Form::Repeated), Gw::Repeated);
     }
 }

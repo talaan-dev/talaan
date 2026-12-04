@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- **`[gateway] group_dns_header` picks the form of `X-Talaan-Group-Dns`** (0.7.0):
+  `"semicolon"` (the default, one header with the DNs joined by `;`), `"json"` (one header holding a JSON array)
+  or `"repeated"` (one header per group). An unknown value refuses the config at start-up.
+
+### Fixed
+- `talaan compact --before` with a sequence number beyond the last event no longer sets the boundary above events written later. The cutoff is capped at the head + 1, and the command says when it did.
+
 ### Changed
 - **The Raft certificate is checked at start** (0.7.0), also on a member that joins later:
   - **Refused, and the whole server doesn't start** (LDAP and HTTP too): a CA certificate (basicConstraints
