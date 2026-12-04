@@ -54,7 +54,7 @@ Or over HTTP: `GET /api/v1/search?filter=(uid=juan)&asOf=2026-11-29T10:00:00Z`.
 
 ```sh
 docker run -d --name talaan -p 3389:3389 -p 8080:8080 -v talaan:/var/lib/talaan \
-  -e TALAAN_ADMIN_PASSWORD='a-long-admin-passphrase' ghcr.io/talaan-dev/talaan:0.6.2
+  -e TALAAN_ADMIN_PASSWORD='a-long-admin-passphrase' ghcr.io/talaan-dev/talaan:0.7.0
 ldapwhoami -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -w 'a-long-admin-passphrase'   # once it's up
 ldapsearch -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -w 'a-long-admin-passphrase' -b dc=example,dc=org
 ```
