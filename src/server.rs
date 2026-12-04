@@ -846,6 +846,16 @@ fn check_raft_security(
                 me.raft_url
             ));
         }
+        // 0.6.3 warns, 0.7.0 refuses to start. Peers already reject it in the handshake (rustls-webpki:
+        // CaUsedAsEndEntity); a lone member would run with it.
+        if cert_is_ca(cert)? {
+            tracing::warn!(
+                "raft TLS cert {} is a CA certificate (basicConstraints CA:TRUE): the other \
+                 members refuse it, so Raft can't connect, and every member holds the CA's private \
+                 key. Use a member certificate; Talaan 0.7.0 refuses to start with it",
+                cert.display()
+            );
+        }
     }
     let _ = cert;
     Ok(())
@@ -862,15 +872,70 @@ fn host_of(u: &str) -> &str {
     hostport.rsplit_once(':').map_or(hostport, |(h, _)| h)
 }
 
-/// Whether the first certificate in a PEM file is valid for `host` (DNS name or IP).
+/// The first certificate in a PEM file.
 #[cfg(all(feature = "raft", feature = "ldaps"))]
-fn cert_names(cert: &std::path::Path, host: &str) -> Result<bool, String> {
-    use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
-    let der = CertificateDer::pem_file_iter(cert)
+fn first_cert(cert: &std::path::Path) -> Result<rustls_pki_types::CertificateDer<'static>, String> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+    CertificateDer::pem_file_iter(cert)
         .map_err(|e| format!("{}: {e}", cert.display()))?
         .next()
         .ok_or_else(|| format!("{}: no certificate in it", cert.display()))?
-        .map_err(|e| format!("{}: {e}", cert.display()))?;
+        .map_err(|e| format!("{}: {e}", cert.display()))
+}
+
+/// Whether the first certificate in a PEM file is a CA certificate (basicConstraints cA).
+#[cfg(all(feature = "raft", feature = "ldaps"))]
+fn cert_is_ca(cert: &std::path::Path) -> Result<bool, String> {
+    Ok(basic_constraints_ca(first_cert(cert)?.as_ref()))
+}
+
+/// Whether a DER certificate's basicConstraints (2.5.29.19) says cA = TRUE. Reads only that
+/// extension: its OID, an optional critical flag, then OCTET STRING { SEQUENCE { BOOLEAN } }.
+/// Absent, malformed or cA FALSE: false.
+#[cfg(all(feature = "raft", feature = "ldaps"))]
+fn basic_constraints_ca(der: &[u8]) -> bool {
+    /// A DER length and what follows it (short form, or long form up to 2 bytes).
+    fn len(b: &[u8]) -> Option<(usize, &[u8])> {
+        match *b.first()? {
+            n @ 0..=0x7f => Some((n as usize, &b[1..])),
+            0x81 => Some((*b.get(1)? as usize, b.get(2..)?)),
+            0x82 => Some((
+                (*b.get(1)? as usize) << 8 | *b.get(2)? as usize,
+                b.get(3..)?,
+            )),
+            _ => None,
+        }
+    }
+    const OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x13];
+    let Some(at) = der.windows(OID.len()).position(|w| w == OID) else {
+        return false;
+    };
+    let mut p = &der[at + OID.len()..];
+    if p.starts_with(&[0x01, 0x01]) {
+        p = p.get(3..).unwrap_or_default(); // critical
+    }
+    let Some(inner) = p
+        .strip_prefix(&[0x04])
+        .and_then(len)
+        .and_then(|(n, rest)| rest.get(..n))
+    else {
+        return false;
+    };
+    let Some(seq) = inner
+        .strip_prefix(&[0x30])
+        .and_then(len)
+        .map(|(_, rest)| rest)
+    else {
+        return false;
+    };
+    seq.starts_with(&[0x01, 0x01]) && seq.get(2).is_some_and(|b| *b != 0)
+}
+
+/// Whether the first certificate in a PEM file is valid for `host` (DNS name or IP).
+#[cfg(all(feature = "raft", feature = "ldaps"))]
+fn cert_names(cert: &std::path::Path, host: &str) -> Result<bool, String> {
+    use rustls_pki_types::ServerName;
+    let der = first_cert(cert)?;
     let ee =
         webpki::EndEntityCert::try_from(&der).map_err(|e| format!("{}: {e}", cert.display()))?;
     let name = ServerName::try_from(host).map_err(|e| format!("raft_url host {host:?}: {e}"))?;
@@ -1282,7 +1347,7 @@ impl axum::serve::Listener for TlsListener {
 
 #[cfg(all(test, feature = "raft", feature = "ldaps"))]
 mod raft_cert_tests {
-    use super::{cert_names, host_of};
+    use super::{cert_is_ca, cert_names, host_of};
 
     #[test]
     fn the_raft_certificate_must_name_this_member() {
@@ -1298,6 +1363,25 @@ mod raft_cert_tests {
         assert!(!named("https://t-0:7946"), "a short name is not covered");
         assert!(!named("https://10.0.0.8:7946"));
         assert!(cert_names(std::path::Path::new("/nonexistent.pem"), "x").is_err());
+    }
+
+    /// A CA certificate as the Raft certificate is warned about at start (0.6.3): its private
+    /// key would be in every member. Leaf certificates, with basicConstraints CA:FALSE or none
+    /// at all, aren't.
+    #[test]
+    fn a_ca_certificate_as_the_raft_certificate_is_recognised() {
+        let td = |f: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata")
+                .join(f)
+        };
+        assert!(cert_is_ca(&td("raft-ca.pem")).unwrap(), "CA:TRUE");
+        assert!(!cert_is_ca(&td("raft-leaf.pem")).unwrap(), "CA:FALSE");
+        assert!(
+            !cert_is_ca(&td("raft-leaf-nobc.pem")).unwrap(),
+            "no basicConstraints"
+        );
+        assert!(cert_is_ca(&td("nonexistent.pem")).is_err());
     }
 
     #[test]

@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- **A warning when the Raft certificate is a CA certificate** (basicConstraints CA:TRUE): the other members refuse
+  it, so Raft can't connect, and every member holds the CA's private key. Use a member certificate. Talaan 0.7.0
+  refuses to start with one.
+
 ## [0.6.2] - 2026-12-04
 
 ### Changed
