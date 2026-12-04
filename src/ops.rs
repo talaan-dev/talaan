@@ -432,7 +432,7 @@ mod tests {
 const COMPACT_IN_CLUSTER: &str = "compact is not available on a cluster member: members must keep \
     identical logs, and a compacted store can't seed a new cluster. To roll a cluster back, restore \
     a backup into a single server and start a new cluster from it with --seed-from (see \
-    \"Replication\" in the docs); cluster compaction is planned for 0.6.0";
+    \"Replication\" in the docs); cluster compaction is planned for 0.7.0";
 
 /// Remove history before a point (`talaan compact`). Irreversible: take a backup first.
 /// `before` is a sequence number, or an RFC 3339 time (history at or before it goes).
