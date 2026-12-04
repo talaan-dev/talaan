@@ -6,7 +6,7 @@ directory what it looked like at any moment, see who changed an entry and when, 
 restore to any point in time.
 
 - **Small:** one binary of 15.0 MiB with every module (7.8 MiB LDAP and LDAPS only; Linux x86_64,
-  0.6.1), 29–34 MiB of memory at idle, no database or runtime to install.
+  0.6.2), 29–34 MiB of memory at idle, no database or runtime to install.
 - **Real LDAP:** bind (simple, SASL PLAIN and EXTERNAL), search with indexes and paged results,
   add, modify, delete, rename, compare, WhoAmI, Password Modify, LDAPS and StartTLS, referrals,
   a subschema entry.
