@@ -7,11 +7,18 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
-- **Talaan refuses to start with a Raft certificate that its peers would refuse** (0.7.0): a CA certificate
-  (basicConstraints CA:TRUE; 0.6.3 only warned), or, when `cluster.raft_ca_file` is set, a certificate that doesn't
-  verify against it for server authentication: issued by another CA or missing an intermediate, without
-  `serverAuth` in its extendedKeyUsage, expired, or not valid yet. The error says which. Before, the member
-  started and every connection to it failed the TLS handshake.
+- **The Raft certificate is checked at start** (0.7.0), also on a member that joins later:
+  - **Refused, and the whole server doesn't start** (LDAP and HTTP too): a CA certificate (basicConstraints
+    CA:TRUE; 0.6.3 only warned), or, when `cluster.raft_ca_file` is set, a certificate without `serverAuth` in its
+    extendedKeyUsage. Both are wrong whatever the time; the other members refuse them in the handshake.
+  - **Logged as an error, and the server starts** (so LDAP and HTTP keep serving): a certificate that doesn't
+    verify against this member's `cluster.raft_ca_file` because it's issued by another CA (or an intermediate is
+    missing after it in the file), has expired, or isn't valid yet. These can pass (a clock behind a fresh
+    certificate, a CA bundle in the middle of a rotation), and peers with a different bundle may accept it.
+  - The check uses this member's own `raft_ca_file`, not its peers'. With no `raft_ca_file`, peers use the
+    platform's roots, which aren't checked here.
+  - Before upgrading, check each member: `openssl verify -CAfile <raft_ca_file> -purpose sslserver <raft cert>`.
+    When rotating the Raft CA, put the new CA in every member's `raft_ca_file` before issuing certificates from it.
 - **A warning when the Raft certificate is a CA certificate** (basicConstraints CA:TRUE): the other members refuse
   it, so Raft can't connect, and every member holds the CA's private key. Use a member certificate. Talaan 0.7.0
   refuses to start with one.
