@@ -52,11 +52,9 @@ Or over HTTP: `GET /api/v1/search?filter=(uid=juan)&asOf=2026-11-29T10:00:00Z`.
 
 ## Quick start
 
-<!-- Release: replace {{talaan_version}} with the tag's version (e.g. 0.6.0) when tagging. -->
-
 ```sh
 docker run -d --name talaan -p 3389:3389 -p 8080:8080 -v talaan:/var/lib/talaan \
-  -e TALAAN_ADMIN_PASSWORD='a-long-admin-passphrase' ghcr.io/talaan-dev/talaan:{{talaan_version}}
+  -e TALAAN_ADMIN_PASSWORD='a-long-admin-passphrase' ghcr.io/talaan-dev/talaan:0.6.0
 ldapwhoami -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -w 'a-long-admin-passphrase'   # once it's up
 ldapsearch -H ldap://localhost:3389 -D cn=admin,dc=example,dc=org -w 'a-long-admin-passphrase' -b dc=example,dc=org
 ```
@@ -189,10 +187,12 @@ Access rules per subtree, subject and attribute; login lockout per account and p
 per-IP rate limits and connection caps; StartTLS and require-TLS-for-passwords. Without
 rules, logged-in users read everything (never secrets) and change their own password (with
 Password Modify and the current password; a plain modify of your own `userPassword` is refused
-from 0.5.1). From 0.5.1, at most a few password checks run at once (Argon2id, 19 MiB each), and
-[search limits](https://talaan-dev.github.io/docs/guides/configuration.html#limits-051) (off by
-default) can bound what one search returns.
-See the [documentation](https://talaan-dev.github.io/docs/).
+from 0.5.1). At most a few password checks run at once, within a memory budget. From 0.6.0,
+[search limits](https://talaan-dev.github.io/docs/guides/configuration.html#limits-051) are on by
+default, only the admin locks, unlocks or disables accounts, and new passwords follow
+[password rules](https://talaan-dev.github.io/docs/guides/security.html#password-rules), with an optional
+"must change at next login". See the [documentation](https://talaan-dev.github.io/docs/) and the
+[security advisories](https://talaan-dev.github.io/docs/reference/security-advisories.html).
 
 ## Standards
 
