@@ -427,6 +427,45 @@ mod tests {
         let c: Config = toml::from_str(&text).unwrap();
         assert!(!c.modules.scim && c.modules.otlp && c.modules.api);
     }
+
+    #[test]
+    fn compact_past_the_last_event_keeps_later_events_in_time_travel() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let ev = |seq: u64, uid: &str| {
+            let dn = format!("uid={uid},dc=example,dc=org");
+            DirectoryEvent {
+                seq,
+                at_ms: seq,
+                actor: "cn=admin,dc=example,dc=org".into(),
+                kind: talaan_core::EventKind::Added,
+                entry: Some(talaan_core::Entry::new(&dn).with("uid", &[uid])),
+                dn,
+                from: None,
+            }
+        };
+        {
+            let s = talaan_store_redb::RedbStore::open(&crate::server::store_path(&cfg)).unwrap();
+            s.import(&ev(1, "a")).unwrap();
+            s.import(&ev(2, "b")).unwrap();
+        }
+        // Head is 2: the cutoff is capped at 3, not 102.
+        let (_, cutoff, clamped) = compact(&cfg, "102").unwrap();
+        assert_eq!((cutoff, clamped), (3, true));
+        let s = crate::server::open_store(&cfg).unwrap();
+        // Written after the compaction, below the old requested cutoff.
+        s.import(&ev(3, "c")).unwrap();
+        s.import(&ev(4, "d")).unwrap();
+        assert_eq!(s.compacted_before().unwrap(), 3);
+        let at3: Vec<String> = s.entries_at(3).unwrap().into_iter().map(|e| e.dn).collect();
+        assert!(
+            at3.contains(&"uid=c,dc=example,dc=org".to_string()),
+            "{at3:?}"
+        );
+    }
 }
 
 const COMPACT_IN_CLUSTER: &str = "compact is not available on a cluster member: members must keep \
@@ -436,7 +475,8 @@ const COMPACT_IN_CLUSTER: &str = "compact is not available on a cluster member: 
 
 /// Remove history before a point (`talaan compact`). Irreversible: take a backup first.
 /// `before` is a sequence number, or an RFC 3339 time (history at or before it goes).
-pub fn compact(cfg: &Config, before: &str) -> Result<(u64, u64), String> {
+/// Returns (events removed, cutoff used, whether the cutoff was clamped to head + 1).
+pub fn compact(cfg: &Config, before: &str) -> Result<(u64, u64, bool), String> {
     if cfg.cluster.is_some() {
         // Members must hold identical logs; compacting one alone would break that, and a
         // compacted store can no longer seed a cluster (seeding needs a gapless log).
@@ -449,8 +489,13 @@ pub fn compact(cfg: &Config, before: &str) -> Result<(u64, u64), String> {
         Some(AsOf::TimeMs(t)) => store.seq_at_time(t).map_err(|e| e.0)? + 1,
         None => return Err("--before must be a sequence number or RFC 3339 time".into()),
     };
+    // A boundary above head + 1 would hide events written later from time travel (the store
+    // doesn't clamp it), so cap it at the next sequence number.
+    let limit = store.head().map_err(|e| e.0)? + 1;
+    let clamped = cutoff > limit;
+    let cutoff = cutoff.min(limit);
     let removed = store.compact(cutoff).map_err(|e| e.0)?;
-    Ok((removed, cutoff))
+    Ok((removed, cutoff, clamped))
 }
 
 /// Saved login for `talaan login` (file mode 0600).

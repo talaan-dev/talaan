@@ -32,6 +32,8 @@ gateway = false                                   # /gateway/auth forward-auth f
 # change_password_url = "https://id.example.org/ui/change-password"  # a user who must change their password: a
 #                                                 # 303 there (unset: 403 + X-Talaan-Reason; use that with nginx)
 # allow_pending_password_change = false           # let such users through anyway
+# group_dns_header = "semicolon"                  # X-Talaan-Group-Dns form: "semicolon" (one header, DNs
+#                                                 # joined by ;), "json" (one header, a JSON array) or "repeated"
 
 # [schema]
 # enforce = true                                  # required attributes and syntax of standard classes

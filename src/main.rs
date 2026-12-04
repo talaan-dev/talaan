@@ -191,7 +191,12 @@ fn main() -> ExitCode {
             match config::Config::read(path.as_deref())
                 .and_then(|cfg| ops::compact(&cfg, &c.before))
             {
-                Ok((n, cutoff)) => {
+                Ok((n, cutoff, clamped)) => {
+                    if clamped {
+                        println!(
+                            "--before is beyond the last event: cut at seq {cutoff} (the head + 1) instead"
+                        );
+                    }
                     println!(
                         "removed {n} events before seq {cutoff}; the current directory is unchanged"
                     );

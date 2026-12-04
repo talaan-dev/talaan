@@ -156,6 +156,19 @@ pub struct GatewayConfig {
     pub change_password_url: Option<String>,
     /// Let users whose password must change through anyway (apps that can't send them anywhere).
     pub allow_pending_password_change: bool,
+    /// Form of X-Talaan-Group-Dns: "semicolon" (one header, the default), "json" (one header, a
+    /// JSON array) or "repeated" (one header per group).
+    pub group_dns_header: GroupDnsHeader,
+}
+
+/// The form of the gateway's group-DN header (talaan-gateway's `GroupDnsHeader`).
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum GroupDnsHeader {
+    #[default]
+    Semicolon,
+    Json,
+    Repeated,
 }
 
 impl Default for GatewayConfig {
@@ -165,6 +178,7 @@ impl Default for GatewayConfig {
             trusted_proxies: vec![],
             change_password_url: None,
             allow_pending_password_change: false,
+            group_dns_header: GroupDnsHeader::default(),
         }
     }
 }
@@ -1926,5 +1940,24 @@ mod password_config_tests {
             toml::from_str::<Config>("[password]\nlanes = 2\n").is_err(),
             "unknown keys refused"
         );
+    }
+
+    #[test]
+    fn gateway_group_dns_header_values_parse_and_unknown_is_refused() {
+        let form = |v: &str| {
+            toml::from_str::<Config>(&format!("[gateway]\ngroup_dns_header = \"{v}\"\n"))
+                .map(|c| c.gateway.group_dns_header)
+        };
+        assert_eq!(form("semicolon").unwrap(), GroupDnsHeader::Semicolon);
+        assert_eq!(form("json").unwrap(), GroupDnsHeader::Json);
+        assert_eq!(form("repeated").unwrap(), GroupDnsHeader::Repeated);
+        let d: Config = toml::from_str("").unwrap();
+        assert_eq!(d.gateway.group_dns_header, GroupDnsHeader::Semicolon);
+        let e = form("xml").unwrap_err().to_string();
+        assert!(
+            e.contains("unknown variant") && e.contains("`semicolon`, `json`, `repeated`"),
+            "{e}"
+        );
+        assert!(form("JSON").is_err(), "values are lowercase");
     }
 }
