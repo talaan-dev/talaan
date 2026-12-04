@@ -850,7 +850,7 @@ fn check_raft_security(
         if cert_is_ca(cert)? {
             tracing::warn!(
                 "raft TLS cert {} is a CA certificate (basicConstraints CA:TRUE): its private key is \
-                 mounted in every member; use a member certificate. Talaan 0.7.0 refuses to start \
+                 on every member; use a member certificate. Talaan 0.7.0 refuses to start \
                  with it",
                 cert.display()
             );
