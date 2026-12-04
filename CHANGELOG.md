@@ -6,10 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-04
+
+### Fixed
+- **`talaan compact` kept too little history.** For an entry that changed again after the cutoff, time travel between
+  the cutoff and that change could omit the entry, or show an older version of it, without an error. Compaction now
+  keeps each entry's state at the cutoff, so every answer from the cutoff on is the same as before compacting
+  (talaan-store-redb 0.4.2). History already lost by an earlier `talaan compact` can only be recovered from a backup
+  made before it; present-day data was never affected.
+- **A replica of a compacted primary answered time travel that the primary refuses**, and its answers there could
+  omit or misstate entries. The primary now sends where compaction cut its history (`x-talaan-compacted-before` on
+  `/api/v1/backup` and `/api/v1/events`, talaan-api 0.4.2; if it can't read it, the page is answered with 503 and
+  the replica retries), and the replica records it and refuses below it, as the primary does (talaan-replica 0.4.1). A replica restarted behind a compacted primary no longer stops with
+  "diverged".
+- **The API gateway's decision cache honours a lock kept only in memory**: on a member that can't reach the writer,
+  or for the configured admin, a cached decision kept passing until its TTL ran out after the account or address
+  was locked. It now answers 429 while the lock lasts (talaan-gateway 0.6.1, talaan-core 0.4.17).
+
 ### Changed
 - **A warning when the Raft certificate is a CA certificate** (basicConstraints CA:TRUE): the other members refuse
   it, so Raft can't connect, and every member holds the CA's private key. Use a member certificate. Talaan 0.7.0
   refuses to start with one.
+- `talaan compact` on a cluster member says cluster compaction is planned for 0.7.0, and the warning about a rule
+  that lets non-admins unlock accounts no longer promises a delegated unlock right for 0.7.0 (it's planned, with no
+  release yet).
+- talaan-core 0.4.19, talaan-store-redb 0.4.2, talaan-api 0.4.2, talaan-replica 0.4.1, talaan-gateway 0.6.1,
+  talaan-mcp 0.4.1. talaan-mcp 0.4.1's security note (GHSA-g898-9h32-wpw2) was already fixed in the server: up to
+  0.6.2 the binary built talaan-mcp against the server's own talaan-core (0.4.16), which has the fix.
 
 ## [0.6.2] - 2026-12-04
 

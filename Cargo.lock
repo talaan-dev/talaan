@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "axum",
  "clap",
@@ -2445,9 +2445,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-api"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cb6ef3945e22f6dcfd5e300c005e58e3124c319f5612d3eb9a6a94ec7a92808"
+checksum = "9515cd0645b01818c306459f59c87ed9f6ee79e26bf4069817474eb13395540f"
 dependencies = [
  "axum",
  "serde_json",
@@ -2458,9 +2458,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.16"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "626212214929dcb6298760f9a165ca969bf457778dfd8b589e60119b1735ff7d"
+checksum = "7bcfbe9dd29d332a04a2dc9e59ff2225a82bf0cdcc0a41323772723927b1fe52"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2477,9 +2477,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-gateway"
-version = "0.6.0"
+version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69356202697f92703a8519b82aa4bdac75c7f9123b031118e8be6daeea370c76"
+checksum = "991daae5179307ff887d2202dbd93a50e7b1b1564d72753eeedd7f39149110a7"
 dependencies = [
  "axum",
  "sha2 0.11.2",
@@ -2508,9 +2508,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-mcp"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d0f118d159adfd749d45f2a9ef05f505d0f3c8812a59690cfa3c43163dd5a35"
+checksum = "51f315158e62fcab300b148d2a820cb993541d6750ad6073efe1ed21ad61354c"
 dependencies = [
  "axum",
  "serde_json",
@@ -2573,9 +2573,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-replica"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8003ea939bd9ff3461f6b334cc678599115db0324bb20a59aaaa6a91c9f97816"
+checksum = "dc9ecc6cf7ca867ee8d2666a797727aeb95b631e4726ceb92e59b4419294856c"
 dependencies = [
  "reqwest",
  "serde_json",
@@ -2599,9 +2599,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-store-redb"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e604f762896fbbe9b2513f42a5179a287f43ca11cc79bf57fe49cca7debb0b0"
+checksum = "9b3876a765bb9cdfd138e0facc3238fb06719a16450bed8f2a0f8e5c7dcec48b"
 dependencies = [
  "redb",
  "serde",

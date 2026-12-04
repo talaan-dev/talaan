@@ -216,7 +216,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         tracing::warn!(
             "access: a rule lets non-admins lock, unlock or disable accounts (talaanLockedUntil, \
              pwdAccountLockedTime, SCIM active), because [access] admin_only_account_state is \
-             off; on (the default) only the admin can. A delegated unlock right is planned for 0.7.0"
+             off; on (the default) only the admin can. A delegated unlock right is planned (no release yet)"
         );
     }
     let sec = &cfg.security;
