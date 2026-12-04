@@ -16,6 +16,22 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - talaan-core 0.4.15.
 
+## [0.6.0] - 2026-12-04
+
+### Security
+- **Protected attributes can't be written by their numeric OID** (MEDIUM; talaan-core 0.4.13). Up to 0.5.3,
+  `userPassword` written as `2.5.4.35` (by the admin or a rule that writes every attribute) was stored in clear text
+  and readable by anyone who could read the entry, and didn't change the password. **Before upgrading,** find and
+  delete such values and change those users' passwords (see the upgrade notes): 0.6.0 hides them, but they stay in
+  the event log and backups.
+- **Password checks stay within the memory budget** (MEDIUM; talaan-core 0.4.13). Up to 0.5.3, a stored Argon2 hash
+  (only the admin can import one) made each login allocate whatever it asked for; 0.6.0 never checks one over
+  `max_concurrent_hashes` × `argon2_memory_kib` or the caps (1 GiB, t=10, p=16), and refuses to import it.
+- Found before release, so no released version was affected: forward auth let a user who must change their password
+  through (HIGH; talaan#40), a reset's change had to be a real one, a forwarded reset is re-checked on the leader,
+  `forbid_uid` sees the names the whole write leaves, and symlinks under `[web] assets_dir` are refused (talaan-web
+  0.5.5).
+
 ### Added
 - **HSTS over HTTPS**: when Talaan serves HTTPS itself (`[http] tls_cert`), every response of that listener (web
   UI, API, SCIM, MCP, gateway, metrics, probes) carries `Strict-Transport-Security: max-age=31536000`, so browsers
@@ -68,6 +84,11 @@ All notable changes to this project are documented here. The format follows
   checks are budgeted for, or over the caps). The same file the Helm chart installs.
 
 ### Changed
+- **Imported Argon2 hashes above the password-check budget no longer log in** (`limits.max_concurrent_hashes` ×
+  `[password] argon2_memory_kib`; with the defaults ~76 MiB on 4+ CPUs, ~38 MiB on 2, ~19 MiB on 1). On 0.5.3 such
+  users could log in; on 0.6.0 the login fails like a wrong password, and the server logs a warning naming the
+  account. Raise those settings or reset those passwords; check a backup's hash costs before upgrading (see the
+  upgrade notes). Hashes Talaan made itself are always within the budget.
 - **Entries imported with `pwdReset: TRUE` now have to change their password** (`enforce_must_change` is on by
   default): before upgrading, as the admin, find them with `(pwdReset=TRUE)` and clear stale marks (talaan-migrate
   0.4.1's dry run lists them), or set `enforce_must_change = false` to keep 0.5.x's behaviour.
@@ -91,18 +112,22 @@ All notable changes to this project are documented here. The format follows
 - `TalaanBindFailureSpike` counts failed logins over any protocol (`talaan_logins_total`), not only LDAP binds.
 
 ### Fixed
-- **A config file's `data_dir` is no longer overridden by the image.** The container image (and the systemd unit) set
-  `TALAAN_DATA_DIR=/var/lib/talaan`, which beat a `data_dir` in the file, so a server could open a different data
-  directory than its config says. They now set `TALAAN_DEFAULT_DATA_DIR`, used only when the file sets none. Order,
-  highest first: `TALAAN_DATA_DIR`, the file's `data_dir`, `TALAAN_DEFAULT_DATA_DIR`, then `./data`. `talaan config
-  show` prints where `data_dir` came from, and an error opening the data file names the file and that source. If you
-  relied on the image's variable overriding a `data_dir` in your file, set `TALAAN_DATA_DIR` yourself. **Before
-  upgrading:** if you mount your own talaan.toml, make its `data_dir` match where your volume is mounted (or remove
-  the line), or the server starts on an empty directory; nothing is deleted.
+- A cluster follower no longer re-hashes a legacy password at every login only to discard it (it can't write the new
+  hash): up to 0.5.3 that cost one extra password check per such login; now only the member that writes upgrades a
+  hash.
+- **A config file's `data_dir` is no longer overridden by the image.** The container image (and the systemd unit)
+  set `TALAAN_DATA_DIR=/var/lib/talaan`, which beat a `data_dir` in the file, so a server could open a different
+  data directory than its config says. They now set `TALAAN_DEFAULT_DATA_DIR`, used only when the file sets none.
+  Order, highest first: `TALAAN_DATA_DIR`, the file's `data_dir`, `TALAAN_DEFAULT_DATA_DIR`, then `./data`. `talaan
+  config show` prints where `data_dir` came from, and an error opening the data file names the file and that source.
+  If you relied on the image's variable overriding a `data_dir` in your file, set `TALAAN_DATA_DIR` yourself.
+  **Before upgrading:** if you mount your own talaan.toml, make its `data_dir` match where your volume is mounted
+  (or remove the line), or the server starts on an empty directory; nothing is deleted.
 - **`talaan backup -o <file>` never leaves a short file under the real name.** It writes `<file>.part`, syncs it,
   then moves it into place without ever replacing an existing `<file>`. An error before it's complete (or the server
-  going away) removes the `.part`; a complete backup is never deleted (if `<file>` appeared meanwhile, the command fails,
-  exit 2, and says the complete backup is kept as `<file>.part`). A leftover `.part` from a killed run is reported instead of overwritten.
+  going away) removes the `.part`; a complete backup is never deleted (if `<file>` appeared meanwhile, the command
+  fails, exit 2, and says the complete backup is kept as `<file>.part`). A leftover `.part` from a killed run is
+  reported instead of overwritten.
 
 ## [0.5.3] - 2026-12-01
 
