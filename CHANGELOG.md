@@ -17,7 +17,7 @@ All notable changes to this project are documented here. The format follows
     certificate, a CA bundle in the middle of a rotation), and peers with a different bundle may accept it.
   - The check uses this member's own `raft_ca_file`, not its peers'. With no `raft_ca_file`, peers use the
     platform's roots, which aren't checked here.
-  - Before upgrading, check each member: `openssl verify -CAfile <raft_ca_file> -purpose sslserver <raft cert>`.
+  - Before upgrading, check each member: `openssl verify -CAfile <raft_ca_file> -untrusted <raft cert> -purpose sslserver <raft cert>`.
     When rotating the Raft CA, put the new CA in every member's `raft_ca_file` before issuing certificates from it.
 - **A warning when the Raft certificate is a CA certificate** (basicConstraints CA:TRUE): the other members refuse
   it, so Raft can't connect, and every member holds the CA's private key. Use a member certificate. Talaan 0.7.0
