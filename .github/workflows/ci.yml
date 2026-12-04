@@ -163,6 +163,22 @@ jobs:
         run: |
           cosign sign --yes "${IMAGE}@${DIGEST}"
           if [ -n "$HUB_IMAGE" ]; then cosign sign --yes "${HUB_IMAGE}@${DIGEST}"; fi
+      # What users run (docs: where-to-get): the signature must verify for this workflow at this ref,
+      # or the build fails here instead of shipping an image nobody can verify.
+      - name: Verify the signature
+        if: github.event_name == 'push'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          HUB_IMAGE: ${{ steps.hub.outputs.image }}
+        run: |
+          set -euo pipefail
+          id="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/ci.yml@${GITHUB_REF}"
+          for img in "$IMAGE" ${HUB_IMAGE:+"$HUB_IMAGE"}; do
+            cosign verify "${img}@${DIGEST}" \
+              --certificate-identity "$id" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+            echo "verified: ${img}@${DIGEST} signed by ${id}" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
   # The server builds and its unit tests pass on Windows and macOS too.
   platforms:
