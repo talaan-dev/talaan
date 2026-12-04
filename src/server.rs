@@ -796,7 +796,13 @@ fn check_raft_security(
         );
     }
     let Some(me) = c.members.get(&id.to_string()) else {
-        return Ok(()); // a member added later (join): its address is in the cluster, not here
+        // A member added later (join): its address is in the cluster, not here, so the name
+        // can't be checked, but the certificate itself can.
+        #[cfg(feature = "ldaps")]
+        if let Some((cert, _)) = raft_cert(cfg, c) {
+            check_raft_cert(cert, c.raft_ca_file.as_deref())?;
+        }
+        return Ok(());
     };
     let (https, port) = crate::config::url_scheme_port(&me.raft_url);
     if !https {
@@ -846,16 +852,9 @@ fn check_raft_security(
                 me.raft_url
             ));
         }
-        // 0.6.3 warns, 0.7.0 refuses to start. Peers already reject it in the handshake (rustls-webpki:
-        // CaUsedAsEndEntity); a lone member would run with it.
-        if cert_is_ca(cert)? {
-            tracing::warn!(
-                "raft TLS cert {} is a CA certificate (basicConstraints CA:TRUE): the other \
-                 members refuse it, so Raft can't connect, and every member holds the CA's private \
-                 key. Use a member certificate; Talaan 0.7.0 refuses to start with it",
-                cert.display()
-            );
-        }
+        // What peers check in the handshake when they trust cluster.raft_ca_file (with no
+        // raft_ca_file they use the platform's roots, which this doesn't check).
+        check_raft_cert(cert, c.raft_ca_file.as_deref())?;
     }
     let _ = cert;
     Ok(())
@@ -929,6 +928,110 @@ fn basic_constraints_ca(der: &[u8]) -> bool {
         return false;
     };
     seq.starts_with(&[0x01, 0x01]) && seq.get(2).is_some_and(|b| *b != 0)
+}
+
+/// Why a Raft certificate doesn't verify, and whether that must stop the start.
+#[cfg(all(feature = "raft", feature = "ldaps"))]
+#[derive(Debug)]
+struct CertProblem {
+    stop: bool,
+    msg: String,
+}
+
+/// The checks on this member's Raft certificate that don't need its address: refuse a CA
+/// certificate (its private key would be on every member) and one without serverAuth; log, but
+/// start, when it doesn't verify against `cluster.raft_ca_file` for a reason that can pass (time,
+/// a CA bundle mid-rotation), so LDAP and HTTP still serve.
+#[cfg(all(feature = "raft", feature = "ldaps"))]
+fn check_raft_cert(cert: &std::path::Path, ca: Option<&std::path::Path>) -> Result<(), String> {
+    if cert_is_ca(cert)? {
+        return Err(format!(
+            "cluster: the Raft certificate {} is a CA certificate (basicConstraints CA:TRUE): \
+             the other members refuse it, so Raft can't connect, and every member would hold the \
+             CA's private key. Use a member certificate issued by that CA",
+            cert.display()
+        ));
+    }
+    if let Some(ca) = ca
+        && let Err(p) = raft_cert_verifies(cert, ca, rustls_pki_types::UnixTime::now())
+    {
+        if p.stop {
+            return Err(p.msg);
+        }
+        tracing::error!(
+            "{}; starting anyway, but Raft won't connect until it does",
+            p.msg
+        );
+    }
+    Ok(())
+}
+
+/// Whether the certificate chain in `cert` (the member certificate, then any intermediates)
+/// verifies against the certificates in `ca` at `now` for server authentication, as each
+/// peer's handshake checks it. Err says why not.
+#[cfg(all(feature = "raft", feature = "ldaps"))]
+fn raft_cert_verifies(
+    cert: &std::path::Path,
+    ca: &std::path::Path,
+    now: rustls_pki_types::UnixTime,
+) -> Result<(), CertProblem> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+    let stop = |msg: String| CertProblem { stop: true, msg };
+    let pems = |f: &std::path::Path| -> Result<Vec<CertificateDer<'static>>, String> {
+        CertificateDer::pem_file_iter(f)
+            .and_then(|i| i.collect())
+            .map_err(|e| format!("{}: {e}", f.display()))
+    };
+    let chain = pems(cert).map_err(stop)?;
+    let cas = pems(ca).map_err(stop)?;
+    let anchors = cas
+        .iter()
+        .map(webpki::anchor_from_trusted_cert)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| stop(format!("cluster.raft_ca_file {}: {e}", ca.display())))?;
+    let ee = chain
+        .first()
+        .ok_or_else(|| stop(format!("{}: no certificate in it", cert.display())))?;
+    let ee = webpki::EndEntityCert::try_from(ee)
+        .map_err(|e| stop(format!("{}: {e}", cert.display())))?;
+    let Err(e) = ee.verify_for_usage(
+        webpki::ALL_VERIFICATION_ALGS,
+        &anchors,
+        &chain[1..],
+        now,
+        webpki::KeyUsage::server_auth(),
+        None,
+        None,
+    ) else {
+        return Ok(());
+    };
+    // A certificate without serverAuth is wrong whatever the time or the peers' bundles: stop.
+    // The rest can be passing (a clock behind, a CA bundle mid-rotation): say so and start.
+    let (stop, why) = match e {
+        webpki::Error::UnknownIssuer => (
+            false,
+            "it isn't issued by a CA in that file (or an intermediate is missing after it in the \
+             certificate file)"
+                .into(),
+        ),
+        webpki::Error::CertExpired { .. } => (false, "it has expired".into()),
+        webpki::Error::CertNotValidYet { .. } => (false, "it isn't valid yet".into()),
+        #[allow(deprecated)]
+        webpki::Error::RequiredEkuNotFound | webpki::Error::RequiredEkuNotFoundContext(_) => (
+            true,
+            "its extendedKeyUsage doesn't include serverAuth".into(),
+        ),
+        e => (false, format!("{e}")),
+    };
+    Err(CertProblem {
+        stop,
+        msg: format!(
+            "cluster: the Raft certificate {} doesn't verify against cluster.raft_ca_file {}: \
+             {why}, so peers that trust only that file fail the TLS handshake",
+            cert.display(),
+            ca.display()
+        ),
+    })
 }
 
 /// Whether the first certificate in a PEM file is valid for `host` (DNS name or IP).
@@ -1347,7 +1450,7 @@ impl axum::serve::Listener for TlsListener {
 
 #[cfg(all(test, feature = "raft", feature = "ldaps"))]
 mod raft_cert_tests {
-    use super::{cert_is_ca, cert_names, host_of};
+    use super::{cert_is_ca, cert_names, host_of, raft_cert_verifies};
 
     #[test]
     fn the_raft_certificate_must_name_this_member() {
@@ -1365,7 +1468,7 @@ mod raft_cert_tests {
         assert!(cert_names(std::path::Path::new("/nonexistent.pem"), "x").is_err());
     }
 
-    /// A CA certificate as the Raft certificate is warned about at start (0.6.3): its private
+    /// A CA certificate as the Raft certificate is refused at start (0.6.3 warned): its private
     /// key would be in every member. Leaf certificates, with basicConstraints CA:FALSE or none
     /// at all, aren't.
     #[test]
@@ -1382,6 +1485,93 @@ mod raft_cert_tests {
             "no basicConstraints"
         );
         assert!(cert_is_ca(&td("nonexistent.pem")).is_err());
+    }
+
+    /// What each peer's handshake would refuse, checked at start (0.7.0): a certificate without
+    /// serverAuth stops the start; one from another CA, expired, or not valid yet is logged and
+    /// the server starts (those can pass: a clock, a CA bundle mid-rotation). The fixtures
+    /// (raft-chain-*.pem) are a test CA and two leaves it issued, valid until 2126, no keys.
+    #[test]
+    fn the_raft_certificate_must_verify_against_the_raft_ca() {
+        use rustls_pki_types::UnixTime;
+        use std::time::Duration;
+        let td = |f: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata")
+                .join(f)
+        };
+        let at = |secs| UnixTime::since_unix_epoch(Duration::from_secs(secs));
+        let now = at(1_800_000_000); // 2027
+        let ca = td("raft-chain-ca.pem");
+        let check = |cert: &str, when| raft_cert_verifies(&td(cert), &ca, when);
+        assert!(check("raft-chain-leaf.pem", now).is_ok());
+        let err = |cert: &str, when| check(cert, when).unwrap_err();
+        let p = err("raft-leaf.pem", now);
+        assert!(
+            p.msg.contains("isn't issued by a CA in that file") && !p.stop,
+            "{p:?}"
+        );
+        let p = err("raft-chain-client-only.pem", now);
+        assert!(p.msg.contains("serverAuth") && p.stop, "{p:?}");
+        let p = err("raft-chain-leaf.pem", at(7_000_000_000));
+        assert!(p.msg.contains("has expired") && !p.stop, "{p:?}");
+        let p = err("raft-chain-leaf.pem", at(1_000_000_000));
+        assert!(p.msg.contains("isn't valid yet") && !p.stop, "{p:?}");
+        assert!(
+            err("raft-chain-ca.pem", now).msg.contains("doesn't verify"),
+            "a CA"
+        );
+        assert!(
+            raft_cert_verifies(&td("raft-chain-leaf.pem"), &td("nonexistent.pem"), now)
+                .unwrap_err()
+                .stop
+        );
+    }
+
+    /// The start-up checks that don't need this member's address, also for a member that joins
+    /// (not in cluster.members): a CA certificate and one without serverAuth stop the start.
+    #[test]
+    fn a_joining_member_s_raft_certificate_is_checked_too() {
+        use super::check_raft_cert;
+        let td = |f: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata")
+                .join(f)
+        };
+        let ca = td("raft-chain-ca.pem");
+        assert!(
+            check_raft_cert(&td("raft-chain-ca.pem"), Some(&ca))
+                .unwrap_err()
+                .contains("CA certificate")
+        );
+        assert!(
+            check_raft_cert(&td("raft-chain-client-only.pem"), Some(&ca))
+                .unwrap_err()
+                .contains("serverAuth")
+        );
+        assert!(check_raft_cert(&td("raft-chain-leaf.pem"), Some(&ca)).is_ok());
+        // Another CA's leaf: logged, not refused.
+        assert!(check_raft_cert(&td("raft-leaf.pem"), Some(&ca)).is_ok());
+        assert!(check_raft_cert(&td("raft-chain-leaf.pem"), None).is_ok());
+    }
+
+    /// basicConstraints parsed by hand: CA:TRUE with a pathLen, an explicit FALSE, none, and
+    /// cut-off input.
+    #[test]
+    fn basic_constraints_edge_cases() {
+        use super::basic_constraints_ca;
+        // OID 2.5.29.19, critical TRUE, OCTET STRING { SEQUENCE { BOOLEAN TRUE, INTEGER 0 } }
+        let ca_path = [
+            0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x08, 0x30, 0x06, 0x01, 0x01,
+            0xff, 0x02, 0x01, 0x00,
+        ];
+        assert!(basic_constraints_ca(&ca_path));
+        let explicit_false = [
+            0x06, 0x03, 0x55, 0x1d, 0x13, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0x00,
+        ];
+        assert!(!basic_constraints_ca(&explicit_false));
+        assert!(!basic_constraints_ca(&[0x30, 0x00]));
+        assert!(!basic_constraints_ca(&ca_path[..9]), "cut off");
     }
 
     #[test]

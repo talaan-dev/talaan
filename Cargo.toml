@@ -49,9 +49,10 @@ talaan-mcp = { version = "0.4.1", optional = true }
 # PROXY protocol on every listener; inert until [proxy] trusted is set.
 talaan-proxy = { version = "0.4.0", features = ["axum"] }
 tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
-# Checking that the Raft certificate names this member (already in the tree through rustls).
+# Checking the Raft certificate at start: names this member, verifies against raft_ca_file
+# (already in the tree through rustls, with the same aws-lc-rs provider).
 rustls-pki-types = { version = "1.16", features = ["std"], optional = true }
-webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std"], optional = true }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["std", "aws-lc-rs"], optional = true }
 talaan-otel = { version = "0.4.0", optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"], optional = true }
 clap = { version = "4.6.10", features = ["derive", "env"] }
