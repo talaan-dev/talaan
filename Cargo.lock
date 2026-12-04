@@ -254,6 +254,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
 
 [[package]]
+name = "bcrypt"
+version = "0.19.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0cd0bd35a28836d528d2b58ad499bc3c5641d59379421b1be9eeb0c2f2b912a"
+dependencies = [
+ "base64 0.23.1",
+ "blowfish",
+ "getrandom 0.4.3",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -287,10 +300,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "blowfish"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62ce3946557b35e71d1bbe07ec385073ce9eda05043f95de134eb578fcf1a298"
+dependencies = [
+ "byteorder",
+ "cipher",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "byteorder"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 
 [[package]]
 name = "bytes"
@@ -331,6 +360,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "cipher"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
+dependencies = [
+ "crypto-common 0.2.2",
+ "inout",
 ]
 
 [[package]]
@@ -1028,6 +1067,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "inout"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1225,6 +1273,15 @@ name = "matchit"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
+
+[[package]]
+name = "mcf"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2044bdbade272ded4a1529324f4f30ca7b0c5b496541f2a9095bbd1c9d03cb06"
+dependencies = [
+ "base64ct",
+]
 
 [[package]]
 name = "memchr"
@@ -1510,6 +1567,16 @@ checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
  "getrandom 0.4.3",
  "phc",
+]
+
+[[package]]
+name = "pbkdf2"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "112d82ceb8c5bf524d9af484d4e4970c9fd5a0cc15ba14ad93dccd28873b0629"
+dependencies = [
+ "digest 0.11.3",
+ "hmac",
 ]
 
 [[package]]
@@ -2145,6 +2212,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha-crypt"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32ee31e0190f9dc366d26b032ac36a99328532f40a237a79385a20d2d7f29810"
+dependencies = [
+ "base64ct",
+ "ctutils",
+ "mcf",
+ "password-hash",
+ "sha2 0.11.2",
+]
+
+[[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.1",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2302,7 +2393,7 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "axum",
  "clap",
@@ -2312,18 +2403,22 @@ dependencies = [
  "serde",
  "serde_json",
  "talaan-api",
- "talaan-core",
+ "talaan-core 0.4.0",
  "talaan-gateway",
  "talaan-ldap",
+ "talaan-mcp",
  "talaan-metrics",
  "talaan-otel",
+ "talaan-proxy",
  "talaan-raft",
  "talaan-replica",
  "talaan-scim",
  "talaan-store-redb",
+ "talaan-web",
  "talaan-webhook",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml",
  "toml_edit",
  "tracing",
@@ -2332,12 +2427,12 @@ dependencies = [
 
 [[package]]
 name = "talaan-api"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-api?tag=v0.3.0#2256507660e5834c786ae21ad772c1cd57756f8e"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-api?tag=v0.4.0#f12eb74f5f970b613e948a0b17e42fd430ed52ee"
 dependencies = [
  "axum",
  "serde_json",
- "talaan-core",
+ "talaan-core 0.4.0",
  "tokio",
  "tracing",
 ]
@@ -2356,26 +2451,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "talaan-core"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.4.0#de9fa2609e04533f474c9c063a55f445860eac97"
+dependencies = [
+ "argon2",
+ "base64 0.23.1",
+ "bcrypt",
+ "humantime",
+ "pbkdf2",
+ "serde",
+ "sha-crypt",
+ "sha1",
+ "sha2 0.11.2",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "talaan-gateway"
 version = "0.3.0"
 source = "git+https://github.com/talaan-dev/talaan-gateway?tag=v0.3.0#6fd45c18d1ff7f461e935e587dbcb42af66c3b2c"
 dependencies = [
  "axum",
  "sha2 0.11.2",
- "talaan-core",
+ "talaan-core 0.3.0",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "talaan-ldap"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-ldap?tag=v0.3.0#d56d6e797c09833e45f9415919c779fa988f9e9e"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-ldap?branch=v0.4#b3a63bf49a2c98c9d298c83f267b6315829a7709"
 dependencies = [
  "base64 0.23.1",
  "futures",
  "ldap3_proto",
- "talaan-core",
+ "talaan-core 0.4.0",
+ "talaan-proxy",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -2384,18 +2498,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "talaan-mcp"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-mcp?branch=main#ac5a7b1365cbe2ffcae3d8eec16ba7759945678f"
+dependencies = [
+ "axum",
+ "serde_json",
+ "talaan-core 0.4.0",
+ "tokio",
+]
+
+[[package]]
 name = "talaan-metrics"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-metrics?tag=v0.3.0#5990a2309cb29ef72f5bc586377365197d8c6f1b"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-metrics?tag=v0.4.0#acaaceaaa5acfc7b6eaf37137ccfa4cfeed7176e"
 dependencies = [
  "prometheus-client",
- "talaan-core",
+ "talaan-core 0.4.0",
 ]
 
 [[package]]
 name = "talaan-otel"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-otel?tag=v0.3.0#8715da77a291ee6ef99a4a04ab0d23c85df005a9"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-otel?tag=v0.4.0#c9f3b224f153ec4658402387b331efbae9b94274"
 dependencies = [
  "opentelemetry",
  "opentelemetry-otlp",
@@ -2406,9 +2531,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "talaan-proxy"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-proxy?branch=main#ae7b5103b07144f65184ed03b37eeda568a3528b"
+dependencies = [
+ "axum",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "talaan-raft"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-raft?tag=v0.3.0#30da9767aff97a09c2399b6c72c4181f41e1bc12"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-raft?branch=main#a71f5ad762cfa3a5dae263cd389f4f2a96f40e0e"
 dependencies = [
  "axum",
  "futures-util",
@@ -2417,50 +2552,65 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "talaan-core",
+ "talaan-core 0.4.0",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "talaan-replica"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-replica?tag=v0.3.0#154d03eb969f49298f39c5adee68aee3f8dc681b"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-replica?tag=v0.4.0#6f8133fb7748e18b4cbf43ef31f780f36c97e41e"
 dependencies = [
  "reqwest",
  "serde_json",
- "talaan-core",
+ "talaan-core 0.4.0",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "talaan-scim"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-scim?tag=v0.3.0#a33b924c8ba6db307910e094d95ddbb003067529"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-scim?tag=v0.4.0#5562793864890e7dd81fdf92493210fdb8dae8d1"
 dependencies = [
  "axum",
  "serde_json",
- "talaan-core",
+ "talaan-core 0.4.0",
  "tokio",
  "tracing",
 ]
 
 [[package]]
 name = "talaan-store-redb"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-store-redb?tag=v0.3.0#314d1922cf63735157b0f6f783ca0e9505c105b5"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-store-redb?tag=v0.4.0#57a700de93e3fbdd69d4bd596a1c9079eee54c51"
 dependencies = [
  "redb",
  "serde",
  "serde_json",
- "talaan-core",
+ "talaan-core 0.4.0",
+]
+
+[[package]]
+name = "talaan-web"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-web?branch=main#c5beccc7d8166c52f784dfe790f021ba15a02ccc"
+dependencies = [
+ "axum",
+ "base64 0.23.1",
+ "hmac",
+ "serde",
+ "sha2 0.11.2",
+ "talaan-core 0.4.0",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
 name = "talaan-webhook"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-webhook?tag=v0.3.0#27828cc662c704c43a03771c1eff8763fb7680af"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-webhook?tag=v0.4.0#03035980dc4a19f577536d7090be5dc3f1693df8"
 dependencies = [
  "hex",
  "hmac",
@@ -2469,7 +2619,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.2",
- "talaan-core",
+ "talaan-core 0.4.0",
  "tokio",
  "tracing",
 ]
