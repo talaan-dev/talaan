@@ -846,15 +846,20 @@ fn check_raft_security(
                 me.raft_url
             ));
         }
-        // 0.6.3 warns, 0.7.0 refuses to start. Peers already reject it in the handshake (rustls-webpki:
-        // CaUsedAsEndEntity); a lone member would run with it.
+        // Peers already reject it in the handshake (rustls-webpki: CaUsedAsEndEntity); a lone
+        // member would run with it, and every member would hold the CA's private key.
         if cert_is_ca(cert)? {
-            tracing::warn!(
-                "raft TLS cert {} is a CA certificate (basicConstraints CA:TRUE): the other \
-                 members refuse it, so Raft can't connect, and every member holds the CA's private \
-                 key. Use a member certificate; Talaan 0.7.0 refuses to start with it",
+            return Err(format!(
+                "cluster: the Raft certificate {} is a CA certificate (basicConstraints CA:TRUE): \
+                 the other members refuse it, so Raft can't connect, and every member would hold \
+                 the CA's private key. Use a member certificate issued by that CA",
                 cert.display()
-            );
+            ));
+        }
+        // What every peer checks in the handshake, checked here so a bad certificate stops the
+        // start instead of every connection.
+        if let Some(ca) = &c.raft_ca_file {
+            raft_cert_verifies(cert, ca, rustls_pki_types::UnixTime::now())?;
         }
     }
     let _ = cert;
@@ -929,6 +934,63 @@ fn basic_constraints_ca(der: &[u8]) -> bool {
         return false;
     };
     seq.starts_with(&[0x01, 0x01]) && seq.get(2).is_some_and(|b| *b != 0)
+}
+
+/// Whether the certificate chain in `cert` (the member certificate, then any intermediates)
+/// verifies against the certificates in `ca` at `now` for server authentication, as each
+/// peer's handshake checks it. Err says why not.
+#[cfg(all(feature = "raft", feature = "ldaps"))]
+fn raft_cert_verifies(
+    cert: &std::path::Path,
+    ca: &std::path::Path,
+    now: rustls_pki_types::UnixTime,
+) -> Result<(), String> {
+    use rustls_pki_types::{CertificateDer, pem::PemObject};
+    let pems = |f: &std::path::Path| -> Result<Vec<CertificateDer<'static>>, String> {
+        CertificateDer::pem_file_iter(f)
+            .and_then(|i| i.collect())
+            .map_err(|e| format!("{}: {e}", f.display()))
+    };
+    let chain = pems(cert)?;
+    let cas = pems(ca)?;
+    let anchors = cas
+        .iter()
+        .map(webpki::anchor_from_trusted_cert)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("cluster.raft_ca_file {}: {e}", ca.display()))?;
+    let ee = chain
+        .first()
+        .ok_or_else(|| format!("{}: no certificate in it", cert.display()))?;
+    let ee = webpki::EndEntityCert::try_from(ee).map_err(|e| format!("{}: {e}", cert.display()))?;
+    let Err(e) = ee.verify_for_usage(
+        webpki::ALL_VERIFICATION_ALGS,
+        &anchors,
+        &chain[1..],
+        now,
+        webpki::KeyUsage::server_auth(),
+        None,
+        None,
+    ) else {
+        return Ok(());
+    };
+    let why = match e {
+        webpki::Error::UnknownIssuer => {
+            "it isn't issued by that CA (or an intermediate is missing after it in the file)".into()
+        }
+        webpki::Error::CertExpired { .. } => "it has expired".into(),
+        webpki::Error::CertNotValidYet { .. } => "it isn't valid yet".into(),
+        #[allow(deprecated)]
+        webpki::Error::RequiredEkuNotFound | webpki::Error::RequiredEkuNotFoundContext(_) => {
+            "its extendedKeyUsage doesn't include serverAuth".into()
+        }
+        e => format!("{e}"),
+    };
+    Err(format!(
+        "cluster: the Raft certificate {} doesn't verify against cluster.raft_ca_file {}: {why}, \
+         so every peer would fail the TLS handshake",
+        cert.display(),
+        ca.display()
+    ))
 }
 
 /// Whether the first certificate in a PEM file is valid for `host` (DNS name or IP).
@@ -1347,7 +1409,7 @@ impl axum::serve::Listener for TlsListener {
 
 #[cfg(all(test, feature = "raft", feature = "ldaps"))]
 mod raft_cert_tests {
-    use super::{cert_is_ca, cert_names, host_of};
+    use super::{cert_is_ca, cert_names, host_of, raft_cert_verifies};
 
     #[test]
     fn the_raft_certificate_must_name_this_member() {
@@ -1365,7 +1427,7 @@ mod raft_cert_tests {
         assert!(cert_names(std::path::Path::new("/nonexistent.pem"), "x").is_err());
     }
 
-    /// A CA certificate as the Raft certificate is warned about at start (0.6.3): its private
+    /// A CA certificate as the Raft certificate is refused at start (0.6.3 warned): its private
     /// key would be in every member. Leaf certificates, with basicConstraints CA:FALSE or none
     /// at all, aren't.
     #[test]
@@ -1382,6 +1444,37 @@ mod raft_cert_tests {
             "no basicConstraints"
         );
         assert!(cert_is_ca(&td("nonexistent.pem")).is_err());
+    }
+
+    /// Refused at start (0.7.0), as each peer's handshake would refuse it: a certificate from
+    /// another CA, one without serverAuth, an expired one, one not valid yet. The fixtures
+    /// (raft-chain-*.pem) are a test CA and two leaves it issued, valid until 2125.
+    #[test]
+    fn the_raft_certificate_must_verify_against_the_raft_ca() {
+        use rustls_pki_types::UnixTime;
+        use std::time::Duration;
+        let td = |f: &str| {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata")
+                .join(f)
+        };
+        let at = |secs| UnixTime::since_unix_epoch(Duration::from_secs(secs));
+        let now = at(1_800_000_000); // 2027
+        let ca = td("raft-chain-ca.pem");
+        let check = |cert: &str, when| raft_cert_verifies(&td(cert), &ca, when);
+        assert_eq!(check("raft-chain-leaf.pem", now), Ok(()));
+        let err = |cert: &str, when| check(cert, when).unwrap_err();
+        assert!(err("raft-leaf.pem", now).contains("isn't issued by that CA"));
+        assert!(err("raft-chain-client-only.pem", now).contains("serverAuth"));
+        assert!(err("raft-chain-leaf.pem", at(7_000_000_000)).contains("has expired"));
+        assert!(err("raft-chain-leaf.pem", at(1_000_000_000)).contains("isn't valid yet"));
+        assert!(
+            err("raft-chain-ca.pem", now).contains("doesn't verify"),
+            "a CA"
+        );
+        assert!(
+            raft_cert_verifies(&td("raft-chain-leaf.pem"), &td("nonexistent.pem"), now).is_err()
+        );
     }
 
     #[test]

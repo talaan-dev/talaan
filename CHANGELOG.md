@@ -7,6 +7,11 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
+- **Talaan refuses to start with a Raft certificate that its peers would refuse** (0.7.0): a CA certificate
+  (basicConstraints CA:TRUE; 0.6.3 only warned), or, when `cluster.raft_ca_file` is set, a certificate that doesn't
+  verify against it for server authentication: issued by another CA or missing an intermediate, without
+  `serverAuth` in its extendedKeyUsage, expired, or not valid yet. The error says which. Before, the member
+  started and every connection to it failed the TLS handshake.
 - **A warning when the Raft certificate is a CA certificate** (basicConstraints CA:TRUE): the other members refuse
   it, so Raft can't connect, and every member holds the CA's private key. Use a member certificate. Talaan 0.7.0
   refuses to start with one.
