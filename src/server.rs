@@ -1057,7 +1057,8 @@ fn raft_cert_verifies(
         #[allow(deprecated)]
         webpki::Error::RequiredEkuNotFound | webpki::Error::RequiredEkuNotFoundContext(_) => (
             true,
-            "its extendedKeyUsage doesn't include serverAuth".into(),
+            "its extendedKeyUsage (or an intermediate's in its chain) doesn't include serverAuth"
+                .into(),
         ),
         e => (false, format!("{e}")),
     };
