@@ -29,9 +29,9 @@ jobs:
       - run: cargo test --locked
       - name: Each module builds on its own
         run: |
-          for f in "" ldaps api scim metrics webhooks otlp replica gateway raft web mcp legacy-hashes; do
+          for f in "" http ldaps api scim metrics webhooks otlp replica gateway raft web mcp legacy-hashes; do
             echo "::group::features=[$f]"
-            cargo clippy --locked --no-default-features ${f:+--features "$f"} -- -D warnings
+            cargo clippy --locked --all-targets --no-default-features ${f:+--features "$f"} -- -D warnings
             echo "::endgroup::"
           done
       - name: The image builds every default feature
