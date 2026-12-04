@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-05
+
+### Fixed
+- **A cluster member that stopped while installing a snapshot could restart half-installed**, with some of the
+  snapshot's events in and the old log position recorded. The install now imports the snapshot in one transaction
+  and records it with a marker, so at restart a member finishes an install whose events are all in, forgets one
+  with none of them in (the leader sends it again), and otherwise refuses to start and says what to do
+  (talaan-raft 0.5.2, talaan-store-redb 0.4.3). A snapshot whose events don't continue the member's log exactly to
+  its head is refused before anything is written. Tested by injecting a stop inside the process at each step; a
+  real process kill during an install hasn't been tested yet.
+- `cluster.snapshot_every = 0` is refused at start instead of snapshotting the whole log at every commit
+  (talaan-raft 0.5.2).
+
+### Changed
+- talaan-raft 0.5.2, talaan-store-redb 0.4.3.
+
 ## [0.6.3] - 2026-12-04
 
 ### Fixed
