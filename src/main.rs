@@ -194,7 +194,7 @@ fn main() -> ExitCode {
                 Ok((n, cutoff, clamped)) => {
                     if clamped {
                         println!(
-                            "--before is beyond the last event: cut at seq {cutoff} (the head + 1) instead"
+                            "--before is beyond the last event: cut at seq {cutoff} (one past the last event) instead"
                         );
                     }
                     println!(

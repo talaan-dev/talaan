@@ -490,7 +490,8 @@ pub fn compact(cfg: &Config, before: &str) -> Result<(u64, u64, bool), String> {
         None => return Err("--before must be a sequence number or RFC 3339 time".into()),
     };
     // A boundary above head + 1 would hide events written later from time travel (the store
-    // doesn't clamp it), so cap it at the next sequence number.
+    // doesn't clamp it), so cap it at the next sequence number. The time path is already at most
+    // head + 1 (seq_at_time is <= head), so the cap only matters for a sequence number.
     let limit = store.head().map_err(|e| e.0)? + 1;
     let clamped = cutoff > limit;
     let cutoff = cutoff.min(limit);
@@ -745,5 +746,36 @@ mod output_tests {
         std::fs::write(dir.path().join("d.jsonl.part"), "old").unwrap();
         let e = Output::open(&dir.path().join("d.jsonl")).err().unwrap();
         assert!(e.contains("d.jsonl.part exists"), "{e}");
+    }
+
+    #[test]
+    fn compact_cutoff_is_clamped_only_above_head_plus_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        // Empty store (head 0): the cutoff is 1, nothing is removed, and 1 is not a clamp.
+        assert_eq!(compact(&cfg, "1").unwrap(), (0, 1, false));
+        assert_eq!(compact(&cfg, "5").unwrap(), (0, 1, true));
+        let ev = |seq: u64, uid: &str| {
+            let dn = format!("uid={uid},dc=example,dc=org");
+            DirectoryEvent {
+                seq,
+                at_ms: seq,
+                actor: "cn=admin,dc=example,dc=org".into(),
+                kind: talaan_core::EventKind::Added,
+                entry: Some(talaan_core::Entry::new(&dn).with("uid", &[uid])),
+                dn,
+                from: None,
+            }
+        };
+        {
+            let s = crate::server::open_store(&cfg).unwrap();
+            s.import(&ev(1, "a")).unwrap();
+            s.import(&ev(2, "b")).unwrap();
+        }
+        // Head is 2: exactly head + 1 is in range and not reported as clamped.
+        assert_eq!(compact(&cfg, "3").unwrap(), (0, 3, false));
     }
 }
