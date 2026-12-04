@@ -10,6 +10,10 @@ on:
       tag:
         description: "Existing tag to release, e.g. v0.3.0"
         required: true
+      dry_run:
+        description: "Build and check everything, publish nothing (to prove a workflow change)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -34,11 +38,12 @@ jobs:
           - { os: macos-latest, target: x86_64-apple-darwin, name: talaan-macos-x86_64, features: "" }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
       - name: Build
         shell: bash
@@ -54,7 +59,7 @@ jobs:
           src="target/$TARGET/release/talaan"
           [ -f "$src.exe" ] && src="$src.exe"
           cp "$src" "dist/$NAME"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: ${{ matrix.name }}
           path: dist/${{ matrix.name }}
@@ -65,20 +70,36 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: dist
           merge-multiple: true
-      - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Checksums
         run: |
           set -euo pipefail
           cp deploy/systemd/talaan.service deploy/talaan.toml dist/
           (cd dist && sha256sum -- * > SHA256SUMS)
+      - name: "Dry run: every binary is here and its checksum holds; nothing is published"
+        if: inputs.dry_run
+        run: |
+          set -euo pipefail
+          ls -l dist
+          for b in talaan-linux-x86_64 talaan-minimal-linux-x86_64 talaan-linux-arm64 \
+                   talaan-macos-x86_64 talaan-macos-arm64 talaan-windows-x86_64.exe; do
+            test -s "dist/$b" || { echo "::error::$b missing"; exit 1; }
+          done
+          (cd dist && sha256sum -c SHA256SUMS)
+          chmod +x dist/talaan-linux-x86_64 && dist/talaan-linux-x86_64 --version
+          cat dist/SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish GitHub release
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
           # Re-runnable: a release that already exists gets its files replaced.
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
