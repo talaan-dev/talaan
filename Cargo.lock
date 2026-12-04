@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.5.3"
+version = "0.6.0"
 dependencies = [
  "axum",
  "clap",
@@ -2458,9 +2458,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.8"
+version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc028961de635995f539580701df64824856615e33cf1c8319ebe45f59970143"
+checksum = "647b5d9872c5e7bafe74535d76520f18c8f34726289a96aa32a802d8c8e119c4"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2477,9 +2477,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-gateway"
-version = "0.5.1"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bace8ebc8d417d9e8433c1bbb8b2d52e6c5026a9ba7415e3fe09e6f421e414d"
+checksum = "69356202697f92703a8519b82aa4bdac75c7f9123b031118e8be6daeea370c76"
 dependencies = [
  "axum",
  "sha2 0.11.2",
@@ -2490,9 +2490,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-ldap"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4061149fdcaf3af6b1afb9a3acd3baf121e66841244382883b6a648b90c87481"
+checksum = "ac13d5844e551ad05f1562872190bde3c4b022fd6a7ce19ecda871877d1975b4"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -2520,9 +2520,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-metrics"
-version = "0.4.2"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "975469e095dc9cac326809afcc5c18d38e3f52db1f2ba1715b68bd3740501e4b"
+checksum = "5807c289c9c80380f73d09b0b961e190ebacc5805698b83589f87190ed69f274"
 dependencies = [
  "prometheus-client",
  "talaan-core",
@@ -2611,9 +2611,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-web"
-version = "0.5.1"
+version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "421a9521733741a98a0df885ee1c64e720f2bad4e188d335d45167ac3623ed97"
+checksum = "380b86f4c81a446ee667f68cb76381ea23b4d6c877741c545ca9e84a78566868"
 dependencies = [
  "axum",
  "base64 0.23.1",

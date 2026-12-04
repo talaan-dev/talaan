@@ -33,7 +33,16 @@ pub fn open_store(cfg: &Config) -> Result<RedbStore, String> {
         None => DEFAULT_INDEXED.iter().map(|s| s.to_string()).collect(),
     };
     let attrs: Vec<&str> = attrs.iter().map(String::as_str).collect();
-    RedbStore::open_with(&store_path(cfg), &attrs).map_err(|e| e.0)
+    let path = store_path(cfg);
+    // Name the file and where data_dir came from: a wrong or unwritable data_dir is the usual cause.
+    RedbStore::open_with(&path, &attrs).map_err(|e| {
+        format!(
+            "{}: {} (data_dir from {})",
+            path.display(),
+            e.0,
+            cfg.data_dir_source
+        )
+    })
 }
 
 /// How `talaan serve` was asked to start.
@@ -206,15 +215,18 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     if !cfg.access.admin_only_account_state && cfg.rules_write_account_state() {
         tracing::warn!(
             "access: a rule lets non-admins lock, unlock or disable accounts (talaanLockedUntil, \
-             pwdAccountLockedTime, SCIM active). From 0.6.0 only the admin can: set \
-             [access] admin_only_account_state = true now if you don't delegate this, or use the \
-             API token; a delegated unlock right is planned for 0.7.0"
+             pwdAccountLockedTime, SCIM active), because [access] admin_only_account_state is \
+             off; on (the default) only the admin can. A delegated unlock right is planned for 0.7.0"
         );
     }
     let sec = &cfg.security;
     let admin_dn = cfg.admin_dn.clone().unwrap_or_default();
     let admin_pw = cfg.admin_password.clone().unwrap_or_default();
     // Before the first password is hashed (Directory::new hashes the admin password).
+    let cost = cfg.password.cost();
+    if !talaan_core::domain::password::configure_argon2(cost)? {
+        tracing::warn!("password: the Argon2 cost was already set; using that");
+    }
     let lim = &cfg.limits;
     if !talaan_core::domain::password::configure_gate(talaan_core::domain::password::GateLimits {
         max_concurrent: lim.max_concurrent_hashes,
@@ -223,15 +235,25 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     }) {
         tracing::warn!("limits: the password-check limits were already set; using those");
     }
+    check_hash_memory(
+        cost.m_kib,
+        talaan_core::domain::password::gate_stats().max,
+        cgroup_memory_limit(),
+    )?;
     let mut dir = Directory::new(store, sinks, &cfg.suffix, &admin_dn, &admin_pw)
         .map_err(|e| e.to_string())?
         // The root DSE's vendorVersion: this server's version, not talaan-core's.
         .with_vendor_version(env!("CARGO_PKG_VERSION"))
         .with_api_token(cfg.api_token.clone())
         .with_observer(observer.clone())
+        .with_warnings(warnings_to_log())
         .with_suffixes(&cfg.additional_suffixes)
         .map_err(|e| format!("additional_suffixes: {e}"))?
         .with_acl(acl, cfg.access.keep_default_rules)
+        .with_enforce_must_change(cfg.password.enforce_must_change)
+        .with_must_change_after_reset(cfg.password.must_change_after_reset)
+        .with_password_policy(cfg.password.policy())
+        .map_err(|e| format!("password: {e}"))?
         .with_admin_only_account_state(cfg.access.admin_only_account_state)
         .with_schema(cfg.schema.enforce)
         .with_nested_groups(cfg.schema.nested_groups)
@@ -498,13 +520,15 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 .iter()
                 .map(|s| s.parse())
                 .collect::<Result<_, String>>()?;
-            app = app.merge(talaan_gateway::router(
-                dir.clone(),
-                c,
-                talaan_gateway::GatewayConfig {
-                    trusted_proxies: trusted,
-                },
-            ));
+            // Fields a later talaan-gateway adds take its defaults (HIGH-1: 0.5.1 had only one).
+            #[allow(clippy::needless_update)]
+            let gw = talaan_gateway::GatewayConfig {
+                trusted_proxies: trusted,
+                change_password_url: cfg.gateway.change_password_url.clone(),
+                allow_pending_password_change: cfg.gateway.allow_pending_password_change,
+                ..Default::default()
+            };
+            app = app.merge(talaan_gateway::router(dir.clone(), c, gw));
         }
         #[cfg(feature = "raft")]
         if let (Some(r), Some((_, _, secret)), Some(c)) = (&raft, &cluster, &cfg.cluster) {
@@ -581,6 +605,9 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             ));
         }
         let https_on = cfg.http.tls_cert.is_some();
+        // HSTS on every response of this listener when it serves HTTPS (web UI, API, SCIM, MCP,
+        // gateway, metrics, probes alike): browsers then never fall back to plain HTTP here.
+        let app = hsts_layer(app, cfg.http.hsts());
         // Tell the handlers who is calling (for lockout and rate limits); never from a header.
         let app = app.layer(axum::middleware::from_fn(
             move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -782,13 +809,13 @@ fn check_raft_security(
             );
         }
         if c.raft_listen.is_none() && !c.legacy_raft_on_http_port {
-            tracing::warn!(
-                raft_url = %me.raft_url,
-                "Raft between members is plain HTTP on the HTTP port (directory data, password \
-                 hashes, forwarded passwords, the cluster secret): move it to cluster.raft_listen \
-                 with TLS. Deprecated: Talaan 0.6.0 refuses this layout unless \
-                 cluster.legacy_raft_on_http_port = true (which silences this warning; the traffic stays unencrypted)"
-            );
+            return Err(format!(
+                "Raft between members would be plain HTTP on the HTTP port ({}): directory data, \
+                 password hashes, forwarded passwords and the cluster secret unencrypted. Move it \
+                 to cluster.raft_listen with TLS, or set http.tls_cert; to keep the 0.4 layout \
+                 knowingly, set cluster.legacy_raft_on_http_port = true",
+                me.raft_url
+            ));
         }
         return Ok(());
     }
@@ -1433,9 +1460,180 @@ mod founder_tests {
     }
 }
 
+/// Adds Strict-Transport-Security to every response (`value`: from `HttpConfig::hsts`).
+#[cfg(feature = "http")]
+fn hsts_layer(app: axum::Router, value: Option<String>) -> axum::Router {
+    let Some(v) = value.and_then(|v| axum::http::HeaderValue::from_str(&v).ok()) else {
+        return app;
+    };
+    app.layer(axum::middleware::map_response(
+        move |mut r: axum::response::Response| {
+            let v = v.clone();
+            async move {
+                r.headers_mut()
+                    .insert(axum::http::header::STRICT_TRANSPORT_SECURITY, v);
+                r
+            }
+        },
+    ))
+}
+
+/// Operator warnings from talaan-core (e.g. a stored hash too costly to check) into the log.
+fn warnings_to_log() -> talaan_core::WarningSink {
+    Arc::new(|m: &str| tracing::warn!("{m}"))
+}
+
+/// Password checks hold `m_kib` each, up to `max` at once. Refuse to start when that (plus room
+/// for the rest of the server) can't fit the container's memory limit: an out-of-memory kill
+/// loop is worse than a clear error (Patrick). Unlimited or unknown: a line in the log.
+fn check_hash_memory(m_kib: u32, max: usize, limit: Option<u64>) -> Result<(), String> {
+    const HEADROOM: u64 = 64 << 20;
+    let need = u64::from(m_kib) * 1024 * max as u64;
+    tracing::info!(
+        "password: Argon2id at {m_kib} KiB per check, up to {max} at once: {} MiB for password checks{}",
+        need >> 20,
+        limit
+            .map(|l| format!(" (memory limit {} MiB)", l >> 20))
+            .unwrap_or_default()
+    );
+    match limit {
+        Some(l) if need + HEADROOM > l => Err(format!(
+            "password: {max} password checks at once × {m_kib} KiB = {} MiB, plus {} MiB for the server, \
+             exceeds the memory limit of {} MiB: raise the limit, lower password.argon2_memory_kib, \
+             or lower limits.max_concurrent_hashes",
+            need >> 20,
+            HEADROOM >> 20,
+            l >> 20
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// This process's memory limit in bytes (container or systemd unit), from cgroup v2 or v1.
+fn cgroup_memory_limit() -> Option<u64> {
+    memory_limit_with(|p| std::fs::read_to_string(p).ok())
+}
+
+/// `cgroup_memory_limit` with file reads as a function (tests).
+fn memory_limit_with(read: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    let own = read("/proc/self/cgroup").unwrap_or_default();
+    // v2 ("0::/system.slice/talaan.service", "/" in a container): the effective limit is the
+    // smallest memory.max from our cgroup up to the root ("max" = none on that level).
+    if let Some(p) = own.lines().find_map(|l| l.strip_prefix("0::")) {
+        let mut dir = p.trim().trim_end_matches('/').to_string();
+        let mut best: Option<u64> = None;
+        loop {
+            if let Some(l) = read(&format!("/sys/fs/cgroup{dir}/memory.max"))
+                .and_then(|s| parse_memory_limit(&s))
+            {
+                best = Some(best.map_or(l, |b| b.min(l)));
+            }
+            match dir.rfind('/') {
+                Some(i) => dir.truncate(i),
+                None => break,
+            }
+        }
+        if best.is_some() {
+            return best;
+        }
+    }
+    // v1 (or a hybrid host without the v2 memory controller): our own memory cgroup, then the
+    // mount's root (a container sees its own cgroup there).
+    let v1 = |dir: &str| {
+        read(&format!("/sys/fs/cgroup/memory{dir}/memory.limit_in_bytes"))
+            .and_then(|s| parse_memory_limit(&s))
+    };
+    own.lines()
+        .find_map(|l| {
+            let (_, rest) = l.split_once(':')?;
+            let (ctrls, path) = rest.split_once(':')?;
+            ctrls
+                .split(',')
+                .any(|c| c == "memory")
+                .then(|| path.trim().trim_end_matches('/'))
+        })
+        .and_then(&v1)
+        .or_else(|| v1(""))
+}
+
+fn parse_memory_limit(s: &str) -> Option<u64> {
+    // cgroup v1 reports "no limit" as a huge number near i64::MAX.
+    s.trim().parse::<u64>().ok().filter(|&b| b < (1 << 60))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hash_memory_fits_the_container_or_refuses() {
+        assert_eq!(parse_memory_limit("max\n"), None, "cgroup v2: no limit");
+        assert_eq!(parse_memory_limit("268435456\n"), Some(256 << 20));
+        assert_eq!(
+            parse_memory_limit("9223372036854771712"),
+            None,
+            "cgroup v1: no limit"
+        );
+        // 4 × 19 MiB + 64 MiB fits 256 MiB; 4 × 64 MiB + 64 MiB doesn't; no limit always fits.
+        assert!(check_hash_memory(19456, 4, Some(256 << 20)).is_ok());
+        let e = check_hash_memory(65536, 4, Some(256 << 20)).unwrap_err();
+        assert!(e.contains("exceeds the memory limit of 256 MiB"), "{e}");
+        assert!(check_hash_memory(1 << 20, 16, None).is_ok());
+    }
+
+    #[test]
+    fn the_memory_limit_is_found_on_cgroup_v2_v1_and_in_a_systemd_unit() {
+        let fs = |files: &'static [(&'static str, &'static str)]| {
+            move |p: &str| {
+                files
+                    .iter()
+                    .find(|(n, _)| *n == p)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        // A container on v2: its own cgroup is the namespace root.
+        let v2 = fs(&[
+            ("/proc/self/cgroup", "0::/\n"),
+            ("/sys/fs/cgroup/memory.max", "268435456\n"),
+        ]);
+        assert_eq!(memory_limit_with(v2), Some(256 << 20));
+        // The systemd unit on v2 (MemoryMax=): the service's own file, not the root's "max";
+        // a smaller limit on a parent slice wins.
+        let unit = fs(&[
+            ("/proc/self/cgroup", "0::/system.slice/talaan.service\n"),
+            (
+                "/sys/fs/cgroup/system.slice/talaan.service/memory.max",
+                "536870912\n",
+            ),
+            ("/sys/fs/cgroup/system.slice/memory.max", "268435456\n"),
+            ("/sys/fs/cgroup/memory.max", "max\n"),
+        ]);
+        assert_eq!(memory_limit_with(unit), Some(256 << 20));
+        let unlimited = fs(&[
+            ("/proc/self/cgroup", "0::/\n"),
+            ("/sys/fs/cgroup/memory.max", "max\n"),
+        ]);
+        assert_eq!(memory_limit_with(unlimited), None);
+        // v1, no memory.max anywhere (Patrick: the v1 branch used to be unreachable).
+        let v1 = fs(&[
+            ("/proc/self/cgroup", "12:memory:/kubepods/pod1/c1\n0::/\n"),
+            ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "134217728\n"),
+        ]);
+        assert_eq!(memory_limit_with(v1), Some(128 << 20));
+        let v1_none = fs(&[
+            ("/proc/self/cgroup", "4:cpu,memory:/\n"),
+            (
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+                "9223372036854771712\n",
+            ),
+        ]);
+        assert_eq!(memory_limit_with(v1_none), None);
+        assert_eq!(
+            memory_limit_with(fs(&[])),
+            None,
+            "no cgroup files at all (macOS, Windows)"
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_root_dse_names_this_servers_version() {
@@ -1453,6 +1651,39 @@ mod tests {
         let dse = r.directory.root_dse();
         assert_eq!(dse.first("vendorVersion"), Some(env!("CARGO_PKG_VERSION")));
         assert_eq!(dse.first("vendorName"), Some("Talaan"));
+    }
+
+    #[cfg(feature = "http")]
+    #[tokio::test]
+    async fn hsts_is_on_every_response_only_when_set() {
+        let serve = |value: Option<String>| async move {
+            let app = hsts_layer(
+                axum::Router::new().route("/livez", axum::routing::get(|| async { "ok" })),
+                value,
+            );
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let a = l.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            a
+        };
+        let get = |p: &str| format!("GET {p} HTTP/1.1\r\nhost: t\r\nconnection: close\r\n\r\n");
+        let hsts = |head: &str| {
+            head.lines()
+                .find_map(|l| {
+                    l.split_once(':')
+                        .filter(|(k, _)| k.eq_ignore_ascii_case("strict-transport-security"))
+                })
+                .map(|(_, v)| v.trim().to_string())
+        };
+        let on = serve(Some("max-age=31536000".into())).await;
+        for p in ["/livez", "/nope"] {
+            // Every answer carries it, a not-found too.
+            let (_, head, _) = http(on, &get(p)).await;
+            assert_eq!(hsts(&head).as_deref(), Some("max-age=31536000"), "{p}");
+        }
+        let off = serve(None).await;
+        let (_, head, _) = http(off, &get("/livez")).await;
+        assert_eq!(hsts(&head), None);
     }
 
     fn free_port() -> u16 {
@@ -1490,6 +1721,16 @@ mod tests {
     /// A one-member cluster with `[cluster] max_message_mib = 1`: Raft on its own port, or (the
     /// 0.4 layout) on the HTTP port.
     async fn one_member(own_port: bool) -> (Running, tempfile::TempDir) {
+        let (cfg, tmp) = member_config(own_port, true);
+        (
+            start_with(&cfg, &StartOptions::default()).await.unwrap(),
+            tmp,
+        )
+    }
+
+    /// A one-member cluster's config: Raft on its own port, or on the HTTP port (the 0.4
+    /// layout, with `legacy_raft_on_http_port` as `legacy` says).
+    fn member_config(own_port: bool, legacy: bool) -> (Config, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
         let (http, raft) = (free_port(), free_port());
         let raft_url = if own_port {
@@ -1500,7 +1741,7 @@ mod tests {
         let own = if own_port {
             format!("raft_listen = \"127.0.0.1:{raft}\"\ninsecure_raft = true\n")
         } else {
-            String::new()
+            format!("legacy_raft_on_http_port = {legacy}\n")
         };
         let text = format!(
             "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
@@ -1514,10 +1755,239 @@ mod tests {
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().into();
         cfg.resolve().unwrap();
-        (
-            start_with(&cfg, &StartOptions::default()).await.unwrap(),
-            tmp,
+        (cfg, tmp)
+    }
+
+    /// HIGH-1 (0.6.0 review): with enforcement on (the default), an admin's /ui/api reset with
+    /// must_change marks the user, and forward-auth then refuses them with the reason header.
+    #[cfg(all(feature = "web", feature = "gateway"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_must_change_user_is_refused_by_the_gateway() {
+        let (st, head) = must_change_at_the_gateway("").await;
+        assert_eq!(st, 403, "{head}");
+        assert!(
+            head.contains("x-talaan-reason: password-change-required"),
+            "{head}"
+        );
+        assert!(!head.contains("location:"), "{head}");
+    }
+
+    /// The same with `[gateway] change_password_url`: a 303 there.
+    #[cfg(all(feature = "web", feature = "gateway"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_must_change_user_is_sent_to_change_password_url() {
+        let (st, head) = must_change_at_the_gateway(
+            "change_password_url = \"https://id.example.org/ui/change-password\"\n",
         )
+        .await;
+        assert_eq!(st, 303, "{head}");
+        assert!(
+            head.contains("location: https://id.example.org/ui/change-password"),
+            "{head}"
+        );
+    }
+
+    /// A stored hash too costly to check (imported before 0.6.0; here over the caps, t=11): every
+    /// login with it is counted in talaan_password_checks_skipped_total, and the log names the
+    /// account once (rate-limited), so it isn't a silent "wrong password".
+    #[cfg(feature = "metrics")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hash_too_costly_to_check_is_counted_and_logged_once() {
+        use talaan_core::EntryStore;
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let ted = "uid=ted,dc=example,dc=org";
+        {
+            // Planted straight into the store: an import of it is refused since core 0.4.13.
+            let s = RedbStore::open(&data.join("talaan.redb")).unwrap();
+            let e = talaan_core::Entry::new(ted)
+                .with("objectClass", &["inetOrgPerson"])
+                .with("uid", &["ted"])
+                .with("cn", &["Ted"])
+                .with("sn", &["T"])
+                .with(
+                    "userPassword",
+                    &["{ARGON2}$argon2id$v=19$m=19456,t=11,p=1$c2FsdHNhbHRzYWx0c2FsdA$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g"],
+                );
+            s.import(&talaan_core::DirectoryEvent {
+                seq: s.head().unwrap() + 1,
+                at_ms: 1,
+                actor: "cn=admin,dc=example,dc=org".into(),
+                dn: ted.into(),
+                kind: talaan_core::EventKind::Added,
+                entry: Some(e),
+                from: None,
+            })
+            .unwrap();
+        }
+        let http_port = free_port();
+        let text = format!(
+            "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
+             [ldap]\nlisten = \"127.0.0.1:0\"\n[http]\nlisten = \"127.0.0.1:{http_port}\"\n\
+             [modules]\nmetrics = true\n"
+        );
+        let mut cfg: Config = toml::from_str(&text).unwrap();
+        cfg.data_dir = data;
+        cfg.resolve().unwrap();
+        let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
+
+        // The log, captured on this thread: the binds below run here.
+        #[derive(Clone, Default)]
+        struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let w = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || w.clone())
+            .with_ansi(false)
+            .finish();
+        {
+            let _g = tracing::subscriber::set_default(sub);
+            let c = talaan_core::Client::default();
+            assert!(r.directory.bind(&c, ted, "anything").is_err());
+            assert!(r.directory.bind(&c, ted, "anything").is_err());
+        }
+        let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            log.matches("password check skipped for").count(),
+            1,
+            "{log}"
+        );
+        assert!(log.contains("WARN") && log.contains(ted), "{log}");
+
+        let (st, _, body) = http(
+            r.http_addr.expect("http"),
+            "GET /metrics HTTP/1.1\r\nhost: m.test\r\nconnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert!(
+            body.contains(r#"talaan_password_checks_skipped_total{reason="over_budget"} 2"#),
+            "{body}"
+        );
+    }
+
+    /// Starts web + gateway (`gateway_extra` appended to `[gateway]`), resets Ann through /ui/api
+    /// with must_change, and returns /gateway/auth's status and lower-cased head for her.
+    #[cfg(all(feature = "web", feature = "gateway"))]
+    async fn must_change_at_the_gateway(gateway_extra: &str) -> (u16, String) {
+        let tmp = tempfile::tempdir().unwrap();
+        let assets = tmp.path().join("ui");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("index.html"), "<div id=root></div>").unwrap();
+        let http_port = free_port();
+        let text = format!(
+            "suffix = \"dc=example,dc=org\"\nadmin_password = \"long-enough-pass\"\n\
+             [ldap]\nlisten = \"127.0.0.1:0\"\n[http]\nlisten = \"127.0.0.1:{http_port}\"\n\
+             [modules]\nweb = true\ngateway = true\n[web]\nui = \"tailwind\"\nassets_dir = '{a}'\n\
+             [gateway]\ncache_ttl = \"30s\"\n{gateway_extra}",
+            a = assets.display(),
+        );
+        let mut cfg: Config = toml::from_str(&text).unwrap();
+        cfg.data_dir = tmp.path().join("data");
+        cfg.resolve().unwrap();
+        let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
+        let a = r.http_addr.expect("http");
+        let dn = "uid=ann,ou=people,dc=example,dc=org";
+        let admin = talaan_core::Principal::Admin("cn=test".into());
+        let ou = talaan_core::Entry::new("ou=people,dc=example,dc=org")
+            .with("objectClass", &["organizationalUnit"])
+            .with("ou", &["people"]);
+        let _ = r.directory.add(&admin, ou); // may exist already
+        r.directory
+            .add(
+                &admin,
+                talaan_core::Entry::new(dn)
+                    .with("objectClass", &["inetOrgPerson"])
+                    .with("uid", &["ann"])
+                    .with("cn", &["Ann"])
+                    .with("sn", &["A"])
+                    .with("userPassword", &["ann-password-1"]),
+            )
+            .unwrap();
+        // Basic credentials, base64 of "ann:<password>".
+        let gw = async |b: &str| {
+            http(
+                a,
+                &format!(
+                    "GET /gateway/auth HTTP/1.1\r\nhost: app.test\r\nconnection: close\r\n\
+                     authorization: Basic {b}\r\n\r\n"
+                ),
+            )
+            .await
+        };
+        assert_eq!(gw("YW5uOmFubi1wYXNzd29yZC0x").await.0, 200); // ann:ann-password-1
+
+        // The configured admin resets Ann's password through /ui/api, asking for a new one.
+        let post = |path: &str, extra: &str, body: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\nhost: ui.test\r\nconnection: close\r\n\
+                 sec-fetch-site: same-origin\r\ncontent-type: application/json\r\n{extra}\
+                 content-length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let (st, head, body) = http(
+            a,
+            &post(
+                "/ui/api/session",
+                "",
+                r#"{"username":"cn=admin,dc=example,dc=org","password":"long-enough-pass"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(st, 200, "{head}");
+        let cookie = head
+            .lines()
+            .find_map(|l| {
+                l.split_once(':')
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("set-cookie"))
+                    .map(|(_, v)| v.trim().split(';').next().unwrap().to_string())
+            })
+            .unwrap();
+        let csrf = serde_json::from_str::<serde_json::Value>(&body).unwrap()["csrf"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let reset = format!(r#"{{"dn":"{dn}","new":"Ann-reset-pw-1","must_change":true}}"#);
+        let (st, head, body) = http(
+            a,
+            &post(
+                "/ui/api/password/reset",
+                &format!("cookie: {cookie}\r\nx-csrf-token: {csrf}\r\n"),
+                &reset,
+            ),
+        )
+        .await;
+        assert!((200..300).contains(&st), "{head}\n{body}");
+        assert!(r.directory.must_change_password(dn));
+
+        // Forward-auth: never a 200 (talaan-gateway 0.5.1 gave one), and no identity headers.
+        let (st, head, _) = gw("YW5uOkFubi1yZXNldC1wdy0x").await; // ann:Ann-reset-pw-1
+        let head = head.to_ascii_lowercase();
+        assert!(!head.contains("x-talaan-user"), "{head}");
+        (st, head)
+    }
+
+    #[cfg(feature = "raft")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_http_raft_on_the_http_port_needs_the_legacy_flag() {
+        // 0.6.0: the 0.4 layout (no raft_listen, no http.tls_cert) is refused without the flag.
+        let (cfg, _t) = member_config(false, false);
+        let e = start_with(&cfg, &StartOptions::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(e.contains("legacy_raft_on_http_port = true"), "{e}");
     }
 
     /// One HTTP/1.1 exchange (Connection: close): status, raw head, body.
