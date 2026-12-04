@@ -6,15 +6,47 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-05
+
+**Before upgrading:**
+- On a cluster, check each member's Raft certificate (below). A CA certificate, or one without `serverAuth` when
+  `cluster.raft_ca_file` is set, now stops the server from starting.
+- Webhook receivers: move to `x-talaan-signature-256`. `x-talaan-signature` is deprecated; it is still sent,
+  unchanged, in this release.
+
 ### Added
+- **Password Policy bind control** (talaan-ldap 0.5.0). An LDAP client that sends the draft password-policy
+  request control with its bind (SSSD, OpenLDAP's libldap) is told `changeAfterReset` when the user must change
+  their password at next login. SSSD 2.8.2 then makes the user change it (tested end to end in talaan-e2e). Only
+  changeAfterReset is sent: no expiry, lockout or quality warnings. A wrong password gets no control, whatever the
+  account's state.
+- **Webhook deliveries are signed with a timestamp** (talaan-webhook 0.5.0): every delivery carries
+  `x-talaan-timestamp`, and with a secret, `x-talaan-signature-256: t=<unix seconds>,v1=<hex>`, an HMAC-SHA256 over
+  `<t>.` and the raw body. A receiver can refuse old deliveries and dedupe on the CloudEvents `id`.
 - **`[gateway] group_dns_header` picks the form of `X-Talaan-Group-Dns`** (0.7.0):
   `"semicolon"` (the default, one header with the DNs joined by `;`), `"json"` (one header holding a JSON array)
   or `"repeated"` (one header per group). An unknown value refuses the config at start-up.
 
+### Deprecated
+- The `x-talaan-signature` webhook header (HMAC-SHA256 over the body only). Use `x-talaan-signature-256`. It's
+  planned for removal in a later release.
+
 ### Fixed
+- **The must-change-password refusal fails closed** (talaan-core 0.4.21). If a user's own entry couldn't be read
+  from the store, operations that should have been refused until they changed their password went ahead. They're
+  now refused with the store's error. It needs a failing store read for that entry; no way to cause one from
+  outside is known.
 - `talaan compact --before` with a sequence number beyond the last event no longer sets the boundary above events written later. The cutoff is capped at the head + 1, and the command says when it did.
 
 ### Changed
+- **History hides changes only to attributes you can't read** (talaan-core 0.4.20). For anyone but the admin, an
+  entry's history leaves out a change that touched only attributes the access rules hide from them, so its time
+  and author no longer show that a hidden attribute changed. Additions, renames and deletions are always listed.
+- **A Raft append may wait up to 400 ms for a follower** (talaan-raft 0.6.0; it waited 100 ms), so a follower
+  that's briefly busy under load isn't counted as failed. Heartbeats stay at 100 ms, so a dead member is noticed
+  as fast as before.
+- Cluster compaction is planned for 0.8.0, not 0.7.0 (`talaan compact` on a cluster says so).
+- talaan-core 0.4.21, talaan-ldap 0.5.0, talaan-webhook 0.5.0, talaan-raft 0.6.0, talaan-gateway 0.7.0.
 - **The Raft certificate is checked at start** (0.7.0), also on a member that joins later:
   - **Refused, and the whole server doesn't start** (LDAP and HTTP too): a CA certificate (basicConstraints
     CA:TRUE; 0.6.3 only warned), or, when `cluster.raft_ca_file` is set, a certificate without `serverAuth` in its

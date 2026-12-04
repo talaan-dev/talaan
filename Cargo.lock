@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.6.4"
+version = "0.7.0"
 dependencies = [
  "axum",
  "clap",
@@ -2458,9 +2458,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.19"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7bcfbe9dd29d332a04a2dc9e59ff2225a82bf0cdcc0a41323772723927b1fe52"
+checksum = "143111cffd13c32b15c39be867d9746fcb993e5f31e7b85fc408ae5adb860510"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2490,9 +2490,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-ldap"
-version = "0.4.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac13d5844e551ad05f1562872190bde3c4b022fd6a7ce19ecda871877d1975b4"
+checksum = "2b04354e21e9b166e733406ca08e899996d5d947f822346942ca49ffe986c4f7"
 dependencies = [
  "base64 0.23.1",
  "futures",
@@ -2555,9 +2555,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-raft"
-version = "0.5.2"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03371c0049f557cb6cc4ec46a63034cb07c451c601ab50db87e6702fd3f1f608"
+checksum = "7ae8386c94970cb3110144db31d86ec6e5840e3ec1efce2125b11a4561517fdf"
 dependencies = [
  "axum",
  "futures-util",
@@ -2630,9 +2630,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-webhook"
-version = "0.4.0"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e049e88e115d745db637473a3389a6b8cbbc8e501dcf6f2a62b8c5d8bfaaf916"
+checksum = "5f75cff13a041e77d7deae3b981f2417ae5276e2c50f092a88dc0141fd62b15d"
 dependencies = [
  "hex",
  "hmac",
