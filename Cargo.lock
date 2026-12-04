@@ -2409,7 +2409,7 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "axum",
  "clap",
@@ -2555,9 +2555,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-raft"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2c945197f546a9f1d204da9b2d29d639382f70d0524390b27b63e2bd7355826"
+checksum = "03371c0049f557cb6cc4ec46a63034cb07c451c601ab50db87e6702fd3f1f608"
 dependencies = [
  "axum",
  "futures-util",
@@ -2599,9 +2599,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-store-redb"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b3876a765bb9cdfd138e0facc3238fb06719a16450bed8f2a0f8e5c7dcec48b"
+checksum = "0a617e78e0bd8ff1acc0fc7305e6fad3b44844ef093c67bd15e08c6d24e44f58"
 dependencies = [
  "redb",
  "serde",
