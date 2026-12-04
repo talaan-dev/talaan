@@ -14,10 +14,12 @@ All notable changes to this project are documented here. The format follows
   and records it with a marker, so at restart a member finishes an install whose events are all in, forgets one
   with none of them in (the leader sends it again), and otherwise refuses to start and says what to do
   (talaan-raft 0.5.2, talaan-store-redb 0.4.3). A snapshot whose events don't continue the member's log exactly to
-  its head is refused before anything is written. Tested by injecting a stop inside the process at each step; a
-  real process kill during an install hasn't been tested yet.
+  its head is refused before anything is written. Tested by injecting a stop inside the process after the import,
+  a store that refuses the batch, and each restart state built by hand; a real process kill during an install hasn't
+  been tested yet. A member keeps this protection only while it runs 0.6.4 or later: don't downgrade a member that
+  stopped in the middle of an install before it has started once on 0.6.4.
 - `cluster.snapshot_every = 0` is refused at start instead of snapshotting the whole log at every commit
-  (talaan-raft 0.5.2).
+  (talaan-raft 0.5.2). **Before upgrading**, set it to at least 1 or remove it, or the member won't start.
 
 ### Changed
 - talaan-raft 0.5.2, talaan-store-redb 0.4.3.
