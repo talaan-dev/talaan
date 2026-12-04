@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-04
+
+### Changed
+- **A failed login no longer answers faster when the stored hash is cheap, missing or can't be checked.** It runs at
+  least one Argon2id check at the configured cost: for an account with a legacy hash (`{SSHA}`, `{CRYPT}`, PBKDF2,
+  bcrypt), with a hash too costly to check, with no password, or with no account at all, as for one with an ordinary
+  hash. A legacy hash still verifies, and is still replaced at the next successful login (talaan-core 0.4.16).
+- **A lock replicated from another member answers like a wrong password** (LDAP 49 `invalidCredentials`, HTTP 401),
+  also after a restart: the login is still refused, the right password too, until the lock expires, and it counts
+  towards this server's account and address lockouts like any failed login. A lock this server counted itself still
+  answers "busy" (LDAP 51, HTTP 429), as before. Both are counted as `locked` (talaan-core 0.4.16).
+- An account with several `userPassword` values gets a log warning (at most every 10 minutes): each login checks
+  every value, so its logins take longer than other accounts'.
+- talaan-core 0.4.16, talaan-metrics 0.4.5, talaan-store-redb 0.4.1.
+
+### Fixed
+- **Metrics exist from the start, at 0**, for every label set the server is known to use (`talaan_logins_total`,
+  `talaan_throttled_total`, `talaan_password_checks_skipped_total`, webhook, forwarded-write and LDAP-operation
+  counters, talaan-metrics 0.4.5). Up to 0.6.1 a series appeared only with its first event, so an alert built on
+  `rate()` or `increase()` didn't see that first event after a restart, and dashboard panels stayed empty until
+  then. LDAP error results still appear on their first occurrence.
+- **Time travel and the modern UI's time scrubber start at the compaction point after `talaan compact`**, where the
+  history is whole, not at the oldest kept event (talaan-store-redb 0.4.1).
+
 ## [0.6.1] - 2026-12-04
 
 ### Security
