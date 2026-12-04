@@ -474,6 +474,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     let http_addr = {
         use axum::{Router, extract::ConnectInfo, http::StatusCode, routing::get};
         let d = dir.clone();
+        #[allow(unused_mut)] // only the optional modules below add routes
         let mut app = Router::new().route("/livez", get(|| async { "ok" })).route(
             "/readyz",
             get(move || {
@@ -1686,6 +1687,11 @@ mod tests {
         assert_eq!(hsts(&head), None);
     }
 
+    #[cfg(any(
+        feature = "raft",
+        feature = "metrics",
+        all(feature = "web", feature = "gateway")
+    ))]
     fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -1696,6 +1702,7 @@ mod tests {
 
     /// The status line answering a POST of `len` body bytes (spaces: not valid Raft JSON) to
     /// `path`. The server may answer 413 and close before the whole body is sent.
+    #[cfg(feature = "raft")]
     async fn post_status(addr: SocketAddr, path: &str, len: usize) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -1720,6 +1727,7 @@ mod tests {
 
     /// A one-member cluster with `[cluster] max_message_mib = 1`: Raft on its own port, or (the
     /// 0.4 layout) on the HTTP port.
+    #[cfg(feature = "raft")]
     async fn one_member(own_port: bool) -> (Running, tempfile::TempDir) {
         let (cfg, tmp) = member_config(own_port, true);
         (
@@ -1730,6 +1738,7 @@ mod tests {
 
     /// A one-member cluster's config: Raft on its own port, or on the HTTP port (the 0.4
     /// layout, with `legacy_raft_on_http_port` as `legacy` says).
+    #[cfg(feature = "raft")]
     fn member_config(own_port: bool, legacy: bool) -> (Config, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
         let (http, raft) = (free_port(), free_port());
@@ -1991,6 +2000,7 @@ mod tests {
     }
 
     /// One HTTP/1.1 exchange (Connection: close): status, raw head, body.
+    #[cfg(feature = "http")]
     async fn http(addr: SocketAddr, req: &str) -> (u16, String, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
