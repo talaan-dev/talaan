@@ -846,12 +846,13 @@ fn check_raft_security(
                 me.raft_url
             ));
         }
-        // 0.6.3 warns; 0.7.0 refuses to start (a release to fix it without an outage).
+        // 0.6.3 warns, 0.7.0 refuses to start. Peers already reject it in the handshake (rustls-webpki:
+        // CaUsedAsEndEntity); a lone member would run with it.
         if cert_is_ca(cert)? {
             tracing::warn!(
-                "raft TLS cert {} is a CA certificate (basicConstraints CA:TRUE): its private key is \
-                 on every member; use a member certificate. Talaan 0.7.0 refuses to start \
-                 with it",
+                "raft TLS cert {} is a CA certificate (basicConstraints CA:TRUE): the other \
+                 members refuse it, so Raft can't connect, and every member holds the CA's private \
+                 key. Use a member certificate; Talaan 0.7.0 refuses to start with it",
                 cert.display()
             );
         }
