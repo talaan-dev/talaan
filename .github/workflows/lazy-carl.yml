@@ -17,5 +17,5 @@ jobs:
   lazy-carl:
     # Dependabot runs get no Actions secrets, so the review could only fail.
     if: github.actor != 'dependabot[bot]'
-    uses: talaan-dev/lazy-carl/.github/workflows/review.yml@v1
+    uses: talaan-dev/lazy-carl/.github/workflows/review.yml@f3e4fdf9a149ffe320201c90ceb52a05bb64168e # v1
     secrets: inherit

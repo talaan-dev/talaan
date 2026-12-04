@@ -1,8 +1,8 @@
 # syntax=docker/dockerfile:1.7
 # Multi-stage build: compile with Rust, ship on distroless (no shell, non-root).
 # Choose modules at build time: --build-arg FEATURES="ldaps,metrics" (empty = LDAP only).
-ARG RUST_IMAGE=docker.io/library/rust:1.99-slim-trixie
-ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot
+ARG RUST_IMAGE=docker.io/library/rust:1.99-slim-trixie@sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7
+ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
 # BIN=build (default) compiles here. CI uses BIN=prebuilt: it builds each platform's binary natively
 # (no QEMU) and passes them in as bins/<TARGETPLATFORM>/talaan; the compile stage is then skipped.
 ARG BIN=build
