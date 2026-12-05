@@ -758,10 +758,18 @@ pub const MODULES: &[(&str, bool)] = &[
 pub const REPLICA_BUILT: bool = cfg!(feature = "replica");
 
 /// A signing-key file: at most 4 KiB, not writable by its group or readable by other users, and
-/// at least 32 bytes once trimmed. `setting` names the config key in errors; `purpose` says what
-/// the key signs and why a short one is weak.
+/// at least 32 bytes once trimmed. The file is opened once, and its size and mode are read from
+/// that open handle, so the checks and the read see the same file. `setting` names the config key
+/// in errors; `purpose` says what the key signs and why a short one is weak.
 fn read_key_file(p: &Path, setting: &str, purpose: &str) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
+    use std::io::Read;
+    let file = std::fs::File::open(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("reading {}: {e}", p.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{setting} {} is not a regular file", p.display()));
+    }
     if meta.len() > 4096 {
         return Err(format!(
             "{setting} {} is {} bytes: a key is a short random string (4 KiB at most)",
@@ -783,7 +791,18 @@ fn read_key_file(p: &Path, setting: &str, purpose: &str) -> Result<Vec<u8>, Stri
             ));
         }
     }
-    let raw = std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
+    // Read at most one byte past the limit: a file that grew after its size was read is refused.
+    let mut raw = Vec::new();
+    (&file)
+        .take(4097)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("reading {}: {e}", p.display()))?;
+    if raw.len() > 4096 {
+        return Err(format!(
+            "{setting} {} grew past 4 KiB while it was read: a key is a short random string",
+            p.display()
+        ));
+    }
     let key = raw.trim_ascii();
     if key.len() < 32 {
         return Err(format!(
@@ -991,6 +1010,16 @@ impl Config {
                 "it signs paged-results cookies, and a key under 32 bytes can be guessed",
             )?;
             self.ldap.paging_key = Some(PagingKey(key));
+        }
+        // One key for both would let a paged-results cookie act as a session-cookie MAC oracle.
+        if let (Some(paging), Some(session)) = (&self.ldap.paging_key, &self.web.session_secret)
+            && paging.bytes() == session.as_slice()
+        {
+            return Err(
+                "ldap.paging_key_file and web.session_secret_file hold the same key: give each its \
+                 own random key (`openssl rand -base64 48`)"
+                    .into(),
+            );
         }
         if self.http.hsts_preload
             && (!self.http.hsts_include_subdomains || self.http.hsts_max_age < 31_536_000)
@@ -1682,6 +1711,36 @@ mod tests {
         std::fs::write(&f, vec![b'k'; 5000]).unwrap();
         set_mode(&f, 0o600);
         assert!(check(0o600).unwrap_err().contains("4 KiB"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paging_and_session_keys_must_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let paging = dir.path().join("paging.key");
+        let session = dir.path().join("web.key");
+        let same = "k".repeat(40);
+        std::fs::write(&paging, &same).unwrap();
+        std::fs::write(&session, &same).unwrap();
+        set_mode(&paging, 0o600);
+        set_mode(&session, 0o600);
+        let check = || {
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                ..Config::default()
+            };
+            c.ldap.paging_key_file = Some(paging.clone());
+            c.web.session_secret_file = Some(session.clone());
+            c.resolve().map(|_| ())
+        };
+        assert!(check().unwrap_err().contains("hold the same key"));
+        // Different bytes: this check passes.
+        std::fs::write(&session, "j".repeat(40)).unwrap();
+        let e = check();
+        assert!(
+            e.as_ref().err().is_none_or(|m| !m.contains("same key")),
+            "{e:?}"
+        );
     }
 
     #[test]
