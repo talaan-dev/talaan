@@ -445,6 +445,20 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         dir.bootstrap(&all).map_err(|e| format!("bootstrap: {e}"))?;
     }
 
+    // Cluster mode requires the key file (config.rs), so every member signs with the same key.
+    let paging = match &cfg.ldap.paging_key {
+        Some(key) => talaan_ldap::Paging::with_key(key.bytes()),
+        None => {
+            let p = talaan_ldap::Paging::random();
+            let f = p.fingerprint();
+            tracing::info!(
+                key = %format!("{:02x}{:02x}{:02x}{:02x}", f[0], f[1], f[2], f[3]),
+                "LDAP paged results: random key for this process; cookies end at restart \
+                 (set ldap.paging_key_file to keep them)"
+            );
+            p
+        }
+    };
     let opts = talaan_ldap::Options {
         require_tls_for_bind: sec.require_tls_for_bind,
         max_connections: cfg.limits.max_connections,
@@ -452,6 +466,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         #[cfg(feature = "ldaps")]
         starttls: tls.clone(),
         proxy: proxy_trust(cfg, "ldap")?,
+        paging: Arc::new(paging),
     };
     let l = bind(&cfg.ldap.listen).await?;
     let ldap_addr = l.local_addr().map_err(|e| e.to_string())?;
@@ -2094,6 +2109,7 @@ mod tests {
         );
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().into();
+        cfg.ldap.paging_key = Some(crate::config::PagingKey::for_tests());
         cfg.resolve().unwrap();
         (cfg, tmp)
     }
@@ -2234,6 +2250,7 @@ mod tests {
         );
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().join("data");
+        cfg.ldap.paging_key = Some(crate::config::PagingKey::for_tests());
         cfg.resolve().unwrap();
         let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
         let a = r.http_addr.expect("http");
@@ -2381,6 +2398,7 @@ mod tests {
         );
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().join("data");
+        cfg.ldap.paging_key = Some(crate::config::PagingKey::for_tests());
         cfg.resolve().unwrap();
         let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
         let a = r.http_addr.expect("http");

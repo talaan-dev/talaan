@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `[ldap] paging_key_file`: a random key (at least 32 bytes) that signs LDAP paged-results cookies. Required in cluster mode, the same file on every member. On a single server, unset means a random key per process, so paged searches end at restart. The file must not be writable by its group or readable by other users (0400 or 0440), and is at most 4 KiB. The key is not derived from the cluster secret: cookies are readable by every LDAP reader, so a key derived from a shared secret would be checkable offline. The key is never printed.
+
+### Changed
+- LDAP paged results pin the search to one directory snapshot (talaan-ldap). Cookies from earlier versions are refused with unwillingToPerform (53), so a client that was paging when the server was upgraded starts the search again. Across a rolling upgrade, a paged search that moves between old and new members also restarts.
+- Cluster deployments need `paging_key_file` (startup fails without it). The Helm chart provides it.
+- `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: mode 0400 or 0440 (no group write, no access for other users), at most 4 KiB, at least 32 bytes once trimmed. A session key file that is group-writable or world-readable now stops the start.
+- `[web] session_secret_file` and `[ldap] paging_key_file` must hold different keys; startup refuses identical keys. Both files are read through one open handle, so the mode and size checks apply to the bytes that are read.
+- Builds against talaan-ldap from git (commit 23825f7) until talaan-ldap 0.6.0 is released.
+
 ## [0.7.1] - 2026-12-05
 
 ### Security
