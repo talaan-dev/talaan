@@ -32,7 +32,7 @@ fn free_port() -> u16 {
 }
 
 /// The founding member (id 1) in certificate mode, its Raft listener on `port`.
-fn config(dir: &Path, port: u16) -> Config {
+fn config(dir: &Path, port: u16, mode: &str) -> Config {
     let toml = format!(
         r#"
 data_dir = "{dir}"
@@ -52,7 +52,7 @@ raft_listen = "127.0.0.1:{port}"
 raft_tls_cert = "{cert}"
 raft_tls_key = "{key}"
 raft_ca_file = "{ca}"
-auth = "certs"
+auth = "{mode}"
 cluster_id = "{CLUSTER}"
 member_intermediates = ["{PIN}"]
 
@@ -108,7 +108,7 @@ async fn wait_for_leader(raft: &talaan_raft::TalaanRaft) {
 async fn certificate_mode_refuses_plain_http_unnamed_and_revoked_members() {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let run = server::start(&config(dir.path(), port))
+    let run = server::start(&config(dir.path(), port, "certs"))
         .await
         .expect("start");
     let addr = run.raft_addr.expect("raft listener");
@@ -185,9 +185,15 @@ async fn certificate_mode_refuses_plain_http_unnamed_and_revoked_members() {
 /// refused first. The member list does not change.
 #[tokio::test]
 async fn membership_changes_are_refused_on_the_certificate_listener() {
+    for mode in ["certs", "both"] {
+        refuse_membership_changes(mode).await;
+    }
+}
+
+async fn refuse_membership_changes(mode: &str) {
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
-    let run = server::start(&config(dir.path(), port))
+    let run = server::start(&config(dir.path(), port, mode))
         .await
         .expect("start");
     let addr = run.raft_addr.expect("raft listener");
@@ -227,7 +233,7 @@ async fn membership_changes_are_refused_on_the_certificate_listener() {
         .unwrap();
     assert_eq!(add.status(), 403);
     assert!(add.text().await.unwrap().contains("secret"));
-    let put = member
+    let put_plain = member
         .put(url(port, "/raft/members/1"))
         .bearer_auth(SECRET)
         .json(&serde_json::json!({"raft_url": "http://localhost:7946", "ldap_url": "ldap://localhost:3389", "api_url": "http://localhost:8080"}))
@@ -235,10 +241,19 @@ async fn membership_changes_are_refused_on_the_certificate_listener() {
         .await
         .unwrap();
     assert_eq!(
-        put.status(),
+        put_plain.status(),
         422,
         "an http:// address change was not refused"
     );
+    let put = member
+        .put(url(port, "/raft/members/1"))
+        .bearer_auth(SECRET)
+        .json(&serde_json::json!({"raft_url": "https://localhost:7946", "ldap_url": "ldap://localhost:3389", "api_url": "http://localhost:8080"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put.status(), 403);
+    assert!(put.text().await.unwrap().contains("secret"));
     let del = member
         .delete(url(port, "/raft/members/1"))
         .bearer_auth(SECRET)
