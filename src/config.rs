@@ -505,13 +505,31 @@ pub struct LdapConfig {
     pub tls_key: Option<PathBuf>,
     /// CA (PEM) for client certificates: enables SASL EXTERNAL over LDAPS and StartTLS.
     pub client_ca: Option<PathBuf>,
-    /// Key that signs paged-results cookies on a single server, so a paged search survives a
-    /// restart (raw bytes, at least 32). Unset: a random key per process, and cookies end at
-    /// restart. Refused in cluster mode, where the cluster secret derives the key.
+    /// Random key (at least 32 bytes) that signs paged-results cookies. Required in cluster
+    /// mode: the same file on every member, so a cookie works on any of them. On a single server,
+    /// unset means a random key per process, and paged searches end at restart. Not derived from
+    /// the cluster secret: cookies are readable by every LDAP reader. Must not be readable by
+    /// other users (no group write, no world access); at most 4 KiB.
     pub paging_key_file: Option<PathBuf>,
     /// The key read from `paging_key_file` by `resolve`.
     #[serde(skip)]
-    pub paging_key: Option<Vec<u8>>,
+    pub paging_key: Option<PagingKey>,
+}
+
+/// The cookie key. Its `Debug` output hides the bytes.
+#[derive(Clone)]
+pub struct PagingKey(Vec<u8>);
+
+impl PagingKey {
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PagingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PagingKey(<redacted>)")
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -732,6 +750,45 @@ pub const MODULES: &[(&str, bool)] = &[
 /// Compiled-in capabilities that are not `[modules]` switches.
 pub const REPLICA_BUILT: bool = cfg!(feature = "replica");
 
+/// The paged-results key file: at most 4 KiB, not readable or writable by other users, and at
+/// least 32 bytes once trimmed (the same minimum the web session key has).
+fn read_paging_key(p: &Path) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
+    if meta.len() > 4096 {
+        return Err(format!(
+            "ldap.paging_key_file {} is {} bytes: a key is a short random string (4 KiB at most)",
+            p.display(),
+            meta.len()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Group write, and any access for other users, are refused. Group read is allowed (a
+        // Kubernetes secret mounted with fsGroup is group-readable).
+        if meta.permissions().mode() & 0o027 != 0 {
+            return Err(format!(
+                "ldap.paging_key_file {} is writable by its group or readable by other users: \
+                 make it mode 0400 or 0440 (`chmod 0400 {}`)",
+                p.display(),
+                p.display()
+            ));
+        }
+    }
+    let raw = std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
+    let key = raw.trim_ascii();
+    if key.len() < 32 {
+        return Err(format!(
+            "ldap.paging_key_file {} holds {} bytes: it signs paged-results cookies, and a key \
+             under 32 bytes can be guessed. Put at least 32 random characters in it \
+             (`openssl rand -base64 48`)",
+            p.display(),
+            key.len()
+        ));
+    }
+    Ok(key.to_vec())
+}
+
 fn read_secret(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path)
         .map(|s| s.trim_end_matches(['\r', '\n']).to_string())
@@ -927,18 +984,8 @@ impl Config {
             self.web.session_secret = Some(key.to_vec());
         }
         if let Some(p) = &self.ldap.paging_key_file {
-            let raw = std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
-            let key = raw.trim_ascii();
-            if key.len() < 32 {
-                return Err(format!(
-                    "ldap.paging_key_file {} holds {} bytes: it signs paged-results cookies, and a \
-                     key under 32 bytes can be guessed. Put at least 32 random characters in it \
-                     (`openssl rand -base64 48`)",
-                    p.display(),
-                    key.len()
-                ));
-            }
-            self.ldap.paging_key = Some(key.to_vec());
+            let key = read_paging_key(p)?;
+            self.ldap.paging_key = Some(PagingKey(key));
         }
         if self.http.hsts_preload
             && (!self.http.hsts_include_subdomains || self.http.hsts_max_age < 31_536_000)
@@ -1021,11 +1068,11 @@ impl Config {
             };
         }
         if let Some(c) = &mut self.cluster {
-            if self.ldap.paging_key_file.is_some() {
+            if self.ldap.paging_key.is_none() {
                 return Err(
-                    "ldap.paging_key_file is refused in cluster mode: every member derives the \
-                     paged-results key from the cluster secret, so cookies work on all of them. \
-                     Remove it"
+                    "cluster mode needs [ldap] paging_key_file: a file of at least 32 random \
+                     bytes, the same on every member (`openssl rand -base64 48 > paging.key`), \
+                     or paged LDAP searches cannot work across members"
                         .into(),
                 );
             }
@@ -1410,6 +1457,7 @@ mod tests {
                     .map(|n| (n.to_string(), m(n)))
                     .collect(),
             });
+            c.ldap.paging_key = Some(PagingKey(vec![7; 32]));
             c
         };
         if !cfg!(feature = "raft") {
@@ -1482,6 +1530,7 @@ mod tests {
                 ))
                 .unwrap(),
             );
+            cfg.ldap.paging_key = Some(PagingKey(vec![7; 32]));
             let e = cfg.resolve().unwrap_err();
             assert!(e.contains("max_message_mib"), "{bad}: {e}");
         }
@@ -1515,7 +1564,7 @@ mod tests {
     }
 
     #[test]
-    fn ldap_paging_key_file_is_read_and_refused_in_cluster_mode() {
+    fn ldap_paging_key_file_is_checked_and_required_in_cluster_mode() {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("paging.key");
         let base = || Config {
@@ -1524,28 +1573,82 @@ mod tests {
         };
         // Under 32 bytes: refused, as the session key is.
         std::fs::write(&f, "k".repeat(16)).unwrap();
+        set_mode(&f, 0o600);
         let mut c = base();
         c.ldap.paging_key_file = Some(f.clone());
         assert!(c.resolve().unwrap_err().contains("under 32 bytes"));
-        // Trimmed and kept: the key is what the file holds, without the trailing newline.
+        // Trimmed and kept; the Debug output never shows the bytes.
         std::fs::write(&f, format!("{}\n", "k".repeat(32))).unwrap();
+        set_mode(&f, 0o600);
         let mut c = base();
         c.ldap.paging_key_file = Some(f.clone());
         c.resolve().unwrap();
         assert_eq!(
-            c.ldap.paging_key.as_deref(),
-            Some("k".repeat(32).as_bytes())
+            c.ldap.paging_key.as_ref().unwrap().bytes(),
+            "k".repeat(32).as_bytes()
         );
-        // Cluster mode: refused, whatever the file holds (the cluster secret is the key there).
-        let mut c: Config = toml::from_str(&format!(
-            "[ldap]\npaging_key_file = {:?}\n[cluster]\nsecret = \"{}\"\n",
-            f.display().to_string(),
-            "s".repeat(32)
-        ))
-        .unwrap();
+        assert!(!format!("{:?}", c.ldap).contains(&"k".repeat(32)));
+        // Cluster mode without the file: refused, with a clear message.
+        let cluster = |extra: &str| -> Config {
+            toml::from_str(&format!(
+                "{extra}[cluster]\nsecret = \"{}\"\n",
+                "s".repeat(32)
+            ))
+            .unwrap()
+        };
+        let mut c = cluster("");
         c.admin_password = Some("long-enough-pass".into());
         let e = c.resolve().unwrap_err();
-        assert!(e.contains("refused in cluster mode"), "{e}");
+        assert!(
+            e.contains("cluster mode needs [ldap] paging_key_file"),
+            "{e}"
+        );
+        // Cluster mode with the file: that check passes (other checks may still apply).
+        let mut c = cluster(&format!(
+            "[ldap]\npaging_key_file = {:?}\n",
+            f.display().to_string()
+        ));
+        c.admin_password = Some("long-enough-pass".into());
+        if let Err(e) = c.resolve() {
+            assert!(!e.contains("paging_key_file"), "{e}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn set_mode(p: &std::path::Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn set_mode(_: &std::path::Path, _: u32) {}
+
+    #[cfg(unix)]
+    #[test]
+    fn ldap_paging_key_file_permissions_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("paging.key");
+        std::fs::write(&f, "k".repeat(64)).unwrap();
+        let check = |mode: u32| {
+            set_mode(&f, mode);
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                ..Config::default()
+            };
+            c.ldap.paging_key_file = Some(f.clone());
+            c.resolve().map(|_| ())
+        };
+        // Owner-only, and group-read (a fsGroup secret): accepted.
+        assert!(check(0o400).is_ok());
+        assert!(check(0o440).is_ok());
+        assert!(check(0o600).is_ok());
+        // World-readable, group-writable: refused.
+        assert!(check(0o644).unwrap_err().contains("writable by its group"));
+        assert!(check(0o660).is_err());
+        // Too big for a key: refused before it is read.
+        std::fs::write(&f, vec![b'k'; 5000]).unwrap();
+        set_mode(&f, 0o600);
+        assert!(check(0o600).unwrap_err().contains("4 KiB"));
     }
 
     #[test]
@@ -1659,6 +1762,7 @@ mod tests {
                     .map(|n| (n.to_string(), m(n)))
                     .collect(),
             });
+            c.ldap.paging_key = Some(PagingKey(vec![7; 32]));
             c
         };
         let err = |s: S| cfg(s).resolve().unwrap_err();

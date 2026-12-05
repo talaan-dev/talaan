@@ -445,13 +445,10 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         dir.bootstrap(&all).map_err(|e| format!("bootstrap: {e}"))?;
     }
 
-    let paging = match (&cfg.cluster, &cfg.ldap.paging_key) {
-        // Every member derives the same key, so a cookie works on any of them.
-        (Some(c), _) => {
-            talaan_ldap::Paging::from_secret(c.secret.as_deref().unwrap_or_default().as_bytes())
-        }
-        (None, Some(key)) => talaan_ldap::Paging::from_secret(key),
-        (None, None) => {
+    // Cluster mode requires the key file (config.rs), so every member signs with the same key.
+    let paging = match &cfg.ldap.paging_key {
+        Some(key) => talaan_ldap::Paging::with_key(key.bytes()),
+        None => {
             let p = talaan_ldap::Paging::random();
             let f = p.fingerprint();
             tracing::info!(

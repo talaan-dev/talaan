@@ -36,7 +36,7 @@ legacy-hashes = ["talaan-core/legacy-hashes"]
 [dependencies]
 talaan-core = { version = "0.4.21" }
 talaan-store-redb = { version = "0.4.3" }
-talaan-ldap = { git = "https://github.com/talaan-dev/talaan-ldap", rev = "20f6abecfdbe6a604c1c58b33a7356d25549a7ff", default-features = false }
+talaan-ldap = { git = "https://github.com/talaan-dev/talaan-ldap", rev = "620c2cf92f18b42043650a9771094eb43d4dbfbd", default-features = false }
 talaan-api = { version = "0.4.2", optional = true }
 talaan-scim = { version = "0.4.1", optional = true }
 talaan-metrics = { version = "0.4.5", optional = true }

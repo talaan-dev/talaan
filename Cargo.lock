@@ -2491,11 +2491,11 @@ dependencies = [
 [[package]]
 name = "talaan-ldap"
 version = "0.5.0"
-source = "git+https://github.com/talaan-dev/talaan-ldap?rev=20f6abecfdbe6a604c1c58b33a7356d25549a7ff#20f6abecfdbe6a604c1c58b33a7356d25549a7ff"
+source = "git+https://github.com/talaan-dev/talaan-ldap?rev=620c2cf92f18b42043650a9771094eb43d4dbfbd#620c2cf92f18b42043650a9771094eb43d4dbfbd"
 dependencies = [
  "base64 0.23.1",
  "futures",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "hmac",
  "ldap3_proto",
  "sha2 0.11.2",
