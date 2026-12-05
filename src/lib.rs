@@ -3,4 +3,6 @@
 
 pub mod config;
 pub mod ops;
+#[cfg(feature = "raft")]
+pub mod raft_certs;
 pub mod server;

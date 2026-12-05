@@ -6,6 +6,22 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Certificate mode for Raft (`cluster.auth = "both"` or `"certs"`, talaan-raft 0.7.0): the Raft listener
+  accepts TLS only and requires a member certificate chained to a pinned intermediate
+  (`cluster.member_intermediates`, `cluster.cluster_id`). Raft is refused on plain HTTP in this mode, and
+  `/raft/status` reports `mode`, `accepted_member_spki` and `cert_issuer_spki`.
+- Every member polls the others' release every 10 s, for the version gate (minimum release 0.8.0).
+
+### Changed
+- The cluster build depends on talaan-raft at a git revision (91649df) until talaan-raft 0.7.0 is published.
+- The package version is 0.8.0 (the version gate needs it to pass for this build).
+
+### Limits
+- Certificate mode runs as one founding member for now: talaan-raft cannot send a client certificate yet, so
+  members could not reach each other. Joins in this mode are refused at start.
+- The cluster secret is still checked in certificate mode.
+
 ## [0.7.1] - 2026-12-05
 
 ### Security
