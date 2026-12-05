@@ -2409,17 +2409,20 @@ dependencies = [
 
 [[package]]
 name = "talaan"
-version = "0.7.1"
+version = "0.8.0"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "clap",
  "humantime",
  "mimalloc",
  "reqwest",
+ "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "talaan-api",
  "talaan-core",
  "talaan-gateway",
@@ -2441,6 +2444,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "tracing-subscriber",
+ "x509-parser",
 ]
 
 [[package]]
@@ -2556,19 +2560,20 @@ dependencies = [
 [[package]]
 name = "talaan-raft"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ae8386c94970cb3110144db31d86ec6e5840e3ec1efce2125b11a4561517fdf"
+source = "git+https://github.com/talaan-dev/talaan-raft?rev=91649df186c138eb43c4d06fff5ed2e11412a0eb#91649df186c138eb43c4d06fff5ed2e11412a0eb"
 dependencies = [
  "axum",
  "futures-util",
  "openraft",
  "redb",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
  "talaan-core",
  "tokio",
  "tracing",
+ "x509-parser",
 ]
 
 [[package]]

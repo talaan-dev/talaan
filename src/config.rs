@@ -115,6 +115,45 @@ pub struct ClusterConfig {
     /// id -> how to reach that member: the founding members (not needed with `join`).
     #[serde(default)]
     pub members: std::collections::BTreeMap<String, ClusterMember>,
+    /// Which credentials Raft accepts (design 3.3). `secret` (default): the cluster secret. `both`
+    /// and `certs`: certificate mode, where the Raft listener requires a member certificate and
+    /// plain HTTP is refused. Certificate mode still checks the cluster secret: talaan-raft's routes
+    /// always do.
+    #[serde(default)]
+    pub auth: ClusterAuth,
+    /// The cluster's UUID (lowercase), which every member certificate carries in its URI SAN.
+    /// Required in certificate mode.
+    #[serde(default)]
+    pub cluster_id: Option<String>,
+    /// `sha256/<base64>` of each intermediate that signs member certificates (1 or 2). A member
+    /// certificate must chain through one of them. Required in certificate mode.
+    #[serde(default)]
+    pub member_intermediates: Vec<String>,
+}
+
+/// `cluster.auth` (design 3.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterAuth {
+    #[default]
+    Secret,
+    Both,
+    Certs,
+}
+
+impl ClusterAuth {
+    /// The certificate modes: Raft requires a member certificate on TLS.
+    pub fn certs(self) -> bool {
+        self != ClusterAuth::Secret
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClusterAuth::Secret => "secret",
+            ClusterAuth::Both => "both",
+            ClusterAuth::Certs => "certs",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1174,6 +1213,9 @@ impl Config {
                             cluster.raft_listen; while moving, use cluster.raft_on_http_port"
                     .into());
             }
+            if c.auth.certs() {
+                check_cluster_certs(c)?;
+            }
             // Each founding member's raft_url must match how that port speaks: the Raft port is
             // https:// unless insecure_raft; the HTTP port is https:// once http.tls_cert is set
             // (whatever raft_listen says), and serves Raft only without raft_listen or while moving.
@@ -1299,6 +1341,86 @@ fn yes() -> bool {
 }
 
 /// (https?, port) of an http(s) URL; the port defaults to 80/443.
+/// Certificate mode (`cluster.auth` = both or certs, design 3.3): Raft only on `raft_listen`, over
+/// TLS, with member certificates. Every layout that would serve Raft in plain HTTP, or without the
+/// certificate check, is refused here, so plain HTTP cannot carry Raft in this mode.
+fn check_cluster_certs(c: &ClusterConfig) -> Result<(), String> {
+    let mode = c.auth.as_str();
+    let Some(id) = c.cluster_id.as_deref() else {
+        return Err(format!(
+            "cluster.auth = {mode:?} needs cluster.cluster_id (the cluster's UUID, lowercase)"
+        ));
+    };
+    if !is_lower_uuid(id) {
+        return Err(format!("cluster.cluster_id {id:?} is not a lowercase UUID"));
+    }
+    if c.raft_listen.is_none() {
+        return Err(format!(
+            "cluster.auth = {mode:?} serves Raft only on cluster.raft_listen over TLS; \
+             Raft on the HTTP port is plain HTTP, which this mode refuses"
+        ));
+    }
+    if c.insecure_raft {
+        return Err(format!(
+            "cluster.auth = {mode:?} refuses cluster.insecure_raft: Raft must be TLS"
+        ));
+    }
+    if c.raft_on_http_port || c.legacy_raft_on_http_port {
+        return Err(format!(
+            "cluster.auth = {mode:?} refuses raft_on_http_port and legacy_raft_on_http_port: \
+             Raft is only on cluster.raft_listen"
+        ));
+    }
+    if c.raft_ca_file.is_none() {
+        return Err(format!(
+            "cluster.auth = {mode:?} needs cluster.raft_ca_file: the CA that member certificates chain to"
+        ));
+    }
+    if c.member_intermediates.is_empty() || c.member_intermediates.len() > 2 {
+        return Err("cluster.member_intermediates: give 1 or 2 pins (sha256/<base64>)".into());
+    }
+    if let Some(p) = c.member_intermediates.iter().find(|p| !is_spki_pin(p)) {
+        return Err(format!(
+            "cluster.member_intermediates: {p:?} is not a sha256/<base64> pin"
+        ));
+    }
+    for (k, m) in &c.members {
+        if !m.raft_url.starts_with("https://") {
+            return Err(format!(
+                "cluster.members.{k}: raft_url must be https:// in cluster.auth = {mode:?}"
+            ));
+        }
+    }
+    // Members talk to each other with their own client certificate, which talaan-raft cannot send
+    // yet (its outbound clients take no identity). Until it can, a second member would be unreachable.
+    if c.join || c.members.len() > 1 {
+        return Err(format!(
+            "cluster.auth = {mode:?} runs as one founding member for now: talaan-raft cannot send a \
+             client certificate yet, so two members could not reach each other"
+        ));
+    }
+    Ok(())
+}
+
+/// `sha256/` and the base64 of a 32-byte digest (44 characters, one `=` at the end).
+pub fn is_spki_pin(p: &str) -> bool {
+    p.strip_prefix("sha256/").is_some_and(|b| {
+        b.len() == 44
+            && b.ends_with('=')
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=')
+    })
+}
+
+/// A lowercase UUID in the 8-4-4-4-12 form.
+fn is_lower_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_digit() || ('a'..='f').contains(&c),
+        })
+}
+
 pub fn url_scheme_port(u: &str) -> (bool, Option<u16>) {
     let (https, rest) = match u.split_once("://") {
         Some(("https", r)) => (true, r),
@@ -1378,6 +1500,9 @@ mod tests {
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
                     .collect(),
+                auth: ClusterAuth::Secret,
+                cluster_id: None,
+                member_intermediates: Vec::new(),
             });
             c
         };
@@ -1539,6 +1664,113 @@ mod tests {
     }
 
     #[test]
+    fn certificate_mode_refuses_every_plain_http_layout() {
+        if !cfg!(feature = "raft") {
+            return;
+        }
+        // The pin of the test intermediate (testdata/raft-e2e), in the form the config takes.
+        const PIN: &str = "sha256/ti3gJHLbSbpgrEwfxQkad4vfmS1PeVn1Yga+DHPCJgI=";
+        assert!(is_spki_pin(PIN));
+        let base = || {
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                api_token: Some("x".repeat(32)),
+                ..Config::default()
+            };
+            c.http.listen = "0.0.0.0:8080".into();
+            c.ldap.listen = "0.0.0.0:3389".into();
+            c.cluster = Some(ClusterConfig {
+                id: Some(1),
+                secret: Some("s".repeat(32)),
+                secret_file: None,
+                snapshot_every: None,
+                max_message_mib: None,
+                join: false,
+                ordinal_ids: Default::default(),
+                ordinal_ids_file: None,
+                replacement: false,
+                raft_listen: Some("0.0.0.0:7946".into()),
+                raft_tls_cert: Some("/x/raft.pem".into()),
+                raft_tls_key: Some("/x/raft.key".into()),
+                raft_ca_file: Some("/x/ca.pem".into()),
+                insecure_raft: false,
+                forward_writes: true,
+                raft_on_http_port: false,
+                legacy_raft_on_http_port: false,
+                members: [(1, "https://t-1:7946")]
+                    .into_iter()
+                    .map(|(n, u)| {
+                        (
+                            n.to_string(),
+                            ClusterMember {
+                                raft_url: u.into(),
+                                ldap_url: "ldap://t-1:3389".into(),
+                                api_url: "https://t-1:8080".into(),
+                            },
+                        )
+                    })
+                    .collect(),
+                auth: ClusterAuth::Certs,
+                cluster_id: Some("6f1c2f5e-8d7a-4c3b-9a21-0e5d7b8c9a10".into()),
+                member_intermediates: vec![PIN.into()],
+            });
+            c
+        };
+        base()
+            .resolve()
+            .expect("the certificate layout is accepted");
+        let refuse = |edit: fn(&mut ClusterConfig), want: &str| {
+            let mut c = base();
+            edit(c.cluster.as_mut().unwrap());
+            let e = c.resolve().unwrap_err();
+            assert!(e.contains(want), "expected {want:?}: {e}");
+        };
+        refuse(
+            |c| {
+                c.raft_listen = None;
+                c.raft_tls_cert = None;
+                c.raft_tls_key = None;
+            },
+            "serves Raft only on cluster.raft_listen",
+        );
+        refuse(|c| c.insecure_raft = true, "insecure_raft");
+        refuse(|c| c.raft_on_http_port = true, "refuses raft_on_http_port");
+        refuse(
+            |c| c.legacy_raft_on_http_port = true,
+            "legacy_raft_on_http_port",
+        );
+        refuse(|c| c.raft_ca_file = None, "raft_ca_file");
+        refuse(|c| c.cluster_id = None, "cluster_id");
+        refuse(
+            |c| c.cluster_id = Some("6F1C2F5E-8D7A-4C3B-9A21-0E5D7B8C9A10".into()),
+            "lowercase UUID",
+        );
+        refuse(|c| c.member_intermediates.clear(), "member_intermediates");
+        refuse(
+            |c| c.member_intermediates = vec!["sha256/short".into()],
+            "not a sha256",
+        );
+        refuse(
+            |c| c.members.get_mut("1").unwrap().raft_url = "http://t-1:7946".into(),
+            "must be https",
+        );
+        refuse(|c| c.join = true, "one founding member");
+        refuse(
+            |c| {
+                c.members.insert(
+                    "2".into(),
+                    ClusterMember {
+                        raft_url: "https://t-2:7946".into(),
+                        ldap_url: "ldap://t-2:3389".into(),
+                        api_url: "https://t-2:8080".into(),
+                    },
+                );
+            },
+            "one founding member",
+        );
+    }
+
+    #[test]
     fn raft_listen_tls_and_https_in_a_cluster() {
         if !cfg!(feature = "raft") {
             return;
@@ -1593,6 +1825,9 @@ mod tests {
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
                     .collect(),
+                auth: ClusterAuth::Secret,
+                cluster_id: None,
+                member_intermediates: Vec::new(),
             });
             c
         };

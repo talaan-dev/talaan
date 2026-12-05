@@ -1,11 +1,18 @@
 //! Composition root: open the store, attach the enabled modules, start the listeners.
 
 use crate::config::Config;
+#[cfg(feature = "raft")]
+use crate::raft_certs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use talaan_core::{BindPolicy, Directory, EntryStore, EventSink, NoObserver, Observer};
 use talaan_store_redb::{DEFAULT_INDEXED, RedbStore};
 use tokio::net::TcpListener;
+
+/// The first talaan release that carries talaan-raft 0.7.0 (certificates): the version gate's minimum
+/// (design 2.11, Kyle Q1). A member on an older release counts as old for Revokes and joins.
+#[cfg(feature = "raft")]
+const RAFT_MIN_RELEASE: &str = "0.8.0";
 
 pub struct Running {
     pub ldap_addr: SocketAddr,
@@ -14,6 +21,9 @@ pub struct Running {
     /// `[cluster] raft_listen`, when set.
     pub raft_addr: Option<SocketAddr>,
     pub directory: Arc<Directory>,
+    /// This member's Raft cluster (tests revoke through it), when clustered.
+    #[cfg(feature = "raft")]
+    pub cluster: Option<Arc<talaan_raft::Cluster>>,
 }
 
 async fn bind(addr: &str) -> Result<TcpListener, String> {
@@ -102,7 +112,8 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 ));
             }
             let id = c.id.expect("checked by Config::read");
-            let mut cl = talaan_raft::Cluster::new(id);
+            let mut cl = talaan_raft::Cluster::new(id)
+                .with_release(env!("CARGO_PKG_VERSION"), RAFT_MIN_RELEASE);
             if let Some(n) = c.snapshot_every {
                 cl = cl.with_snapshot_every(n);
             }
@@ -543,16 +554,12 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             app = app.merge(talaan_gateway::router(dir.clone(), c, gw));
         }
         #[cfg(feature = "raft")]
-        if let (Some(r), Some((_, _, secret)), Some(c)) = (&raft, &cluster, &cfg.cluster) {
-            // On the HTTP port unless Raft has its own (or while moving there).
-            if c.raft_listen.is_none() || c.raft_on_http_port {
-                app = app
-                    .merge(talaan_raft::http::router_with_body_limit(
-                        r.clone(),
-                        secret.clone(),
-                        c.max_message_bytes(),
-                    ))
-                    .merge(talaan_raft::forward::router(dir.clone(), secret.clone()));
+        if let (Some(r), Some((cl, _, secret)), Some(c)) = (&raft, &cluster, &cfg.cluster) {
+            // On the HTTP port unless Raft has its own (or while moving there). Never in certificate
+            // mode: the config refuses the layouts that would put Raft on plain HTTP.
+            if !c.auth.certs() && (c.raft_listen.is_none() || c.raft_on_http_port) {
+                let routes = raft_routes(cfg, r, cl, secret, dir.clone(), c);
+                app = app.merge(routes);
             }
         }
         #[cfg(feature = "web")]
@@ -697,29 +704,40 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     // the process (tests use a free port per server).
     #[cfg(feature = "raft")]
     let raft_addr = match (&raft, &cluster, &cfg.cluster) {
-        (Some(r), Some((_, _, secret)), Some(c)) if c.raft_listen.is_some() => {
+        (Some(r), Some((cl, _, secret)), Some(c)) if c.raft_listen.is_some() => {
             let l = c.raft_listen.as_deref().unwrap_or_default();
             let listener = bind(l).await?;
             let addr = listener.local_addr().map_err(|e| e.to_string())?;
-            let app = talaan_raft::http::router_with_body_limit(
-                r.clone(),
-                secret.clone(),
-                c.max_message_bytes(),
-            )
-            .merge(talaan_raft::forward::router(dir.clone(), secret.clone()));
-            match raft_cert(cfg, c) {
-                #[cfg(feature = "ldaps")]
-                Some((cert, key)) => {
-                    let acc = talaan_ldap::tls_acceptor(cert, key, None)?;
-                    // Members only: a small cap on handshakes in flight.
-                    let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
-                    spawn_http(TlsListener::new(listener, acc, limit), app);
+            let app = raft_routes(cfg, r, cl, secret, dir.clone(), c);
+            if c.auth.certs() {
+                // Certificate mode: TLS that requires a member certificate. The config guarantees
+                // the certificate, the key and the CA are set and that Raft is not on plain HTTP.
+                let (cert, key) =
+                    raft_cert(cfg, c).ok_or("certificate mode needs a Raft certificate")?;
+                let ca = c
+                    .raft_ca_file
+                    .as_deref()
+                    .ok_or("certificate mode needs cluster.raft_ca_file")?;
+                let cluster_id = c.cluster_id.clone().unwrap_or_default();
+                let acc = raft_certs::acceptor(cert, key, ca, &c.member_intermediates)?;
+                let l = raft_certs::RaftListener::new(listener, acc, cluster_id, 64)
+                    .map_err(|e| e.to_string())?;
+                raft_certs::serve(app, l);
+            } else {
+                match raft_cert(cfg, c) {
+                    #[cfg(feature = "ldaps")]
+                    Some((cert, key)) => {
+                        let acc = talaan_ldap::tls_acceptor(cert, key, None)?;
+                        // Members only: a small cap on handshakes in flight.
+                        let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(64));
+                        spawn_http(TlsListener::new(listener, acc, limit), app);
+                    }
+                    #[cfg(not(feature = "ldaps"))]
+                    Some(_) => {
+                        return Err("Raft over TLS needs a build with the `ldaps` feature".into());
+                    }
+                    None => spawn_http(listener, app),
                 }
-                #[cfg(not(feature = "ldaps"))]
-                Some(_) => {
-                    return Err("Raft over TLS needs a build with the `ldaps` feature".into());
-                }
-                None => spawn_http(listener, app),
             }
             tracing::info!(
                 raft_addr = %addr,
@@ -735,11 +753,14 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     let raft_addr = None;
 
     #[cfg(feature = "raft")]
+    let cluster_handle = cluster.as_ref().map(|(cl, _, _)| cl.clone());
+    #[cfg(feature = "raft")]
     if let (Some((cl, id, _)), Some(raft), Some(c)) = (cluster, raft, &cfg.cluster) {
         let members = cluster_members(c);
         let mut all = vec![cfg.suffix.clone()];
         all.extend(cfg.additional_suffixes.iter().cloned());
         // A member that lost its data never forms a second cluster (see `founder` above).
+        raft_certs::spawn_release_poll(raft.clone(), cl.access(), raft_ca.as_deref())?;
         tokio::spawn(run_cluster(
             cl,
             raft,
@@ -763,7 +784,39 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         http_addr,
         raft_addr,
         directory: dir,
+        #[cfg(feature = "raft")]
+        cluster: cluster_handle,
     })
+}
+
+/// The Raft routes of this member: the library's, with the certificate-mode fields on `/raft/status`.
+/// Secret-checked on every route; a request with a certificate identity is also checked for revocation.
+#[cfg(feature = "raft")]
+fn raft_routes(
+    cfg: &Config,
+    r: &talaan_raft::TalaanRaft,
+    cl: &talaan_raft::Cluster,
+    secret: &str,
+    dir: Arc<talaan_core::Directory>,
+    c: &crate::config::ClusterConfig,
+) -> axum::Router {
+    let routes = talaan_raft::http::router_with_body_limit(
+        r.clone(),
+        secret.to_string(),
+        c.max_message_bytes(),
+        cl.access(),
+    )
+    .merge(talaan_raft::forward::router(
+        dir,
+        secret.to_string(),
+        cl.access(),
+    ));
+    let fields = raft_certs::StatusFields {
+        mode: c.auth.as_str(),
+        accepted_member_spki: c.member_intermediates.clone(),
+        cert_issuer_spki: raft_cert(cfg, c).and_then(|(cert, _)| raft_certs::cert_issuer_pin(cert)),
+    };
+    raft_certs::status_layer(routes, fields)
 }
 
 /// The certificate `raft_listen` serves: its own, else the HTTPS one; None with insecure_raft.

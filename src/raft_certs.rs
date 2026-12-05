@@ -1,0 +1,338 @@
+//! Certificate mode for Raft (`cluster.auth` = both or certs; design 2.4, 2.9, 3.1, 3.3, 4.4).
+//!
+//! The Raft listener accepts TLS only, and requires a member certificate chained to a pinned
+//! intermediate. Each connection's identity (from `talaan_raft::tls::peer_identity`) becomes a request
+//! extension, which the talaan-raft routers check for revocation and expiry before any handler runs.
+//! Plain HTTP never reaches these routes: the config refuses every layout that would serve them so.
+
+use axum::extract::connect_info::Connected;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::serve::{IncomingStream, Listener};
+use base64::Engine;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime, pem::PemObject};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName, RootCertStore, SignatureScheme};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+use talaan_raft::tls::{PeerIdentity, peer_identity};
+use tokio::net::{TcpListener, TcpStream};
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+type ServerStream = tokio_rustls::server::TlsStream<TcpStream>;
+
+/// Where a request on the Raft listener came from, and the member its client certificate names.
+/// `identity` is an error when the certificate names no member; such a request is refused.
+#[derive(Clone, Debug)]
+pub struct RaftPeer {
+    pub addr: SocketAddr,
+    pub identity: Result<PeerIdentity, String>,
+}
+
+impl<'a> Connected<IncomingStream<'a, RaftListener>> for RaftPeer {
+    fn connect_info(s: IncomingStream<'a, RaftListener>) -> Self {
+        s.remote_addr().clone()
+    }
+}
+
+/// TLS on the Raft port: handshakes run in their own tasks (10 s limit, at most `cap` in flight), and
+/// each completed connection carries the identity of its client certificate.
+pub struct RaftListener {
+    local: SocketAddr,
+    rx: tokio::sync::mpsc::Receiver<(ServerStream, RaftPeer)>,
+}
+
+impl RaftListener {
+    pub fn new(
+        inner: TcpListener,
+        acc: tokio_rustls::TlsAcceptor,
+        cluster_id: String,
+        cap: usize,
+    ) -> std::io::Result<Self> {
+        let local = inner.local_addr()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let limit = Arc::new(tokio::sync::Semaphore::new(cap));
+        tokio::spawn(async move {
+            loop {
+                let (io, addr) = match inner.accept().await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "raft accept failed");
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
+                // Over the cap: drop the connection rather than queue unbounded handshakes.
+                let Ok(permit) = limit.clone().try_acquire_owned() else {
+                    tracing::debug!(%addr, "too many raft handshakes; connection dropped");
+                    continue;
+                };
+                let (tx, acc, id) = (tx.clone(), acc.clone(), cluster_id.clone());
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    match tokio::time::timeout(Duration::from_secs(10), acc.accept(io)).await {
+                        Ok(Ok(s)) => {
+                            let identity = s
+                                .get_ref()
+                                .1
+                                .peer_certificates()
+                                .and_then(|c| c.first())
+                                .ok_or_else(|| "no client certificate".to_string())
+                                .and_then(|leaf| peer_identity(&id, leaf));
+                            let _ = tx.send((s, RaftPeer { addr, identity })).await;
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!(%addr, error = %e, "raft TLS handshake failed")
+                        }
+                        Err(_) => tracing::debug!(%addr, "raft TLS handshake timed out"),
+                    }
+                });
+            }
+        });
+        Ok(Self { local, rx })
+    }
+}
+
+impl Listener for RaftListener {
+    type Io = ServerStream;
+    type Addr = RaftPeer;
+
+    async fn accept(&mut self) -> (ServerStream, RaftPeer) {
+        match self.rx.recv().await {
+            Some(c) => c,
+            // The accept task only stops with the runtime.
+            None => std::future::pending().await,
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<RaftPeer> {
+        Ok(RaftPeer {
+            addr: self.local,
+            identity: Err("the listener itself has no client".into()),
+        })
+    }
+}
+
+/// Serve `app` (the Raft routes) on `l` in the background. Every request gets its connection's
+/// [`PeerIdentity`]; a connection whose certificate names no member gets 403 before any route.
+pub fn serve(app: axum::Router, l: RaftListener) {
+    let app = app.layer(axum::middleware::from_fn(attach_identity));
+    tokio::spawn(async move {
+        let make = app.into_make_service_with_connect_info::<RaftPeer>();
+        if let Err(e) = axum::serve(l, make).await {
+            tracing::error!(error = %e, "raft server stopped");
+        }
+    });
+}
+
+async fn attach_identity(
+    ConnectInfo(peer): ConnectInfo<RaftPeer>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    match peer.identity {
+        Ok(id) => {
+            req.extensions_mut().insert(id);
+            next.run(req).await
+        }
+        Err(why) => {
+            tracing::debug!(addr = %peer.addr, %why, "raft request refused: no member certificate");
+            (
+                StatusCode::FORBIDDEN,
+                "client certificate does not name a cluster member",
+            )
+                .into_response()
+        }
+    }
+}
+
+/// The client verifier for member certificates: rustls checks the chain to the CA, then the
+/// intermediate that signed the certificate must be one of the pinned member intermediates.
+#[derive(Debug)]
+struct MemberPins {
+    inner: Arc<dyn ClientCertVerifier>,
+    pins: Vec<String>,
+}
+
+impl ClientCertVerifier for MemberPins {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        let ok = self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)?;
+        match issuer_pin(end_entity, intermediates.iter().map(|c| c.as_ref())) {
+            Some(p) if self.pins.contains(&p) => Ok(ok),
+            _ => Err(rustls::Error::General(
+                "client certificate is not signed by a pinned member intermediate".into(),
+            )),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// The TLS acceptor for the Raft listener in certificate mode: this member's certificate chain, and
+/// clients that must present a member certificate from `ca` and a pinned intermediate.
+pub fn acceptor(
+    cert: &Path,
+    key: &Path,
+    ca: &Path,
+    pins: &[String],
+) -> Result<tokio_rustls::TlsAcceptor, String> {
+    let chain = read_certs(cert)?;
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{}: {e}", key.display()))?;
+    let mut roots = RootCertStore::empty();
+    for c in read_certs(ca)? {
+        roots.add(c).map_err(|e| format!("{}: {e}", ca.display()))?;
+    }
+    let inner = WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .map_err(|e| format!("raft client certificates: {e}"))?;
+    let verifier = Arc::new(MemberPins {
+        inner,
+        pins: pins.to_vec(),
+    });
+    let cfg = talaan_raft::tls::server_config(chain, key, verifier)
+        .map_err(|e| format!("raft TLS: {e}"))?;
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
+}
+
+/// How often a member asks the others for their release (design 2.11). Shorter than the age after
+/// which a reading counts as unknown, so the gate never judges a stale one.
+const RELEASE_POLL: Duration = Duration::from_secs(10);
+const _: () = assert!(RELEASE_POLL.as_secs() < talaan_raft::RELEASE_MAX_AGE.as_secs());
+
+/// Ask the other members for their release every [`RELEASE_POLL`], in the background (design 2.11).
+/// `ca` verifies their `https://` addresses (the cluster CA, when set).
+pub fn spawn_release_poll(
+    raft: talaan_raft::TalaanRaft,
+    access: Arc<talaan_raft::Access>,
+    ca: Option<&[u8]>,
+) -> Result<(), String> {
+    let client = talaan_raft::release_client(ca)?;
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(RELEASE_POLL);
+        loop {
+            tick.tick().await;
+            talaan_raft::poll_releases(&raft, &access, &client).await;
+        }
+    });
+    Ok(())
+}
+
+/// The `/raft/status` fields for the certificate mode (design 2.9, 4.4).
+#[derive(Clone, Debug)]
+pub struct StatusFields {
+    /// `secret`, `both` or `certs`.
+    pub mode: &'static str,
+    /// The pinned member intermediates this member accepts.
+    pub accepted_member_spki: Vec<String>,
+    /// The pin of the intermediate that signed this member's own Raft certificate, when its file
+    /// carries that intermediate.
+    pub cert_issuer_spki: Option<String>,
+}
+
+/// Adds [`StatusFields`] to the `GET /raft/status` answer of `routes`. Other routes pass unchanged.
+pub fn status_layer(routes: axum::Router, fields: StatusFields) -> axum::Router {
+    routes.layer(axum::middleware::from_fn_with_state(
+        Arc::new(fields),
+        status_fields,
+    ))
+}
+
+async fn status_fields(State(f): State<Arc<StatusFields>>, req: Request, next: Next) -> Response {
+    let is_status = req.uri().path() == "/raft/status";
+    let resp = next.run(req).await;
+    if !is_status || !resp.status().is_success() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if let Some(o) = v.as_object_mut() {
+        o.insert("mode".into(), f.mode.into());
+        o.insert(
+            "accepted_member_spki".into(),
+            serde_json::json!(f.accepted_member_spki),
+        );
+        o.insert(
+            "cert_issuer_spki".into(),
+            serde_json::json!(f.cert_issuer_spki),
+        );
+    }
+    parts.headers.remove(header::CONTENT_LENGTH);
+    Response::from_parts(parts, axum::body::Body::from(v.to_string()))
+}
+
+/// The pin of the intermediate that signed this member's Raft certificate, when the file holds it.
+pub fn cert_issuer_pin(cert: &Path) -> Option<String> {
+    let chain = read_certs(cert).ok()?;
+    let (leaf, rest) = chain.split_first()?;
+    issuer_pin(leaf, rest.iter().map(|c| c.as_ref()))
+}
+
+/// `sha256/<base64>` of the SubjectPublicKeyInfo of the certificate among `candidates` that issued
+/// `leaf` (its subject is the leaf's issuer).
+fn issuer_pin<'a>(leaf: &[u8], candidates: impl IntoIterator<Item = &'a [u8]>) -> Option<String> {
+    let (_, leaf) = X509Certificate::from_der(leaf).ok()?;
+    candidates.into_iter().find_map(|c| {
+        let (_, issuer) = X509Certificate::from_der(c).ok()?;
+        (issuer.subject().as_raw() == leaf.issuer().as_raw()).then(|| {
+            let digest = Sha256::digest(issuer.public_key().raw);
+            format!(
+                "sha256/{}",
+                base64::engine::general_purpose::STANDARD.encode(digest)
+            )
+        })
+    })
+}
+
+fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certs = CertificateDer::pem_file_iter(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if certs.is_empty() {
+        return Err(format!("{}: no certificate in it", path.display()));
+    }
+    Ok(certs)
+}
