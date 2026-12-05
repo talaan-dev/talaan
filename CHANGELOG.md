@@ -6,6 +6,15 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Cluster start-up check: a Raft certificate without `serverAuth` now stops the start even when it is also
+  expired or not valid yet (the time error used to hide it, so it was only logged).
+
+### Tests
+
+- The Raft certificate check is tested on a chain through an intermediate CA.
+
 ## [0.7.0] - 2026-12-05
 
 **Before upgrading:**

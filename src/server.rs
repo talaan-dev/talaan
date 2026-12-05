@@ -1005,17 +1005,44 @@ fn raft_cert_verifies(
         .ok_or_else(|| stop(format!("{}: no certificate in it", cert.display())))?;
     let ee = webpki::EndEntityCert::try_from(ee)
         .map_err(|e| stop(format!("{}: {e}", cert.display())))?;
-    let Err(e) = ee.verify_for_usage(
-        webpki::ALL_VERIFICATION_ALGS,
-        &anchors,
-        &chain[1..],
-        now,
-        webpki::KeyUsage::server_auth(),
-        None,
-        None,
-    ) else {
+    let verify = |at| {
+        ee.verify_for_usage(
+            webpki::ALL_VERIFICATION_ALGS,
+            &anchors,
+            &chain[1..],
+            at,
+            webpki::KeyUsage::server_auth(),
+            None,
+            None,
+        )
+        .map(|_| ())
+    };
+    let Err(mut e) = verify(now) else {
         return Ok(());
     };
+    // webpki reports a time error before it reads the extendedKeyUsage, so an expired (or not
+    // yet valid) certificate without serverAuth would be logged, not refused: look again at the
+    // reported validity bound (a few times, for issuers out of their own validity too).
+    let mut probe = e.clone();
+    for _ in 0..4 {
+        let at = match probe {
+            webpki::Error::CertExpired { not_after, .. } => not_after,
+            webpki::Error::CertNotValidYet { not_before, .. } => not_before,
+            _ => break,
+        };
+        match verify(at) {
+            #[allow(deprecated)]
+            Err(
+                eku @ (webpki::Error::RequiredEkuNotFound
+                | webpki::Error::RequiredEkuNotFoundContext(_)),
+            ) => {
+                e = eku;
+                break;
+            }
+            Err(other) => probe = other,
+            Ok(()) => break,
+        }
+    }
     // A certificate without serverAuth is wrong whatever the time or the peers' bundles: stop.
     // The rest can be passing (a clock behind, a CA bundle mid-rotation): say so and start.
     let (stop, why) = match e {
@@ -1030,7 +1057,8 @@ fn raft_cert_verifies(
         #[allow(deprecated)]
         webpki::Error::RequiredEkuNotFound | webpki::Error::RequiredEkuNotFoundContext(_) => (
             true,
-            "its extendedKeyUsage doesn't include serverAuth".into(),
+            "its extendedKeyUsage (or an intermediate's in its chain) doesn't include serverAuth"
+                .into(),
         ),
         e => (false, format!("{e}")),
     };
@@ -1528,6 +1556,24 @@ mod raft_cert_tests {
         assert!(p.msg.contains("has expired") && !p.stop, "{p:?}");
         let p = err("raft-chain-leaf.pem", at(1_000_000_000));
         assert!(p.msg.contains("isn't valid yet") && !p.stop, "{p:?}");
+        // Out of its validity and without serverAuth: still refused (the time doesn't hide it).
+        for when in [at(7_000_000_000), at(1_000_000_000)] {
+            let p = err("raft-chain-client-only.pem", when);
+            assert!(p.msg.contains("serverAuth") && p.stop, "{p:?}");
+        }
+        // A chain through an intermediate (raft-int-*.pem: root, intermediate with pathlen 0,
+        // and a leaf; no keys): verifies when the certificate file carries the intermediate
+        // after the leaf, and is logged (not refused) as an unknown issuer without it.
+        let root = td("raft-int-root.pem");
+        assert!(raft_cert_verifies(&td("raft-int-chain.pem"), &root, now).is_ok());
+        let p = raft_cert_verifies(&td("raft-int-leaf-only.pem"), &root, now).unwrap_err();
+        assert!(
+            p.msg.contains("intermediate is missing") && !p.stop,
+            "{p:?}"
+        );
+        let p =
+            raft_cert_verifies(&td("raft-int-chain.pem"), &root, at(7_000_000_000)).unwrap_err();
+        assert!(p.msg.contains("has expired") && !p.stop, "{p:?}");
         assert!(
             err("raft-chain-ca.pem", now).msg.contains("doesn't verify"),
             "a CA"
