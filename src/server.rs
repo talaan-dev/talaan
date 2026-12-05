@@ -2109,6 +2109,7 @@ mod tests {
         );
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().into();
+        cfg.ldap.paging_key = Some(crate::config::PagingKey::for_tests());
         cfg.resolve().unwrap();
         (cfg, tmp)
     }
@@ -2249,6 +2250,7 @@ mod tests {
         );
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().join("data");
+        cfg.ldap.paging_key = Some(crate::config::PagingKey::for_tests());
         cfg.resolve().unwrap();
         let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
         let a = r.http_addr.expect("http");
@@ -2396,6 +2398,7 @@ mod tests {
         );
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().join("data");
+        cfg.ldap.paging_key = Some(crate::config::PagingKey::for_tests());
         cfg.resolve().unwrap();
         let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
         let a = r.http_addr.expect("http");

@@ -524,6 +524,12 @@ impl PagingKey {
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// A fixed key for tests that build a cluster config.
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        PagingKey(vec![7; 32])
+    }
 }
 
 impl std::fmt::Debug for PagingKey {
