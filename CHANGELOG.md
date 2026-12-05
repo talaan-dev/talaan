@@ -21,6 +21,10 @@ All notable changes to this project are documented here. The format follows
 - Certificate mode runs as one founding member for now: talaan-raft cannot send a client certificate yet, so
   members could not reach each other. Joins in this mode are refused at start.
 - The cluster secret is still checked in certificate mode.
+- Membership changes (add, remove, set addresses) are refused in certificate mode: operator certificates
+  that would authorise them are not in this build. Use `cluster.auth = "secret"` for membership changes.
+- `cluster.auth = "both"` currently behaves exactly like `"certs"`.
+- A joining or re-addressed member's `raft_url` must be `https://` in certificate mode.
 
 ## [0.7.1] - 2026-12-05
 

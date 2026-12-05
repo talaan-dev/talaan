@@ -137,6 +137,8 @@ pub struct ClusterConfig {
 pub enum ClusterAuth {
     #[default]
     Secret,
+    /// Currently behaves exactly like `Certs`: the same TLS listener and member-certificate checks.
+    /// It does not yet accept bearer-only members beside certificate members.
     Both,
     Certs,
 }
