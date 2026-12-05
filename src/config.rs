@@ -505,6 +505,13 @@ pub struct LdapConfig {
     pub tls_key: Option<PathBuf>,
     /// CA (PEM) for client certificates: enables SASL EXTERNAL over LDAPS and StartTLS.
     pub client_ca: Option<PathBuf>,
+    /// Key that signs paged-results cookies on a single server, so a paged search survives a
+    /// restart (raw bytes, at least 32). Unset: a random key per process, and cookies end at
+    /// restart. Refused in cluster mode, where the cluster secret derives the key.
+    pub paging_key_file: Option<PathBuf>,
+    /// The key read from `paging_key_file` by `resolve`.
+    #[serde(skip)]
+    pub paging_key: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -675,6 +682,8 @@ impl Default for LdapConfig {
             tls_cert: None,
             tls_key: None,
             client_ca: None,
+            paging_key_file: None,
+            paging_key: None,
         }
     }
 }
@@ -917,6 +926,20 @@ impl Config {
             }
             self.web.session_secret = Some(key.to_vec());
         }
+        if let Some(p) = &self.ldap.paging_key_file {
+            let raw = std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
+            let key = raw.trim_ascii();
+            if key.len() < 32 {
+                return Err(format!(
+                    "ldap.paging_key_file {} holds {} bytes: it signs paged-results cookies, and a \
+                     key under 32 bytes can be guessed. Put at least 32 random characters in it \
+                     (`openssl rand -base64 48`)",
+                    p.display(),
+                    key.len()
+                ));
+            }
+            self.ldap.paging_key = Some(key.to_vec());
+        }
         if self.http.hsts_preload
             && (!self.http.hsts_include_subdomains || self.http.hsts_max_age < 31_536_000)
         {
@@ -998,6 +1021,14 @@ impl Config {
             };
         }
         if let Some(c) = &mut self.cluster {
+            if self.ldap.paging_key_file.is_some() {
+                return Err(
+                    "ldap.paging_key_file is refused in cluster mode: every member derives the \
+                     paged-results key from the cluster secret, so cookies work on all of them. \
+                     Remove it"
+                        .into(),
+                );
+            }
             if !cfg!(feature = "raft") {
                 return Err("[cluster] needs a build with the `raft` feature".into());
             }
@@ -1481,6 +1512,40 @@ mod tests {
         // Raw random bytes (not UTF-8), as `head -c 48 /dev/urandom` writes, are a valid key.
         let raw: Vec<u8> = (0..48u8).map(|i| i.wrapping_mul(37) | 0x80).collect();
         assert_eq!(with(&raw).unwrap(), raw);
+    }
+
+    #[test]
+    fn ldap_paging_key_file_is_read_and_refused_in_cluster_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("paging.key");
+        let base = || Config {
+            admin_password: Some("long-enough-pass".into()),
+            ..Config::default()
+        };
+        // Under 32 bytes: refused, as the session key is.
+        std::fs::write(&f, "k".repeat(16)).unwrap();
+        let mut c = base();
+        c.ldap.paging_key_file = Some(f.clone());
+        assert!(c.resolve().unwrap_err().contains("under 32 bytes"));
+        // Trimmed and kept: the key is what the file holds, without the trailing newline.
+        std::fs::write(&f, format!("{}\n", "k".repeat(32))).unwrap();
+        let mut c = base();
+        c.ldap.paging_key_file = Some(f.clone());
+        c.resolve().unwrap();
+        assert_eq!(
+            c.ldap.paging_key.as_deref(),
+            Some("k".repeat(32).as_bytes())
+        );
+        // Cluster mode: refused, whatever the file holds (the cluster secret is the key there).
+        let mut c: Config = toml::from_str(&format!(
+            "[ldap]\npaging_key_file = {:?}\n[cluster]\nsecret = \"{}\"\n",
+            f.display().to_string(),
+            "s".repeat(32)
+        ))
+        .unwrap();
+        c.admin_password = Some("long-enough-pass".into());
+        let e = c.resolve().unwrap_err();
+        assert!(e.contains("refused in cluster mode"), "{e}");
     }
 
     #[test]

@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `[ldap] paging_key_file`: the key that signs LDAP paged-results cookies on a single server (at least 32 bytes), so a paged search can continue after a restart. Unset: a random key per process, and paged searches restart when the server does. Refused in cluster mode, where every member derives the key from the cluster secret.
+
+### Changed
+- LDAP paged results pin the search to one directory snapshot (talaan-ldap). Cookies from earlier versions are refused with unwillingToPerform (53), so a client that was paging when the server was upgraded starts the search again. Across a rolling upgrade, a paged search that moves between old and new members also restarts.
+- Builds against talaan-ldap from git (commit 20f6abe) until talaan-ldap 0.6.0 is released.
+
 ## [0.7.1] - 2026-12-05
 
 ### Security

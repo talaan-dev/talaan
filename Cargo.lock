@@ -2491,12 +2491,14 @@ dependencies = [
 [[package]]
 name = "talaan-ldap"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b04354e21e9b166e733406ca08e899996d5d947f822346942ca49ffe986c4f7"
+source = "git+https://github.com/talaan-dev/talaan-ldap?rev=20f6abecfdbe6a604c1c58b33a7356d25549a7ff#20f6abecfdbe6a604c1c58b33a7356d25549a7ff"
 dependencies = [
  "base64 0.23.1",
  "futures",
+ "getrandom 0.2.17",
+ "hmac",
  "ldap3_proto",
+ "sha2 0.11.2",
  "talaan-core",
  "talaan-proxy",
  "tokio",
