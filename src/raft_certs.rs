@@ -123,13 +123,54 @@ impl Listener for RaftListener {
 /// Serve `app` (the Raft routes) on `l` in the background. Every request gets its connection's
 /// [`PeerIdentity`]; a connection whose certificate names no member gets 403 before any route.
 pub fn serve(app: axum::Router, l: RaftListener) {
-    let app = app.layer(axum::middleware::from_fn(attach_identity));
+    let app = app
+        .layer(axum::middleware::from_fn(attach_identity))
+        .layer(axum::middleware::from_fn(membership_guard));
     tokio::spawn(async move {
         let make = app.into_make_service_with_connect_info::<RaftPeer>();
         if let Err(e) = axum::serve(l, make).await {
             tracing::error!(error = %e, "raft server stopped");
         }
     });
+}
+
+/// Membership changes (add, remove, set addresses) need the cluster secret mode for now: operator
+/// certificates, which would authorise them here, are not in this build (review decision M1). Until
+/// then they are refused on the certificate listener. Plain `https://` raft URLs are required for a
+/// joining or re-addressed member (review item H1), and that check runs first.
+async fn membership_guard(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let add = method == axum::http::Method::POST && path == "/raft/members";
+    let addressed = path.starts_with("/raft/members/")
+        && (method == axum::http::Method::PUT || method == axum::http::Method::DELETE);
+    if !add && !addressed {
+        return next.run(req).await;
+    }
+    let (_, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, 1 << 20).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
+    if method != axum::http::Method::DELETE {
+        let raft_url = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| {
+                let m = if add { v.get("member")? } else { &v };
+                m.get("raft_url")?.as_str().map(str::to_string)
+            });
+        if raft_url.is_some_and(|u| !u.starts_with("https://")) {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "raft_url must be https:// in certificate mode",
+            )
+                .into_response();
+        }
+    }
+    (
+        StatusCode::FORBIDDEN,
+        "membership changes need cluster.auth = \"secret\" for now: operator certificates are not in this build",
+    )
+        .into_response()
 }
 
 async fn attach_identity(
@@ -172,15 +213,26 @@ impl ClientCertVerifier for MemberPins {
         intermediates: &[CertificateDer<'_>],
         now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        let ok = self
-            .inner
-            .verify_client_cert(end_entity, intermediates, now)?;
-        match issuer_pin(end_entity, intermediates.iter().map(|c| c.as_ref())) {
-            Some(p) if self.pins.contains(&p) => Ok(ok),
-            _ => Err(rustls::Error::General(
-                "client certificate is not signed by a pinned member intermediate".into(),
-            )),
+        // The signer is chosen by signature, not by subject name: a presented intermediate counts only
+        // if it is pinned and its key verifies the leaf. The chain is then built from that intermediate
+        // alone, so a same-named certificate presented alongside it cannot stand in for it.
+        for pinned in intermediates
+            .iter()
+            .filter(|c| pin_of(c.as_ref()).is_some_and(|p| self.pins.contains(&p)))
+        {
+            if !signed_by(end_entity.as_ref(), pinned.as_ref()) {
+                continue;
+            }
+            if let Ok(ok) =
+                self.inner
+                    .verify_client_cert(end_entity, std::slice::from_ref(pinned), now)
+            {
+                return Ok(ok);
+            }
         }
+        Err(rustls::Error::General(
+            "client certificate is not signed by a pinned member intermediate".into(),
+        ))
     }
 
     fn verify_tls12_signature(
@@ -303,27 +355,37 @@ async fn status_fields(State(f): State<Arc<StatusFields>>, req: Request, next: N
     Response::from_parts(parts, axum::body::Body::from(v.to_string()))
 }
 
-/// The pin of the intermediate that signed this member's Raft certificate, when the file holds it.
+/// The pin of the certificate that signed this member's Raft certificate, when the file holds it. The
+/// signer is the one whose key verifies the leaf, not the one that shares its subject name.
 pub fn cert_issuer_pin(cert: &Path) -> Option<String> {
     let chain = read_certs(cert).ok()?;
     let (leaf, rest) = chain.split_first()?;
-    issuer_pin(leaf, rest.iter().map(|c| c.as_ref()))
+    rest.iter()
+        .find(|c| signed_by(leaf.as_ref(), c.as_ref()))
+        .and_then(|c| pin_of(c.as_ref()))
 }
 
-/// `sha256/<base64>` of the SubjectPublicKeyInfo of the certificate among `candidates` that issued
-/// `leaf` (its subject is the leaf's issuer).
-fn issuer_pin<'a>(leaf: &[u8], candidates: impl IntoIterator<Item = &'a [u8]>) -> Option<String> {
-    let (_, leaf) = X509Certificate::from_der(leaf).ok()?;
-    candidates.into_iter().find_map(|c| {
-        let (_, issuer) = X509Certificate::from_der(c).ok()?;
-        (issuer.subject().as_raw() == leaf.issuer().as_raw()).then(|| {
-            let digest = Sha256::digest(issuer.public_key().raw);
-            format!(
-                "sha256/{}",
-                base64::engine::general_purpose::STANDARD.encode(digest)
-            )
-        })
-    })
+/// `sha256/<base64>` of a certificate's SubjectPublicKeyInfo.
+fn pin_of(der: &[u8]) -> Option<String> {
+    let (_, cert) = X509Certificate::from_der(der).ok()?;
+    let digest = Sha256::digest(cert.public_key().raw);
+    Some(format!(
+        "sha256/{}",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    ))
+}
+
+/// Whether `issuer`'s key verifies the signature on `leaf`.
+fn signed_by(leaf: &[u8], issuer: &[u8]) -> bool {
+    match (
+        X509Certificate::from_der(leaf),
+        X509Certificate::from_der(issuer),
+    ) {
+        (Ok((_, leaf)), Ok((_, issuer))) => {
+            leaf.verify_signature(Some(issuer.public_key())).is_ok()
+        }
+        _ => false,
+    }
 }
 
 fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {

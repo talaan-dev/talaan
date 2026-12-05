@@ -50,7 +50,7 @@ talaan-raft = { git = "https://github.com/talaan-dev/talaan-raft", rev = "91649d
 base64 = { version = "0.23.1", optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"], optional = true }
 sha2 = { version = "0.10.9", optional = true }
-x509-parser = { version = "0.18.1", optional = true }
+x509-parser = { version = "0.18.1", optional = true, features = ["verify-aws"] }
 talaan-web = { version = "0.5.5", optional = true }
 talaan-mcp = { version = "0.4.1", optional = true }
 # PROXY protocol on every listener; inert until [proxy] trusted is set.

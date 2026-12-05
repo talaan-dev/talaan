@@ -181,6 +181,86 @@ async fn certificate_mode_refuses_plain_http_unnamed_and_revoked_members() {
     assert_eq!(revoked.status(), 403, "a revoked member was answered");
 }
 
+/// Membership changes are refused on the live certificate listener, and a plain-HTTP joiner URL is
+/// refused first. The member list does not change.
+#[tokio::test]
+async fn membership_changes_are_refused_on_the_certificate_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let run = server::start(&config(dir.path(), port))
+        .await
+        .expect("start");
+    let addr = run.raft_addr.expect("raft listener");
+    let cl = run.cluster.clone().expect("clustered");
+    wait_for_leader(cl.raft().expect("started")).await;
+    let member = client(addr, "m2-chain.pem", "m2.key");
+    let members_before: serde_json::Value = member
+        .get(url(port, "/raft/status"))
+        .bearer_auth(SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let body = serde_json::json!({
+        "id": 5,
+        "member": {"raft_url": "http://localhost:7946", "ldap_url": "ldap://localhost:3389", "api_url": "http://localhost:8080"},
+        "voter": true
+    });
+    let plain = member
+        .post(url(port, "/raft/members"))
+        .bearer_auth(SECRET)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain.status(), 422, "an http:// joiner URL was not refused");
+    let mut secure = body.clone();
+    secure["member"]["raft_url"] = "https://localhost:7947".into();
+    let add = member
+        .post(url(port, "/raft/members"))
+        .bearer_auth(SECRET)
+        .json(&secure)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add.status(), 403);
+    assert!(add.text().await.unwrap().contains("secret"));
+    let put = member
+        .put(url(port, "/raft/members/1"))
+        .bearer_auth(SECRET)
+        .json(&serde_json::json!({"raft_url": "http://localhost:7946", "ldap_url": "ldap://localhost:3389", "api_url": "http://localhost:8080"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        put.status(),
+        422,
+        "an http:// address change was not refused"
+    );
+    let del = member
+        .delete(url(port, "/raft/members/1"))
+        .bearer_auth(SECRET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 403);
+    let members_after: serde_json::Value = member
+        .get(url(port, "/raft/status"))
+        .bearer_auth(SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        members_before["members"], members_after["members"],
+        "the member list changed"
+    );
+}
+
 #[test]
 fn the_test_pin_is_in_the_config_form() {
     assert!(is_spki_pin(PIN));
