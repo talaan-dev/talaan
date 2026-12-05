@@ -12,6 +12,7 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - LDAP paged results pin the search to one directory snapshot (talaan-ldap). Cookies from earlier versions are refused with unwillingToPerform (53), so a client that was paging when the server was upgraded starts the search again. Across a rolling upgrade, a paged search that moves between old and new members also restarts.
 - Cluster deployments need `paging_key_file` (startup fails without it). The Helm chart provides it.
+- `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: mode 0400 or 0440 (no group write, no access for other users), at most 4 KiB, at least 32 bytes once trimmed. A session key file that is group-writable or world-readable now stops the start.
 - Builds against talaan-ldap from git (commit 620c2cf) until talaan-ldap 0.6.0 is released.
 
 ## [0.7.1] - 2026-12-05

@@ -578,7 +578,8 @@ impl HttpConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct WebUiConfig {
     /// Key that signs session cookies; the same on every server so a session works on all of
-    /// them. Unset: a random key per process (sessions end at restart).
+    /// them. Unset: a random key per process (sessions end at restart). Same file rules as
+    /// `ldap.paging_key_file`: at most 4 KiB, mode 0400 or 0440, at least 32 bytes once trimmed.
     pub session_secret_file: Option<PathBuf>,
     /// Mark cookies Secure (HTTPS only). Default: on when this server serves HTTPS.
     pub secure_cookie: Option<bool>,
@@ -756,13 +757,14 @@ pub const MODULES: &[(&str, bool)] = &[
 /// Compiled-in capabilities that are not `[modules]` switches.
 pub const REPLICA_BUILT: bool = cfg!(feature = "replica");
 
-/// The paged-results key file: at most 4 KiB, not readable or writable by other users, and at
-/// least 32 bytes once trimmed (the same minimum the web session key has).
-fn read_paging_key(p: &Path) -> Result<Vec<u8>, String> {
+/// A signing-key file: at most 4 KiB, not writable by its group or readable by other users, and
+/// at least 32 bytes once trimmed. `setting` names the config key in errors; `purpose` says what
+/// the key signs and why a short one is weak.
+fn read_key_file(p: &Path, setting: &str, purpose: &str) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
     if meta.len() > 4096 {
         return Err(format!(
-            "ldap.paging_key_file {} is {} bytes: a key is a short random string (4 KiB at most)",
+            "{setting} {} is {} bytes: a key is a short random string (4 KiB at most)",
             p.display(),
             meta.len()
         ));
@@ -774,7 +776,7 @@ fn read_paging_key(p: &Path) -> Result<Vec<u8>, String> {
         // Kubernetes secret mounted with fsGroup is group-readable).
         if meta.permissions().mode() & 0o027 != 0 {
             return Err(format!(
-                "ldap.paging_key_file {} is writable by its group or readable by other users: \
+                "{setting} {} is writable by its group or readable by other users: \
                  make it mode 0400 or 0440 (`chmod 0400 {}`)",
                 p.display(),
                 p.display()
@@ -785,8 +787,7 @@ fn read_paging_key(p: &Path) -> Result<Vec<u8>, String> {
     let key = raw.trim_ascii();
     if key.len() < 32 {
         return Err(format!(
-            "ldap.paging_key_file {} holds {} bytes: it signs paged-results cookies, and a key \
-             under 32 bytes can be guessed. Put at least 32 random characters in it \
+            "{setting} {} holds {} bytes: {purpose}. Put at least 32 random characters in it \
              (`openssl rand -base64 48`)",
             p.display(),
             key.len()
@@ -976,21 +977,19 @@ impl Config {
             // Raw bytes: a key from `head -c 48 /dev/urandom` is not text. It signs session
             // cookies: an empty key lets anyone forge an admin session, and a short one can be
             // guessed offline from one captured cookie.
-            let raw = std::fs::read(p).map_err(|e| format!("reading {}: {e}", p.display()))?;
-            let key = raw.trim_ascii();
-            if key.len() < 32 {
-                return Err(format!(
-                    "web.session_secret_file {} holds {} bytes: it signs login sessions, and a key \
-                     under 32 bytes can be guessed from one captured cookie. Put at least 32 random \
-                     characters in it (`openssl rand -base64 48`)",
-                    p.display(),
-                    key.len()
-                ));
-            }
-            self.web.session_secret = Some(key.to_vec());
+            let key = read_key_file(
+                p,
+                "web.session_secret_file",
+                "it signs login sessions, and a key under 32 bytes can be guessed from one captured cookie",
+            )?;
+            self.web.session_secret = Some(key);
         }
         if let Some(p) = &self.ldap.paging_key_file {
-            let key = read_paging_key(p)?;
+            let key = read_key_file(
+                p,
+                "ldap.paging_key_file",
+                "it signs paged-results cookies, and a key under 32 bytes can be guessed",
+            )?;
             self.ldap.paging_key = Some(PagingKey(key));
         }
         if self.http.hsts_preload
@@ -1548,6 +1547,7 @@ mod tests {
         let with = |content: &[u8]| {
             let f = dir.path().join("web.key");
             std::fs::write(&f, content).unwrap();
+            set_mode(&f, 0o600);
             let mut c = Config {
                 admin_password: Some("long-enough-pass".into()),
                 ..Config::default()
@@ -1628,6 +1628,33 @@ mod tests {
 
     #[cfg(not(unix))]
     fn set_mode(_: &std::path::Path, _: u32) {}
+
+    #[cfg(unix)]
+    #[test]
+    fn web_session_secret_file_permissions_and_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("web.key");
+        std::fs::write(&f, "k".repeat(64)).unwrap();
+        let check = |mode: u32| {
+            set_mode(&f, mode);
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                ..Config::default()
+            };
+            c.web.session_secret_file = Some(f.clone());
+            c.resolve().map(|_| ())
+        };
+        // Owner-only, and group-read (a fsGroup secret): accepted.
+        assert!(check(0o400).is_ok());
+        assert!(check(0o440).is_ok());
+        // World-readable, group-writable: refused before the key is used.
+        assert!(check(0o644).unwrap_err().contains("writable by its group"));
+        assert!(check(0o660).is_err());
+        // Too big for a key: refused before it is read.
+        std::fs::write(&f, vec![b'k'; 5000]).unwrap();
+        set_mode(&f, 0o600);
+        assert!(check(0o600).unwrap_err().contains("4 KiB"));
+    }
 
     #[cfg(unix)]
     #[test]
