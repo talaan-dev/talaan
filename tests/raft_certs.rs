@@ -212,27 +212,113 @@ fn url(port: u16, path: &str) -> String {
 }
 
 async fn wait_for_leader(raft: &talaan_raft::TalaanRaft) {
+    wait_for_leader_timed(&[(1, raft)], std::time::Instant::now()).await
+}
+
+/// Waits until the first member is leader, polling every member's status every 100 ms. Each change of
+/// a member's state, term or leader is recorded with the time since `since` (when the members were
+/// started). The timeline is printed on success too, so it shows in the output of a failing test.
+async fn wait_for_leader_timed(
+    members: &[(u64, &talaan_raft::TalaanRaft)],
+    since: std::time::Instant,
+) {
+    let mut timelines: Vec<(u64, Vec<(u128, String)>)> =
+        members.iter().map(|(id, _)| (*id, Vec::new())).collect();
+    let mut last: Vec<Option<(String, u64, Option<u64>)>> = vec![None; members.len()];
+    let timeline = |timelines: &[(u64, Vec<(u128, String)>)]| {
+        timelines
+            .iter()
+            .map(|(id, t)| {
+                let lines: Vec<String> = t
+                    .iter()
+                    .map(|(ms, what)| format!("    {ms:>6} ms  {what}"))
+                    .collect();
+                format!("  member {id}:\n{}", lines.join("\n"))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     for _ in 0..100 {
-        if talaan_raft::status(raft).state == "Leader" {
+        for (i, (_, raft)) in members.iter().enumerate() {
+            let s = talaan_raft::status(raft);
+            let now = (s.state.clone(), s.term, s.leader);
+            if last[i].as_ref() != Some(&now) {
+                let what = format!("state={} term={} leader={:?}", now.0, now.1, now.2);
+                timelines[i].1.push((since.elapsed().as_millis(), what));
+                last[i] = Some(now);
+            }
+        }
+        if last[0]
+            .as_ref()
+            .is_some_and(|(state, _, _)| state == "Leader")
+        {
+            let first = timelines
+                .iter()
+                .filter_map(|(_, t)| t.first().map(|(ms, _)| *ms))
+                .min()
+                .unwrap_or_default();
+            eprintln!(
+                "leader after {} ms; first state recorded at {first} ms\n{}",
+                since.elapsed().as_millis(),
+                timeline(&timelines)
+            );
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    let founder = talaan_raft::status(members[0].1);
     #[cfg(feature = "test-hooks")]
     {
         let log = trace_log();
-        let tail: Vec<&str> = log.lines().collect();
-        let from = tail.len().saturating_sub(300);
+        let lines: Vec<&str> = log.lines().collect();
+        let tail = lines[lines.len().saturating_sub(300)..].join("\n");
         panic!(
-            "the founding member never became leader. status: {:?}\n--- last {} trace lines \
-             (talaan, talaan_raft, openraft at debug) ---\n{}",
-            talaan_raft::status(raft),
-            tail.len() - from,
-            tail[from..].join("\n")
+            "the founding member never became leader. founder status: {founder:?}\n\
+             --- member timelines ---\n{}\n\
+             --- trace lines (vote|elect|unreachable|timeout|error|connect|handshake|rpc), up to 400 ---\n{}\n\
+             --- last 300 trace lines (talaan, talaan_raft, openraft at debug) ---\n{tail}",
+            timeline(&timelines),
+            trace_excerpt()
         );
     }
     #[cfg(not(feature = "test-hooks"))]
-    panic!("the founding member never became leader");
+    panic!(
+        "the founding member never became leader. founder status: {founder:?}\n{}",
+        timeline(&timelines)
+    );
+}
+
+/// The trace lines that mention a vote, election, timeout, error, connection or RPC, from the whole
+/// run: the first 200 and the last 200 when there are more than 400.
+#[cfg(feature = "test-hooks")]
+fn trace_excerpt() -> String {
+    const KEYS: [&str; 8] = [
+        "vote",
+        "elect",
+        "unreachable",
+        "timeout",
+        "error",
+        "connect",
+        "handshake",
+        "rpc",
+    ];
+    let log = trace_log();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| {
+            let l = l.to_lowercase();
+            KEYS.iter().any(|k| l.contains(k))
+        })
+        .collect();
+    if lines.len() <= 400 {
+        return lines.join("\n");
+    }
+    format!(
+        "{}\n... {} lines omitted ...\n{}",
+        lines[..200].join("\n"),
+        lines.len() - 400,
+        lines[lines.len() - 200..].join("\n")
+    )
 }
 
 /// Test-only trace capture: talaan, talaan-raft and openraft at debug, into memory. A failing wait
@@ -537,7 +623,16 @@ async fn two_members(mode: &str) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
         .await
         .expect("member 1");
     let cl = one.cluster.clone().expect("clustered");
-    wait_for_leader(cl.raft().expect("started")).await;
+    let cl2 = two.cluster.clone().expect("clustered");
+    let since = std::time::Instant::now();
+    wait_for_leader_timed(
+        &[
+            (1, cl.raft().expect("started")),
+            (2, cl2.raft().expect("started")),
+        ],
+        since,
+    )
+    .await;
 
     // Directory calls block on the Raft runtime, so they run on blocking threads. The base entries
     // appear once the cluster has bootstrapped, so a write is retried until it is taken.
