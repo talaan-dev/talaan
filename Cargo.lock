@@ -2595,7 +2595,7 @@ dependencies = [
 [[package]]
 name = "talaan-raft"
 version = "0.6.0"
-source = "git+https://github.com/talaan-dev/talaan-raft?rev=45d97e5c9463f895311cc49f9fbb58629fffcf7a#45d97e5c9463f895311cc49f9fbb58629fffcf7a"
+source = "git+https://github.com/talaan-dev/talaan-raft?rev=fa3d73451c37e672fb7b36281afc1bf2416cd5f6#fa3d73451c37e672fb7b36281afc1bf2416cd5f6"
 dependencies = [
  "axum",
  "futures-util",
