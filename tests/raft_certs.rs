@@ -703,6 +703,27 @@ async fn two_members(mode: &str) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(seen_ann, "member 2 never received the write");
+    if mode == "certs" {
+        // No bearer and no member certificate: the TLS listener answers the handshake with a
+        // CertificateRequired alert, so no request reaches a route.
+        let anonymous = reqwest::Client::builder()
+            .tls_certs_only([reqwest::Certificate::from_pem(
+                &std::fs::read(fixture("ca.pem")).unwrap(),
+            )
+            .unwrap()])
+            .resolve("localhost", SocketAddr::new(loopback(), members[0].1))
+            .build()
+            .unwrap();
+        let refused = anonymous
+            .get(url(members[0].1, "/raft/status"))
+            .send()
+            .await;
+        let err = format!(
+            "{:?}",
+            refused.expect_err("no member certificate got a response")
+        );
+        assert!(err.contains("CertificateRequired"), "{err}");
+    }
 
     // A write on the follower goes to the leader (/raft/forward on member 1).
     let bob = write(
@@ -719,14 +740,30 @@ async fn two_members(mode: &str) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
     (heads1, heads2)
 }
 
-/// The Raft requests that carry cluster traffic: append, vote and forward.
+/// The Raft requests that carry cluster traffic: append, vote, prevote and forward.
 #[cfg(feature = "test-hooks")]
 fn cluster_requests(heads: &[(String, bool)]) -> Vec<(String, bool)> {
     heads
         .iter()
-        .filter(|(p, _)| matches!(p.as_str(), "/raft/append" | "/raft/vote" | "/raft/forward"))
+        .filter(|(p, _)| {
+            matches!(
+                p.as_str(),
+                "/raft/append" | "/raft/vote" | "/raft/prevote" | "/raft/forward"
+            )
+        })
         .cloned()
         .collect()
+}
+
+/// Member 2 must have been asked for a vote or a prevote by member 1 while electing it.
+#[cfg(feature = "test-hooks")]
+fn assert_election_traffic(heads1: &[(String, bool)], heads2: &[(String, bool)]) {
+    assert!(
+        heads2
+            .iter()
+            .any(|(p, _)| p == "/raft/vote" || p == "/raft/prevote"),
+        "no vote or prevote reached member 2: {heads1:?} / {heads2:?}"
+    );
 }
 
 /// In certificate mode the member certificate is the only credential: no cluster request carries an
@@ -743,6 +780,7 @@ async fn two_members_replicate_over_certificates() {
         heads1.iter().any(|(p, _)| p == "/raft/forward"),
         "no forward reached the leader: {heads1:?}"
     );
+    assert_election_traffic(&heads1, &heads2);
     for (path, auth) in cluster_requests(&heads1)
         .into_iter()
         .chain(cluster_requests(&heads2))
@@ -760,6 +798,7 @@ async fn two_members_replicate_in_both_mode_with_the_secret() {
         heads2.iter().any(|(p, _)| p == "/raft/append"),
         "no append reached member 2: {heads2:?}"
     );
+    assert_election_traffic(&heads1, &heads2);
     for (path, auth) in cluster_requests(&heads1)
         .into_iter()
         .chain(cluster_requests(&heads2))
