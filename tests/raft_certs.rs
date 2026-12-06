@@ -123,8 +123,21 @@ fn fixture(name: &str) -> PathBuf {
     pki().dir.path().join(name)
 }
 
+/// The address `localhost` resolves to first. Raft listeners bind it so a member's `localhost`
+/// raft_url connects at once: on Windows `localhost` tries `::1` first, and a listener on
+/// 127.0.0.1 only is reached after the ~300 ms IPv6 fallback, past the vote RPC timeout.
+fn loopback() -> std::net::IpAddr {
+    use std::net::ToSocketAddrs;
+    ("localhost", 0)
+        .to_socket_addrs()
+        .unwrap()
+        .next()
+        .expect("localhost resolves")
+        .ip()
+}
+
 fn free_port() -> u16 {
-    StdListener::bind("127.0.0.1:0")
+    StdListener::bind((loopback(), 0))
         .unwrap()
         .local_addr()
         .unwrap()
@@ -168,7 +181,7 @@ listen = "127.0.0.1:0"
 [cluster]
 id = {id}
 secret = "{SECRET}"
-raft_listen = "127.0.0.1:{port}"
+raft_listen = "{raft_listen}"
 raft_tls_cert = '{cert}'
 raft_tls_key = '{key}'
 raft_ca_file = '{ca}'
@@ -183,6 +196,7 @@ member_intermediates = ["{pin}"]
         key = fixture(&format!("{stem}.key")).display(),
         ca = fixture("ca.pem").display(),
         pin = pin(),
+        raft_listen = SocketAddr::new(loopback(), port),
     );
     let path = dir.join("talaan.toml");
     std::fs::write(&path, toml).unwrap();
