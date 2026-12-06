@@ -465,32 +465,54 @@ async fn two_members_replicate_over_certificates_without_a_bearer() {
     let cl = one.cluster.clone().expect("clustered");
     wait_for_leader(cl.raft().expect("started")).await;
 
-    // The leader writes; member 2 must see the entry through the log.
-    let admin = talaan_core::Principal::Admin("cn=test".into());
-    let ou = talaan_core::Entry::new("ou=people,dc=example,dc=org")
-        .with("objectClass", &["organizationalUnit"])
-        .with("ou", &["people"]);
-    let _ = one.directory.add(&admin, ou);
+    // The leader writes; member 2 must see the entry through the log. Directory calls block on the Raft
+    // runtime, so they run on blocking threads. The base entries appear once the cluster has bootstrapped,
+    // so the write is retried until the leader takes it.
     let dn = "uid=ann,ou=people,dc=example,dc=org";
-    one.directory
-        .add(
-            &admin,
+    let leader = one.directory.clone();
+    let wrote = tokio::task::spawn_blocking(move || {
+        let admin = talaan_core::Principal::Admin("cn=test".into());
+        let ou = || {
+            talaan_core::Entry::new("ou=people,dc=example,dc=org")
+                .with("objectClass", &["organizationalUnit"])
+                .with("ou", &["people"])
+        };
+        let user = || {
             talaan_core::Entry::new(dn)
                 .with("objectClass", &["inetOrgPerson"])
                 .with("uid", &["ann"])
                 .with("cn", &["Ann"])
                 .with("sn", &["A"])
-                .with("userPassword", &["ann-password-1"]),
-        )
-        .expect("the leader accepts the write");
-    let filter = talaan_core::domain::filter::parse("(objectClass=*)").unwrap();
+                .with("userPassword", &["ann-password-1"])
+        };
+        let mut last = Err("no attempt".to_string());
+        for _ in 0..100 {
+            let _ = leader.add(&admin, ou());
+            match leader.add(&admin, user()) {
+                Ok(_) => return Ok(()),
+                Err(e) => last = Err(format!("{e:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        last
+    })
+    .await
+    .unwrap();
+    assert!(wrote.is_ok(), "the leader accepts the write: {wrote:?}");
+
+    let follower = two.directory.clone();
     let mut seen = false;
     for _ in 0..100 {
-        if let Ok(found) =
-            two.directory
-                .search(&admin, dn, talaan_core::Scope::Base, &filter, &[], None)
-            && found.len() == 1
-        {
+        let f = follower.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let admin = talaan_core::Principal::Admin("cn=test".into());
+            let filter = talaan_core::domain::filter::parse("(objectClass=*)").unwrap();
+            f.search(&admin, dn, talaan_core::Scope::Base, &filter, &[], None)
+                .map(|v| v.len())
+        })
+        .await
+        .unwrap();
+        if found == Ok(1) {
             seen = true;
             break;
         }
