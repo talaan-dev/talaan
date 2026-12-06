@@ -20,12 +20,13 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - The cluster build depends on talaan-raft at a git revision (fa3d734, talaan-raft#25) until talaan-raft 0.7.0 is published.
 - The package version is 0.8.0 (the version gate needs it to pass for this build).
+- The CLI's cluster commands send no cluster secret in `certs` mode and refuse a non-https leader redirect.
 
 ### Limits
 - Certificate mode with several founding members replicates a write between two members in a test over
-  certificates (talaan-raft fa3d734). Mutual member authentication is not complete: the outbound client does not
-  yet check that the peer's URI SAN matches the member it dials (a tracked release gate). Joins in this mode are
-  refused at start.
+  certificates (talaan-raft fa3d734). Mutual member authentication is not complete (tracked release gates),
+  including that the outbound client does not yet check that the peer's URI SAN matches the member it dials.
+  Joins in this mode are refused at start.
 - In `certs` mode the cluster secret is not sent on Raft traffic and the Raft routes do not check it; the
   member certificate is the admission. The secret is still required in configuration.
 - Membership changes (add, remove, set addresses) are refused in certificate mode: operator certificates
