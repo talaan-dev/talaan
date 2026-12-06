@@ -446,9 +446,11 @@ async fn certificate_mode_handshake_and_protocol_admission() {
 }
 
 /// Request heads seen by a member: (path, whether an Authorization header was present).
+#[cfg(feature = "test-hooks")]
 type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>;
 
 /// Start options whose observer records each Raft request's path and Authorization presence.
+#[cfg(feature = "test-hooks")]
 fn recording() -> (Seen, server::StartOptions) {
     let seen: Seen = Seen::default();
     let sink = seen.clone();
@@ -470,6 +472,7 @@ fn recording() -> (Seen, server::StartOptions) {
 
 /// Two founding members in `mode`. Member 1 leads; a write on the leader replicates to member 2 over TLS,
 /// and a write on member 2 is forwarded to the leader. Returns what each member saw on the Raft routes.
+#[cfg(feature = "test-hooks")]
 async fn two_members(mode: &str) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let members = [(1, free_port()), (2, free_port())];
@@ -557,6 +560,7 @@ async fn two_members(mode: &str) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
 }
 
 /// The Raft requests that carry cluster traffic: append, vote and forward.
+#[cfg(feature = "test-hooks")]
 fn cluster_requests(heads: &[(String, bool)]) -> Vec<(String, bool)> {
     heads
         .iter()
@@ -567,6 +571,7 @@ fn cluster_requests(heads: &[(String, bool)]) -> Vec<(String, bool)> {
 
 /// In certificate mode the member certificate is the only credential: no cluster request carries an
 /// Authorization header, and the replication and the forward still happen over TLS.
+#[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn two_members_replicate_over_certificates() {
     let (heads1, heads2) = two_members("certs").await;
@@ -587,6 +592,7 @@ async fn two_members_replicate_over_certificates() {
 }
 
 /// In `both` the cluster secret still travels as a bearer on the cluster requests.
+#[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn two_members_replicate_in_both_mode_with_the_secret() {
     let (heads1, heads2) = two_members("both").await;

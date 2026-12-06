@@ -34,6 +34,8 @@ web = ["http", "dep:talaan-web"]
 mcp = ["http", "dep:talaan-mcp"]
 # Verify password hashes migrated from OpenLDAP, 389-DS and FreeIPA (upgraded at login).
 legacy-hashes = ["talaan-core/legacy-hashes"]
+# Test-only seams (a Raft request observer for the integration tests). Off by default.
+test-hooks = []
 
 [dependencies]
 talaan-core = { version = "0.4.21" }
