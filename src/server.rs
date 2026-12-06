@@ -317,11 +317,14 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         && c.forward_writes
     {
         // A write that reaches a follower goes to the leader instead of a referral.
-        dir = dir.with_forwarder(Arc::new(talaan_raft::forward::HttpForwarder::new(
-            (**cl).clone(),
-            secret.clone(),
-            raft_ca.as_deref(),
-        )?));
+        dir = dir.with_forwarder(Arc::new(
+            talaan_raft::forward::HttpForwarder::with_identity(
+                (**cl).clone(),
+                secret.clone(),
+                raft_ca.as_deref(),
+                outbound_identity(cfg, c)?,
+            )?,
+        ));
     }
     #[cfg(feature = "raft")]
     if let Some((cl, _, _)) = &cluster {
@@ -363,6 +366,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 *id,
                 c.secret.as_deref().unwrap_or_default(),
                 raft_ca.as_deref(),
+                outbound_identity(cfg, c)?,
                 // Under the liveness probe's ~30 s: HTTP is not served while this waits.
                 std::time::Duration::from_secs(20),
             )
@@ -375,6 +379,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 *id,
                 c.secret.as_deref().unwrap_or_default(),
                 raft_ca.as_deref(),
+                outbound_identity(cfg, c)?,
             )
             .await?;
         }
@@ -385,7 +390,14 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             cl.start(
                 dir.clone(),
                 &cfg.data_dir,
-                talaan_raft::http::HttpNetwork::with_ca(secret.clone(), raft_ca.as_deref())?,
+                talaan_raft::http::HttpNetwork::with_identity(
+                    secret.clone(),
+                    raft_ca.as_deref(),
+                    match &cfg.cluster {
+                        Some(c) => outbound_identity(cfg, c)?,
+                        None => None,
+                    },
+                )?,
             )
             .await?,
         ),
@@ -838,19 +850,30 @@ fn library_auth(c: &crate::config::ClusterConfig) -> talaan_raft::http::Auth {
     }
 }
 
-/// The client for release reads. Certificate modes present this member's own certificate.
+/// This member's client identity for outbound Raft traffic: its certificate, in the certificate modes.
+#[cfg(feature = "raft")]
+fn outbound_identity(
+    cfg: &Config,
+    c: &crate::config::ClusterConfig,
+) -> Result<Option<reqwest::Identity>, String> {
+    if !c.auth.certs() {
+        return Ok(None);
+    }
+    raft_cert(cfg, c)
+        .map(|(cert, key)| raft_certs::identity(cert, key))
+        .transpose()
+}
+
+/// The client for release reads. Only the certificate modes trust `cluster.raft_ca_file` and present
+/// the member certificate; secret mode keeps the system roots.
 #[cfg(feature = "raft")]
 fn release_client(
     cfg: &Config,
     c: &crate::config::ClusterConfig,
     raft_ca: Option<&[u8]>,
 ) -> Result<reqwest::Client, String> {
-    let identity = if c.auth.certs() {
-        raft_cert(cfg, c)
-    } else {
-        None
-    };
-    raft_certs::release_client(raft_ca, identity)
+    let ca = if c.auth.certs() { raft_ca } else { None };
+    raft_certs::release_client(ca, outbound_identity(cfg, c)?)
 }
 
 /// The certificate `raft_listen` serves: its own, else the HTTPS one; None with insecure_raft.
@@ -1355,9 +1378,10 @@ async fn refuse_if_cluster_exists(
     id: u64,
     secret: &str,
     ca: Option<&[u8]>,
+    identity: Option<reqwest::Identity>,
     patience: std::time::Duration,
 ) -> Result<(), String> {
-    let client = talaan_raft::http::client_builder(ca)?
+    let client = talaan_raft::http::client_builder_with_identity(ca, identity)?
         .build()
         .map_err(|e| e.to_string())?;
     let deadline = std::time::Instant::now() + patience;
@@ -1462,8 +1486,9 @@ async fn refuse_unless_cluster_exists(
     id: u64,
     secret: &str,
     ca: Option<&[u8]>,
+    identity: Option<reqwest::Identity>,
 ) -> Result<(), String> {
-    let client = talaan_raft::http::client_builder(ca)?
+    let client = talaan_raft::http::client_builder_with_identity(ca, identity)?
         .timeout(std::time::Duration::from_secs(3))
         .build()
         .map_err(|e| e.to_string())?;
@@ -1773,9 +1798,16 @@ mod founder_tests {
         };
         // Ports nothing listens on: connection refused at once.
         let members = std::collections::BTreeMap::from([(1, m(1)), (2, m(9)), (3, m(19))]);
-        let e = super::refuse_if_cluster_exists(&members, 1, "s", None, std::time::Duration::ZERO)
-            .await
-            .unwrap_err();
+        let e = super::refuse_if_cluster_exists(
+            &members,
+            1,
+            "s",
+            None,
+            None,
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
         assert!(e.contains("only 1 of 3 members"), "{e}");
         // A real partition: peers that take the connection but never answer (requests time out
         // instead of failing fast). Six of them are asked at once, so a round stays short.
@@ -1787,9 +1819,10 @@ mod founder_tests {
             silent.push(l); // kept open, never accepted: the kernel completes the handshake
         }
         let t = std::time::Instant::now();
-        let e = super::refuse_if_cluster_exists(&seven, 1, "s", None, std::time::Duration::ZERO)
-            .await
-            .unwrap_err();
+        let e =
+            super::refuse_if_cluster_exists(&seven, 1, "s", None, None, std::time::Duration::ZERO)
+                .await
+                .unwrap_err();
         assert!(e.contains("only 1 of 7 members"), "{e}");
         assert!(
             t.elapsed() < std::time::Duration::from_secs(2),
@@ -1825,10 +1858,16 @@ mod founder_tests {
         });
         let skew = std::collections::BTreeMap::from([(1, m(1)), (2, m(odd_port))]);
         let t = std::time::Instant::now();
-        let e =
-            super::refuse_if_cluster_exists(&skew, 1, "s", None, std::time::Duration::from_secs(5))
-                .await
-                .unwrap_err();
+        let e = super::refuse_if_cluster_exists(
+            &skew,
+            1,
+            "s",
+            None,
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .unwrap_err();
         assert!(
             t.elapsed() < std::time::Duration::from_secs(2),
             "an unreadable 200 fails at once, it is not waited out: {:?}",
@@ -1854,24 +1893,26 @@ mod founder_tests {
             }
         });
         let slow = std::collections::BTreeMap::from([(1, m(1)), (2, m(stall_port))]);
-        let e = super::refuse_if_cluster_exists(&slow, 1, "s", None, std::time::Duration::ZERO)
-            .await
-            .unwrap_err();
+        let e =
+            super::refuse_if_cluster_exists(&slow, 1, "s", None, None, std::time::Duration::ZERO)
+                .await
+                .unwrap_err();
         assert!(
             e.contains("only 1 of 2 members"),
             "a stalling body waits: {e}"
         );
         let three = std::collections::BTreeMap::from([(1, m(1)), (2, m(busy_port)), (3, m(19))]);
-        let e = super::refuse_if_cluster_exists(&three, 1, "s", None, std::time::Duration::ZERO)
-            .await
-            .unwrap_err();
+        let e =
+            super::refuse_if_cluster_exists(&three, 1, "s", None, None, std::time::Duration::ZERO)
+                .await
+                .unwrap_err();
         assert!(
             e.contains("only 1 of 3 members"),
             "a 503 waits, it does not abort: {e}"
         );
         let alone = std::collections::BTreeMap::from([(1, m(1))]);
         assert!(
-            super::refuse_if_cluster_exists(&alone, 1, "s", None, std::time::Duration::ZERO)
+            super::refuse_if_cluster_exists(&alone, 1, "s", None, None, std::time::Duration::ZERO)
                 .await
                 .is_ok(),
             "a single server forms"

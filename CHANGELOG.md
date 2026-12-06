@@ -12,14 +12,19 @@ All notable changes to this project are documented here. The format follows
   (`cluster.member_intermediates`, `cluster.cluster_id`). Raft is refused on plain HTTP in this mode, and
   `/raft/status` reports `mode`, `accepted_member_spki` and `cert_issuer_spki`.
 - Every member polls the others' release every 10 s, for the version gate (minimum release 0.8.0).
+- In `certs` and `both` the binary serves talaan-raft's certificate-aware routers (`router_with_auth`, with the
+  member certificate as the admission) and presents the member certificate on outbound Raft traffic and
+  forwarded writes.
+- A `cluster.raft_ca_file` that is the committed test root (`testdata/raft-e2e/ca.pem`) is refused at start.
 
 ### Changed
-- The cluster build depends on talaan-raft at a git revision (91649df) until talaan-raft 0.7.0 is published.
+- The cluster build depends on talaan-raft at a git revision (237f47e, talaan-raft#20) until talaan-raft 0.7.0 is published.
 - The package version is 0.8.0 (the version gate needs it to pass for this build).
 
 ### Limits
-- Certificate mode runs as one founding member for now: talaan-raft cannot send a client certificate yet, so
-  members could not reach each other. Joins in this mode are refused at start.
+- Certificate mode with several founding members is not yet verified end to end: a member's certificate needs a
+  URI SAN (its identity) and a DNS SAN (its `raft_url` host), and talaan-raft's peer check refuses more than one
+  SAN today. The two-member test is ignored until that is fixed. Joins in this mode are refused at start.
 - The cluster secret is still checked in certificate mode.
 - Membership changes (add, remove, set addresses) are refused in certificate mode: operator certificates
   that would authorise them are not in this build. Use `cluster.auth = "secret"` for membership changes.

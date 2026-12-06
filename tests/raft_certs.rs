@@ -73,6 +73,17 @@ fn pki() -> &'static Pki {
             &int_issuer,
         );
         let m2 = member("m2", vec![uri(2)], client(), &int_issuer);
+        // Member 2 of a two-member cluster: one leaf with the URI identity and the DNS name of its raft_url.
+        let p2 = member(
+            "p2",
+            vec![uri(2), dns("localhost")],
+            vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ],
+            &int_issuer,
+        );
+        write("p2-chain.pem", format!("{}{}", p2.pem(), int.pem()));
         let nomember = member("nomember", vec![dns("client.test")], client(), &int_issuer);
         let direct = member("direct", vec![uri(3)], client(), &root_issuer);
         write("m1-chain.pem", format!("{}{}", m1.pem(), int.pem()));
@@ -121,9 +132,29 @@ fn free_port() -> u16 {
 
 /// The founding member (id 1) in certificate mode, its Raft listener on `port`.
 fn config(dir: &Path, port: u16, mode: &str) -> Config {
+    config_as(dir, 1, &[(1, port)], mode)
+}
+
+/// Member `id` of a cluster whose founding list is `members` (member id, Raft port), in certificate mode.
+/// Member 1 serves the `m1` leaf, every other member the `p2` leaf (both name `localhost`).
+fn config_as(dir: &Path, id: u64, members: &[(u64, u16)], mode: &str) -> Config {
+    let port = members
+        .iter()
+        .find(|(m, _)| *m == id)
+        .expect("this member is listed")
+        .1;
+    let stem = if id == 1 { "m1" } else { "p2" };
+    let mut member_list = String::new();
+    for (m, p) in members {
+        member_list += &format!(
+            "\n[cluster.members.\"{m}\"]\nraft_url = \"https://localhost:{p}\"\n\
+             ldap_url = \"ldap://localhost:3389\"\napi_url = \"http://localhost:8080\"\n"
+        );
+    }
     let toml = format!(
         r#"
 data_dir = "{dir}"
+suffix = "dc=example,dc=org"
 admin_password = "long-enough-pass"
 api_token = "{token}"
 
@@ -134,7 +165,7 @@ listen = "127.0.0.1:0"
 listen = "127.0.0.1:0"
 
 [cluster]
-id = 1
+id = {id}
 secret = "{SECRET}"
 raft_listen = "127.0.0.1:{port}"
 raft_tls_cert = "{cert}"
@@ -143,16 +174,11 @@ raft_ca_file = "{ca}"
 auth = "{mode}"
 cluster_id = "{CLUSTER}"
 member_intermediates = ["{pin}"]
-
-[cluster.members."1"]
-raft_url = "https://localhost:{port}"
-ldap_url = "ldap://localhost:3389"
-api_url = "http://localhost:8080"
-"#,
+{member_list}"#,
         dir = dir.display(),
         token = "x".repeat(32),
-        cert = fixture("m1-chain.pem").display(),
-        key = fixture("m1.key").display(),
+        cert = fixture(&format!("{stem}-chain.pem")).display(),
+        key = fixture(&format!("{stem}.key")).display(),
         ca = fixture("ca.pem").display(),
         pin = pin(),
     );
@@ -416,4 +442,72 @@ async fn certificate_mode_handshake_and_protocol_admission() {
         401,
         "the member certificate was not admitted"
     );
+}
+
+/// Two founding members, both in certificate mode: member 1 forms the cluster, member 2 is brought in by it.
+/// Each member's outbound Raft traffic presents its own certificate and no bearer is needed on the
+/// protocol routes. Replicates a write from the leader to the other member over real TLS.
+///
+/// Ignored until talaan-raft accepts a single leaf that carries both the member URI SAN and the DNS SAN
+/// of its raft_url (its peer_identity check currently refuses any leaf with more than one SAN).
+#[ignore = "needs talaan-raft SAN fix"]
+#[tokio::test]
+async fn two_members_replicate_over_certificates_without_a_bearer() {
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    // Member 2 first: the founder asks every member whether a cluster exists, and needs the answers.
+    let two = server::start(&config_as(d2.path(), 2, &members, "certs"))
+        .await
+        .expect("member 2");
+    let one = server::start(&config_as(d1.path(), 1, &members, "certs"))
+        .await
+        .expect("member 1");
+    let cl = one.cluster.clone().expect("clustered");
+    wait_for_leader(cl.raft().expect("started")).await;
+
+    // The leader writes; member 2 must see the entry through the log.
+    let admin = talaan_core::Principal::Admin("cn=test".into());
+    let ou = talaan_core::Entry::new("ou=people,dc=example,dc=org")
+        .with("objectClass", &["organizationalUnit"])
+        .with("ou", &["people"]);
+    let _ = one.directory.add(&admin, ou);
+    let dn = "uid=ann,ou=people,dc=example,dc=org";
+    one.directory
+        .add(
+            &admin,
+            talaan_core::Entry::new(dn)
+                .with("objectClass", &["inetOrgPerson"])
+                .with("uid", &["ann"])
+                .with("cn", &["Ann"])
+                .with("sn", &["A"])
+                .with("userPassword", &["ann-password-1"]),
+        )
+        .expect("the leader accepts the write");
+    let filter = talaan_core::domain::filter::parse("(objectClass=*)").unwrap();
+    let mut seen = false;
+    for _ in 0..100 {
+        if let Ok(found) =
+            two.directory
+                .search(&admin, dn, talaan_core::Scope::Base, &filter, &[], None)
+            && found.len() == 1
+        {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(seen, "member 2 never received the write");
+
+    // Member 1's certificate reaches member 2's protocol routes with no bearer on the request.
+    let member1 = client(
+        two.raft_addr.expect("raft listener"),
+        "m1-chain.pem",
+        "m1.key",
+    );
+    let status = member1
+        .get(url(members[1].1, "/raft/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(status.status(), 200);
 }

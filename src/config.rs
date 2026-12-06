@@ -1400,12 +1400,10 @@ fn check_cluster_certs(c: &ClusterConfig) -> Result<(), String> {
             ));
         }
     }
-    // Members talk to each other with their own client certificate, which talaan-raft cannot send
-    // yet (its outbound clients take no identity). Until it can, a second member would be unreachable.
-    if c.join || c.members.len() > 1 {
+    // Membership changes are refused in certificate mode, so a member joins only through the founding list.
+    if c.join {
         return Err(format!(
-            "cluster.auth = {mode:?} runs as one founding member for now: talaan-raft cannot send a \
-             client certificate yet, so two members could not reach each other"
+            "cluster.auth = {mode:?} refuses cluster.join: membership changes are refused in certificate mode"
         ));
     }
     Ok(())
@@ -1780,20 +1778,7 @@ mod tests {
             |c| c.members.get_mut("1").unwrap().raft_url = "http://t-1:7946".into(),
             "must be https",
         );
-        refuse(|c| c.join = true, "one founding member");
-        refuse(
-            |c| {
-                c.members.insert(
-                    "2".into(),
-                    ClusterMember {
-                        raft_url: "https://t-2:7946".into(),
-                        ldap_url: "ldap://t-2:3389".into(),
-                        api_url: "https://t-2:8080".into(),
-                    },
-                );
-            },
-            "one founding member",
-        );
+        refuse(|c| c.join = true, "refuses cluster.join");
     }
 
     #[test]

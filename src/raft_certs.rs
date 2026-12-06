@@ -306,20 +306,19 @@ pub fn spawn_release_poll(
     });
 }
 
-/// The client that reads other members' releases: it trusts `ca` (the cluster CA, when set) and, when
-/// `identity` gives this member's certificate and key, presents them. A certificate-mode listener asks
-/// for a client certificate at the handshake, so peers refuse a read without one.
+/// This member's certificate chain and key as a client identity for outbound Raft traffic.
+pub fn identity(cert: &Path, key: &Path) -> Result<reqwest::Identity, String> {
+    let mut pem = std::fs::read(cert).map_err(|e| format!("{}: {e}", cert.display()))?;
+    pem.extend(std::fs::read(key).map_err(|e| format!("{}: {e}", key.display()))?);
+    reqwest::Identity::from_pem(&pem).map_err(|e| format!("raft client identity: {e}"))
+}
+
+/// The client that reads other members' releases: it trusts `ca` (the cluster CA, when set) and presents
+/// `identity` when given. A certificate-mode listener asks for a client certificate at the handshake.
 pub fn release_client(
     ca: Option<&[u8]>,
-    identity: Option<(&Path, &Path)>,
+    identity: Option<reqwest::Identity>,
 ) -> Result<reqwest::Client, String> {
-    let identity = identity
-        .map(|(cert, key)| {
-            let mut pem = std::fs::read(cert).map_err(|e| format!("{}: {e}", cert.display()))?;
-            pem.extend(std::fs::read(key).map_err(|e| format!("{}: {e}", key.display()))?);
-            reqwest::Identity::from_pem(&pem).map_err(|e| format!("raft client identity: {e}"))
-        })
-        .transpose()?;
     talaan_raft::release_client_with_identity(ca, identity)
 }
 
