@@ -380,8 +380,8 @@ pub fn cert_issuer_pin(cert: &Path) -> Option<String> {
         .and_then(|c| pin_of(c.as_ref()))
 }
 
-/// SPKI pins of the CA certificates committed under testdata/raft-e2e (`ca.pem`). Their keys are in the
-/// repository, so a cluster anchored on one would accept anyone holding those keys.
+/// SPKI pins of the CA certificates committed under testdata/raft-e2e (`ca.pem`). Their private keys were
+/// once committed to the repository, so a cluster anchored on one would accept anyone holding those keys.
 pub const COMMITTED_TEST_ROOT_PINS: &[&str] = &[
     // testdata/raft-e2e/ca.pem (the root) and testdata/raft-e2e/int.pem (the intermediate).
     "sha256/VAlKl85czAtAxqdQJ4xCtFRxuYFAOQhbZd1CNCUwrU0=",

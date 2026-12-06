@@ -1380,8 +1380,8 @@ fn check_cluster_certs(c: &ClusterConfig) -> Result<(), String> {
     }
     if committed_test_root(c) {
         return Err(format!(
-            "cluster.raft_ca_file {} is the committed test root (testdata/raft-e2e/ca.pem): its key is \
-             in the repository, so it cannot anchor a cluster; use a CA you control",
+            "cluster.raft_ca_file {} is the committed test root (testdata/raft-e2e/ca.pem): its private key \
+             was once committed to the repository, so it cannot anchor a cluster; use a CA you control",
             c.raft_ca_file.as_deref().unwrap_or(Path::new("")).display()
         ));
     }
