@@ -26,7 +26,9 @@ All notable changes to this project are documented here. The format follows
   certificates (talaan-raft 45d97e5). Mutual member authentication is not complete: the outbound client does not
   yet check that the peer's URI SAN matches the member it dials (a tracked release gate). Joins in this mode are
   refused at start.
-- The cluster secret is still checked in certificate mode.
+- In `certs` mode the cluster secret is not sent on outbound Raft traffic and the Raft routes do not check
+  it; the member certificate is the admission. Outbound traffic still carries an empty `Authorization`
+  header until talaan-raft sends no header for an empty secret.
 - Membership changes (add, remove, set addresses) are refused in certificate mode: operator certificates
   that would authorise them are not in this build. Use `cluster.auth = "secret"` for membership changes.
 - `cluster.auth = "both"` currently behaves exactly like `"certs"`.

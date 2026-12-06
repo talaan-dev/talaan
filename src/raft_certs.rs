@@ -382,15 +382,20 @@ pub fn cert_issuer_pin(cert: &Path) -> Option<String> {
 
 /// SPKI pins of the CA certificates committed under testdata/raft-e2e (`ca.pem`). Their keys are in the
 /// repository, so a cluster anchored on one would accept anyone holding those keys.
-pub const COMMITTED_TEST_ROOT_PINS: &[&str] =
-    &["sha256/VAlKl85czAtAxqdQJ4xCtFRxuYFAOQhbZd1CNCUwrU0="];
+pub const COMMITTED_TEST_ROOT_PINS: &[&str] = &[
+    // testdata/raft-e2e/ca.pem (the root) and testdata/raft-e2e/int.pem (the intermediate).
+    "sha256/VAlKl85czAtAxqdQJ4xCtFRxuYFAOQhbZd1CNCUwrU0=",
+    "sha256/ti3gJHLbSbpgrEwfxQkad4vfmS1PeVn1Yga+DHPCJgI=",
+];
 
-/// Whether the first certificate in `ca` is one of [`COMMITTED_TEST_ROOT_PINS`].
+/// Whether any certificate in `ca` (a bundle counts) is one of [`COMMITTED_TEST_ROOT_PINS`].
 pub fn is_committed_test_root(ca: &Path) -> bool {
-    read_certs(ca)
-        .ok()
-        .and_then(|c| pin_of(c[0].as_ref()))
-        .is_some_and(|p| COMMITTED_TEST_ROOT_PINS.contains(&p.as_str()))
+    read_certs(ca).is_ok_and(|certs| {
+        certs
+            .iter()
+            .filter_map(|c| pin_of(c.as_ref()))
+            .any(|p| COMMITTED_TEST_ROOT_PINS.contains(&p.as_str()))
+    })
 }
 
 /// `sha256/<base64>` of a certificate's SubjectPublicKeyInfo.
@@ -550,17 +555,81 @@ mod tests {
     }
 
     #[test]
-    fn the_committed_test_root_is_recognised() {
-        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/raft-e2e/ca.pem");
-        assert!(is_committed_test_root(&ca));
-        let other = tempfile::tempdir().unwrap();
-        let (cert, _) = ca_fresh();
-        let p = other.path().join("ca.pem");
-        std::fs::write(&p, cert.pem()).unwrap();
-        assert!(!is_committed_test_root(&p));
+    fn the_committed_test_roots_are_recognised_in_any_bundle_position() {
+        let fixture = |f: &str| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("testdata/raft-e2e")
+                .join(f)
+        };
+        let root = std::fs::read_to_string(fixture("ca.pem")).unwrap();
+        let int = std::fs::read_to_string(fixture("int.pem")).unwrap();
+        let (other, _) = ca("some other root", None);
+        let dir = tempfile::tempdir().unwrap();
+        let check = |name: &str, pem: String| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, pem).unwrap();
+            is_committed_test_root(&p)
+        };
+        assert!(check("root.pem", root.clone()));
+        assert!(check("int.pem", int.clone()));
+        // A bundle counts if any certificate in it is a committed test root, wherever it sits.
+        assert!(check("root-second.pem", format!("{}{root}", other.pem())));
+        assert!(check("int-second.pem", format!("{}{int}", other.pem())));
+        assert!(!check("other.pem", other.pem()));
+        assert!(!check(
+            "bundle.pem",
+            format!("{}{}", other.pem(), ca("third", None).0.pem())
+        ));
     }
 
-    fn ca_fresh() -> (rcgen::Certificate, Issuer<'static, KeyPair>) {
-        ca("some other root", None)
+    /// The release client trusts the configured CA and no other roots: a TLS server whose certificate
+    /// the CA signed answers the read through it, and the system roots refuse the same server.
+    #[tokio::test]
+    async fn release_reads_trust_the_configured_ca() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (ca_cert, ca_issuer) = ca("release test root", None);
+        let leaf_key = KeyPair::generate().unwrap();
+        let params =
+            CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+        let leaf = params.signed_by(&leaf_key, &ca_issuer).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der());
+        let config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.der().clone()], key.into())
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(stream).await {
+                        let mut buf = [0u8; 4096];
+                        let _ = tls.read(&mut buf).await;
+                        let _ = tls
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+                            .await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        let url = format!("https://127.0.0.1:{port}/raft/release");
+        let trusted = release_client(Some(ca_cert.pem().as_bytes()), None).unwrap();
+        assert!(
+            trusted
+                .get(&url)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+        let system = release_client(None, None).unwrap();
+        assert!(
+            system.get(&url).send().await.is_err(),
+            "the system roots accepted a test CA"
+        );
     }
 }

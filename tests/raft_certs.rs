@@ -153,7 +153,7 @@ fn config_as(dir: &Path, id: u64, members: &[(u64, u16)], mode: &str) -> Config 
     }
     let toml = format!(
         r#"
-data_dir = "{dir}"
+data_dir = '{dir}'
 suffix = "dc=example,dc=org"
 admin_password = "long-enough-pass"
 api_token = "{token}"
@@ -168,9 +168,9 @@ listen = "127.0.0.1:0"
 id = {id}
 secret = "{SECRET}"
 raft_listen = "127.0.0.1:{port}"
-raft_tls_cert = "{cert}"
-raft_tls_key = "{key}"
-raft_ca_file = "{ca}"
+raft_tls_cert = '{cert}'
+raft_tls_key = '{key}'
+raft_ca_file = '{ca}'
 auth = "{mode}"
 cluster_id = "{CLUSTER}"
 member_intermediates = ["{pin}"]
@@ -444,12 +444,12 @@ async fn certificate_mode_handshake_and_protocol_admission() {
     );
 }
 
-/// Two founding members, both in certificate mode: member 1 forms the cluster, member 2 is brought in by it.
-/// Each member's outbound Raft traffic presents its own certificate and no bearer is needed on the
-/// protocol routes. Replicates a write from the leader to the other member over real TLS.
-///
+/// Two founding members in certificate mode: member 1 forms the cluster, member 2 is brought in by it.
+/// A write on the leader reaches the other member over real TLS, with member certificates as the
+/// admission. Mutual authentication (checking that a peer's URI SAN is the member it dials) is not
+/// covered: the outbound client does not check it yet.
 #[tokio::test]
-async fn two_members_replicate_over_certificates_without_a_bearer() {
+async fn two_members_replicate_over_certificates() {
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let members = [(1, free_port()), (2, free_port())];
     // Member 2 first: the founder asks every member whether a cluster exists, and needs the answers.

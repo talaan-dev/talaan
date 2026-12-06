@@ -320,7 +320,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         dir = dir.with_forwarder(Arc::new(
             talaan_raft::forward::HttpForwarder::with_identity(
                 (**cl).clone(),
-                secret.clone(),
+                outbound_secret(c, secret),
                 raft_ca.as_deref(),
                 outbound_identity(cfg, c)?,
             )?,
@@ -381,6 +381,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 c.secret.as_deref().unwrap_or_default(),
                 raft_ca.as_deref(),
                 outbound_identity(cfg, c)?,
+                c.auth.as_str(),
             )
             .await?;
         }
@@ -392,7 +393,9 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 dir.clone(),
                 &cfg.data_dir,
                 talaan_raft::http::HttpNetwork::with_identity(
-                    secret.clone(),
+                    cfg.cluster
+                        .as_ref()
+                        .map_or_else(|| secret.clone(), |c| outbound_secret(c, secret)),
                     raft_ca.as_deref(),
                     match &cfg.cluster {
                         Some(c) => outbound_identity(cfg, c)?,
@@ -851,6 +854,27 @@ fn library_auth(c: &crate::config::ClusterConfig) -> talaan_raft::http::Auth {
     }
 }
 
+/// The cluster secret as outbound Raft traffic may send it: none in `certs` mode, where the member
+/// certificate is the only credential.
+#[cfg(feature = "raft")]
+fn outbound_secret(c: &crate::config::ClusterConfig, secret: &str) -> String {
+    if matches!(c.auth, crate::config::ClusterAuth::Certs) {
+        String::new()
+    } else {
+        secret.to_string()
+    }
+}
+
+/// `req` with the cluster secret as its bearer, except in `certs` mode, where it sends none.
+#[cfg(feature = "raft")]
+fn with_bearer(req: reqwest::RequestBuilder, mode: &str, secret: &str) -> reqwest::RequestBuilder {
+    if mode == "certs" {
+        req
+    } else {
+        req.bearer_auth(secret)
+    }
+}
+
 /// This member's client identity for outbound Raft traffic: its certificate, in the certificate modes.
 #[cfg(feature = "raft")]
 fn outbound_identity(
@@ -865,16 +889,16 @@ fn outbound_identity(
         .transpose()
 }
 
-/// The client for release reads. Only the certificate modes trust `cluster.raft_ca_file` and present
-/// the member certificate; secret mode keeps the system roots.
+/// The client for release reads. It trusts `cluster.raft_ca_file` whenever one is set, in every mode, as
+/// Raft traffic does; with none, the system roots. The member certificate is presented in the
+/// certificate modes only.
 #[cfg(feature = "raft")]
 fn release_client(
     cfg: &Config,
     c: &crate::config::ClusterConfig,
     raft_ca: Option<&[u8]>,
 ) -> Result<reqwest::Client, String> {
-    let ca = if c.auth.certs() { raft_ca } else { None };
-    raft_certs::release_client(ca, outbound_identity(cfg, c)?)
+    raft_certs::release_client(raft_ca, outbound_identity(cfg, c)?)
 }
 
 /// The certificate `raft_listen` serves: its own, else the HTTPS one; None with insecure_raft.
@@ -1432,17 +1456,13 @@ async fn refuse_if_cluster_exists(
 }
 
 /// What a founder reports when a peer refuses it, in the cluster's `mode`. In `secret` the peer
-/// refused the secret. In `certs` (and `both`) it refused this member's certificate: it was not
-/// admitted, or this member has been removed; `both` also checks the secret.
+/// refused the secret. In `certs` and `both` the certificate is the admission path, so it refused this
+/// member's certificate: it was not admitted, or this member has been removed.
 #[cfg(feature = "raft")]
 fn peer_refusal(peer: u64, mode: &str) -> String {
     match mode {
         "secret" => format!(
             "member {peer} refused the cluster secret: every member needs the same cluster.secret"
-        ),
-        "both" => format!(
-            "member {peer} refused this member: its certificate was not admitted (it may be removed, \
-             or not signed by a pinned intermediate); the cluster secret may also be wrong"
         ),
         _ => format!(
             "member {peer} refused this member: its certificate was not admitted (it may be removed, \
@@ -1461,10 +1481,7 @@ async fn ask_peer(
     mode: &'static str,
     timeout: std::time::Duration,
 ) -> Result<PeerAnswer, String> {
-    let r = match client
-        .get(url)
-        .bearer_auth(secret)
-        .timeout(timeout)
+    let r = match with_bearer(client.get(url).timeout(timeout), mode, secret)
         .send()
         .await
     {
@@ -1508,6 +1525,7 @@ async fn refuse_unless_cluster_exists(
     secret: &str,
     ca: Option<&[u8]>,
     identity: Option<reqwest::Identity>,
+    mode: &'static str,
 ) -> Result<(), String> {
     let client = talaan_raft::http::client_builder_with_identity(ca, identity)?
         .timeout(std::time::Duration::from_secs(3))
@@ -1515,7 +1533,7 @@ async fn refuse_unless_cluster_exists(
         .map_err(|e| e.to_string())?;
     for m in members.iter().filter(|(p, _)| **p != id).map(|(_, m)| m) {
         let url = format!("{}/raft/status", m.raft_url.trim_end_matches('/'));
-        let Ok(r) = client.get(&url).bearer_auth(secret).send().await else {
+        let Ok(r) = with_bearer(client.get(&url), mode, secret).send().await else {
             continue;
         };
         if let Ok(st) = r.json::<talaan_raft::Status>().await
@@ -2711,8 +2729,65 @@ mod peer_refusal_tests {
         assert!(certs.contains("certificate was not admitted"), "{certs}");
         let both = peer_refusal(2, "both");
         assert!(both.contains("certificate was not admitted"), "{both}");
-        assert!(both.contains("may also be wrong"), "{both}");
+        assert!(!both.contains("cluster secret"), "{both}");
         let secret = peer_refusal(2, "secret");
         assert!(secret.contains("refused the cluster secret"), "{secret}");
+    }
+
+    /// Accepts connections and records each request's head, answering 503 (not an answer yet).
+    async fn recorder(
+        listener: tokio::net::TcpListener,
+        seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = s.read(&mut buf).await.unwrap_or(0);
+            seen.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+        }
+    }
+
+    /// The founder's existence probe sends the cluster secret in `secret` and `both` only. In `certs`
+    /// the member certificate is the credential, so no request head carries the secret value.
+    #[tokio::test]
+    async fn certs_mode_probes_send_no_cluster_secret() {
+        const SECRET: &str = "cluster-secret-that-must-not-leave-in-certs-mode";
+        for (mode, sends) in [("certs", false), ("both", true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer = format!("http://{}", listener.local_addr().unwrap());
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            tokio::spawn(recorder(listener, seen.clone()));
+            let member = |raft_url: &str| talaan_raft::Member {
+                raft_url: raft_url.into(),
+                ldap_url: String::new(),
+                api_url: String::new(),
+            };
+            let members = std::collections::BTreeMap::from([
+                (1, member("http://127.0.0.1:1")),
+                (2, member(&peer)),
+            ]);
+            // The probe's answer is irrelevant here; only what it sent matters.
+            let _ = super::refuse_if_cluster_exists(
+                &members,
+                1,
+                SECRET,
+                None,
+                None,
+                mode,
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+            let heads = seen.lock().unwrap().clone();
+            assert!(!heads.is_empty(), "{mode}: no probe reached the recorder");
+            let leaked = heads.iter().any(|h| h.contains(SECRET));
+            assert_eq!(leaked, sends, "{mode}: the secret in a probe: {heads:?}");
+        }
     }
 }
