@@ -367,6 +367,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 c.secret.as_deref().unwrap_or_default(),
                 raft_ca.as_deref(),
                 outbound_identity(cfg, c)?,
+                c.auth.as_str(),
                 // Under the liveness probe's ~30 s: HTTP is not served while this waits.
                 std::time::Duration::from_secs(20),
             )
@@ -1379,6 +1380,7 @@ async fn refuse_if_cluster_exists(
     secret: &str,
     ca: Option<&[u8]>,
     identity: Option<reqwest::Identity>,
+    mode: &'static str,
     patience: std::time::Duration,
 ) -> Result<(), String> {
     let client = talaan_raft::http::client_builder_with_identity(ca, identity)?
@@ -1397,7 +1399,7 @@ async fn refuse_if_cluster_exists(
         for (peer, m) in members.iter().filter(|(p, _)| **p != id) {
             let (client, peer, secret) = (client.clone(), *peer, secret.to_string());
             let url = format!("{}/raft/status", m.raft_url.trim_end_matches('/'));
-            asks.spawn(async move { ask_peer(&client, &url, peer, &secret, each).await });
+            asks.spawn(async move { ask_peer(&client, &url, peer, &secret, mode, each).await });
         }
         let mut answers = Vec::new();
         while let Some(a) = asks.join_next().await {
@@ -1429,6 +1431,26 @@ async fn refuse_if_cluster_exists(
     }
 }
 
+/// What a founder reports when a peer refuses it, in the cluster's `mode`. In `secret` the peer
+/// refused the secret. In `certs` (and `both`) it refused this member's certificate: it was not
+/// admitted, or this member has been removed; `both` also checks the secret.
+#[cfg(feature = "raft")]
+fn peer_refusal(peer: u64, mode: &str) -> String {
+    match mode {
+        "secret" => format!(
+            "member {peer} refused the cluster secret: every member needs the same cluster.secret"
+        ),
+        "both" => format!(
+            "member {peer} refused this member: its certificate was not admitted (it may be removed, \
+             or not signed by a pinned intermediate); the cluster secret may also be wrong"
+        ),
+        _ => format!(
+            "member {peer} refused this member: its certificate was not admitted (it may be removed, \
+             or not signed by a pinned intermediate)"
+        ),
+    }
+}
+
 /// One peer's answer to a founder's question "is there a cluster?".
 #[cfg(feature = "raft")]
 async fn ask_peer(
@@ -1436,6 +1458,7 @@ async fn ask_peer(
     url: &str,
     peer: u64,
     secret: &str,
+    mode: &'static str,
     timeout: std::time::Duration,
 ) -> Result<PeerAnswer, String> {
     let r = match client
@@ -1451,9 +1474,7 @@ async fn ask_peer(
     };
     let status = r.status();
     if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-        return Err(format!(
-            "member {peer} refused the cluster secret: every member needs the same cluster.secret"
-        ));
+        return Err(peer_refusal(peer, mode));
     }
     // Not a success (503 while it starts, a proxy's error page): not an answer yet. It can't
     // vouch for "no cluster", so it counts like an unreachable member.
@@ -1804,6 +1825,7 @@ mod founder_tests {
             "s",
             None,
             None,
+            "secret",
             std::time::Duration::ZERO,
         )
         .await
@@ -1819,10 +1841,17 @@ mod founder_tests {
             silent.push(l); // kept open, never accepted: the kernel completes the handshake
         }
         let t = std::time::Instant::now();
-        let e =
-            super::refuse_if_cluster_exists(&seven, 1, "s", None, None, std::time::Duration::ZERO)
-                .await
-                .unwrap_err();
+        let e = super::refuse_if_cluster_exists(
+            &seven,
+            1,
+            "s",
+            None,
+            None,
+            "secret",
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
         assert!(e.contains("only 1 of 7 members"), "{e}");
         assert!(
             t.elapsed() < std::time::Duration::from_secs(2),
@@ -1864,6 +1893,7 @@ mod founder_tests {
             "s",
             None,
             None,
+            "secret",
             std::time::Duration::from_secs(5),
         )
         .await
@@ -1893,28 +1923,50 @@ mod founder_tests {
             }
         });
         let slow = std::collections::BTreeMap::from([(1, m(1)), (2, m(stall_port))]);
-        let e =
-            super::refuse_if_cluster_exists(&slow, 1, "s", None, None, std::time::Duration::ZERO)
-                .await
-                .unwrap_err();
+        let e = super::refuse_if_cluster_exists(
+            &slow,
+            1,
+            "s",
+            None,
+            None,
+            "secret",
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
         assert!(
             e.contains("only 1 of 2 members"),
             "a stalling body waits: {e}"
         );
         let three = std::collections::BTreeMap::from([(1, m(1)), (2, m(busy_port)), (3, m(19))]);
-        let e =
-            super::refuse_if_cluster_exists(&three, 1, "s", None, None, std::time::Duration::ZERO)
-                .await
-                .unwrap_err();
+        let e = super::refuse_if_cluster_exists(
+            &three,
+            1,
+            "s",
+            None,
+            None,
+            "secret",
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
         assert!(
             e.contains("only 1 of 3 members"),
             "a 503 waits, it does not abort: {e}"
         );
         let alone = std::collections::BTreeMap::from([(1, m(1))]);
         assert!(
-            super::refuse_if_cluster_exists(&alone, 1, "s", None, None, std::time::Duration::ZERO)
-                .await
-                .is_ok(),
+            super::refuse_if_cluster_exists(
+                &alone,
+                1,
+                "s",
+                None,
+                None,
+                "secret",
+                std::time::Duration::ZERO
+            )
+            .await
+            .is_ok(),
             "a single server forms"
         );
     }
@@ -2645,5 +2697,22 @@ mod tests {
         assert_eq!(gateway_group_dns_header(Form::Semicolon), Gw::Semicolon);
         assert_eq!(gateway_group_dns_header(Form::Json), Gw::Json);
         assert_eq!(gateway_group_dns_header(Form::Repeated), Gw::Repeated);
+    }
+}
+
+#[cfg(all(test, feature = "raft"))]
+mod peer_refusal_tests {
+    use super::peer_refusal;
+
+    #[test]
+    fn a_certificate_refusal_does_not_blame_the_secret() {
+        let certs = peer_refusal(2, "certs");
+        assert!(!certs.contains("cluster secret"), "{certs}");
+        assert!(certs.contains("certificate was not admitted"), "{certs}");
+        let both = peer_refusal(2, "both");
+        assert!(both.contains("certificate was not admitted"), "{both}");
+        assert!(both.contains("may also be wrong"), "{both}");
+        let secret = peer_refusal(2, "secret");
+        assert!(secret.contains("refused the cluster secret"), "{secret}");
     }
 }
