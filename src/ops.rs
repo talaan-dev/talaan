@@ -661,8 +661,14 @@ mod login_tests {
 fn leader_base(from: &str, raft_url: &str) -> Result<String, String> {
     let url = reqwest::Url::parse(raft_url)
         .map_err(|e| format!("the leader redirect {raft_url:?} is not a URL: {e}"))?;
-    let tls_before = from.starts_with("https://");
-    if !matches!(url.scheme(), "https" | "http") || (tls_before && url.scheme() != "https") {
+    // Url::parse lowercases the scheme, so `HTTPS://` counts as https.
+    let tls_before = reqwest::Url::parse(from).is_ok_and(|u| u.scheme() == "https");
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(format!(
+            "refusing to follow the leader redirect to {raft_url}: not an http(s) URL"
+        ));
+    }
+    if tls_before && url.scheme() != "https" {
         return Err(format!(
             "refusing to follow the leader redirect to {raft_url}: it drops https, and the cluster secret would be sent to it"
         ));
@@ -736,6 +742,8 @@ mod leader_redirect_tests {
             leader_base("http://t1:8080", "http://t2:8080").unwrap(),
             "http://t2:8080"
         );
+        let upper = leader_base("HTTPS://m1.example:7946", "http://m2.example:7946").unwrap_err();
+        assert!(upper.contains("drops https"), "{upper}");
         assert!(leader_base(from, "not a url").is_err());
         assert!(leader_base("http://t1:8080", "ftp://t2:8080").is_err());
     }

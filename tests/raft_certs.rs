@@ -722,7 +722,19 @@ async fn two_members(mode: &str) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
             "{:?}",
             refused.expect_err("no member certificate got a response")
         );
-        assert!(err.contains("CertificateRequired"), "{err}");
+        // The alert can surface as a reset instead, depending on the platform's TLS timing.
+        assert!(
+            [
+                "CertificateRequired",
+                "reset",
+                "aborted",
+                "BrokenPipe",
+                "10054"
+            ]
+            .iter()
+            .any(|k| err.contains(k)),
+            "{err}"
+        );
     }
 
     // A write on the follower goes to the leader (/raft/forward on member 1).
