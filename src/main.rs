@@ -434,7 +434,11 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
     let Some(cl) = &cfg.cluster else {
         return fail("this config has no [cluster] section");
     };
-    let secret = cl.secret.clone().unwrap_or_default();
+    // certs mode: the member certificate is the only credential, so the secret is not sent.
+    let secret = match cl.auth {
+        config::ClusterAuth::Certs => String::new(),
+        _ => cl.secret.clone().unwrap_or_default(),
+    };
     // This member's own Raft: its raft_url from the config (the name its certificate carries),
     // else this host's raft_listen, else the HTTP listener (which then serves /raft/*).
     let own = cl

@@ -655,8 +655,22 @@ mod login_tests {
     }
 }
 
-/// Call a member's `/raft/*` route with the cluster secret. A membership change sent to a
-/// follower is answered 409 with the leader; follow it once.
+/// The base URL of a leader named by a NotLeader redirect, if it is https. The cluster secret goes to it
+/// next, so a plain-HTTP redirect is refused.
+#[cfg(feature = "raft")]
+fn https_leader(raft_url: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(raft_url)
+        .map_err(|e| format!("the leader redirect {raft_url:?} is not a URL: {e}"))?;
+    if url.scheme() != "https" {
+        return Err(format!(
+            "refusing to follow the leader redirect to {raft_url}: it is not https, and the cluster secret would be sent to it"
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Call a member's `/raft/*` route with the cluster secret (none when `secret` is empty). A membership
+/// change sent to a follower is answered 409 with the leader; follow it once, over https only.
 #[cfg(feature = "raft")]
 pub async fn cluster_call(
     base: &str,
@@ -674,9 +688,10 @@ pub async fn cluster_call(
         .map_err(|e| e.to_string())?;
     let mut base = base.trim_end_matches('/').to_string();
     for first in [true, false] {
-        let mut req = client
-            .request(method.clone(), format!("{base}{path}"))
-            .bearer_auth(secret);
+        let mut req = client.request(method.clone(), format!("{base}{path}"));
+        if !secret.is_empty() {
+            req = req.bearer_auth(secret);
+        }
         if let Some(b) = &body {
             req = req.json(b);
         }
@@ -690,7 +705,7 @@ pub async fn cluster_call(
             Ok(MemberError::NotLeader(Some(m)))
                 if first && status == reqwest::StatusCode::CONFLICT =>
             {
-                base = m.raft_url.trim_end_matches('/').to_string();
+                base = https_leader(&m.raft_url)?;
             }
             Ok(e) => return Err(format!("{status}: {e}")),
             Err(_) if status == reqwest::StatusCode::UNAUTHORIZED => {
@@ -700,6 +715,22 @@ pub async fn cluster_call(
         }
     }
     Err("the leader changed while asking; try again".into())
+}
+
+#[cfg(all(test, feature = "raft"))]
+mod leader_redirect_tests {
+    use super::https_leader;
+
+    #[test]
+    fn only_an_https_leader_is_followed() {
+        assert_eq!(
+            https_leader("https://m2.example:7946/").unwrap(),
+            "https://m2.example:7946"
+        );
+        let plain = https_leader("http://m2.example:7946").unwrap_err();
+        assert!(plain.contains("not https"), "{plain}");
+        assert!(https_leader("not a url").is_err());
+    }
 }
 
 #[cfg(test)]
