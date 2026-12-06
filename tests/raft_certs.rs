@@ -172,6 +172,7 @@ raft_tls_cert = '{cert}'
 raft_tls_key = '{key}'
 raft_ca_file = '{ca}'
 auth = "{mode}"
+forward_writes = true
 cluster_id = "{CLUSTER}"
 member_intermediates = ["{pin}"]
 {member_list}"#,
@@ -444,89 +445,159 @@ async fn certificate_mode_handshake_and_protocol_admission() {
     );
 }
 
-/// Two founding members in certificate mode: member 1 forms the cluster, member 2 is brought in by it.
-/// A write on the leader reaches the other member over real TLS, with member certificates as the
-/// admission. Mutual authentication (checking that a peer's URI SAN is the member it dials) is not
-/// covered: the outbound client does not check it yet.
-#[tokio::test]
-async fn two_members_replicate_over_certificates() {
+/// Request heads seen by a member: (path, whether an Authorization header was present).
+type Seen = std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>;
+
+/// Start options whose observer records each Raft request's path and Authorization presence.
+fn recording() -> (Seen, server::StartOptions) {
+    let seen: Seen = Seen::default();
+    let sink = seen.clone();
+    let observer = server::RaftObserver(std::sync::Arc::new(
+        move |path: &str, headers: &axum::http::HeaderMap| {
+            sink.lock()
+                .unwrap()
+                .push((path.to_string(), headers.contains_key("authorization")));
+        },
+    ));
+    (
+        seen,
+        server::StartOptions {
+            raft_observer: Some(observer),
+            ..Default::default()
+        },
+    )
+}
+
+/// Two founding members in `mode`. Member 1 leads; a write on the leader replicates to member 2 over TLS,
+/// and a write on member 2 is forwarded to the leader. Returns what each member saw on the Raft routes.
+async fn two_members(mode: &str) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let members = [(1, free_port()), (2, free_port())];
+    let (seen1, opts1) = recording();
+    let (seen2, opts2) = recording();
     // Member 2 first: the founder asks every member whether a cluster exists, and needs the answers.
-    let two = server::start(&config_as(d2.path(), 2, &members, "certs"))
+    let two = server::start_with(&config_as(d2.path(), 2, &members, mode), &opts2)
         .await
         .expect("member 2");
-    let one = server::start(&config_as(d1.path(), 1, &members, "certs"))
+    let one = server::start_with(&config_as(d1.path(), 1, &members, mode), &opts1)
         .await
         .expect("member 1");
     let cl = one.cluster.clone().expect("clustered");
     wait_for_leader(cl.raft().expect("started")).await;
 
-    // The leader writes; member 2 must see the entry through the log. Directory calls block on the Raft
-    // runtime, so they run on blocking threads. The base entries appear once the cluster has bootstrapped,
-    // so the write is retried until the leader takes it.
-    let dn = "uid=ann,ou=people,dc=example,dc=org";
-    let leader = one.directory.clone();
-    let wrote = tokio::task::spawn_blocking(move || {
-        let admin = talaan_core::Principal::Admin("cn=test".into());
-        let ou = || {
-            talaan_core::Entry::new("ou=people,dc=example,dc=org")
-                .with("objectClass", &["organizationalUnit"])
-                .with("ou", &["people"])
+    // Directory calls block on the Raft runtime, so they run on blocking threads. The base entries
+    // appear once the cluster has bootstrapped, so a write is retried until it is taken.
+    let write =
+        |dir: std::sync::Arc<talaan_core::Directory>, dn: &'static str, uid: &'static str| {
+            tokio::task::spawn_blocking(move || {
+                let admin = talaan_core::Principal::Admin("cn=test".into());
+                let ou = || {
+                    talaan_core::Entry::new("ou=people,dc=example,dc=org")
+                        .with("objectClass", &["organizationalUnit"])
+                        .with("ou", &["people"])
+                };
+                let user = || {
+                    talaan_core::Entry::new(dn)
+                        .with("objectClass", &["inetOrgPerson"])
+                        .with("uid", &[uid])
+                        .with("cn", &["Test"])
+                        .with("sn", &["T"])
+                        .with("userPassword", &["test-password-1"])
+                };
+                let mut last = Err("no attempt".to_string());
+                for _ in 0..100 {
+                    let _ = dir.add(&admin, ou());
+                    match dir.add(&admin, user()) {
+                        Ok(_) => return Ok(()),
+                        Err(e) => last = Err(format!("{e:?}")),
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                last
+            })
         };
-        let user = || {
-            talaan_core::Entry::new(dn)
-                .with("objectClass", &["inetOrgPerson"])
-                .with("uid", &["ann"])
-                .with("cn", &["Ann"])
-                .with("sn", &["A"])
-                .with("userPassword", &["ann-password-1"])
-        };
-        let mut last = Err("no attempt".to_string());
-        for _ in 0..100 {
-            let _ = leader.add(&admin, ou());
-            match leader.add(&admin, user()) {
-                Ok(_) => return Ok(()),
-                Err(e) => last = Err(format!("{e:?}")),
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        last
-    })
-    .await
-    .unwrap();
+    let ann = "uid=ann,ou=people,dc=example,dc=org";
+    let wrote = write(one.directory.clone(), ann, "ann").await.unwrap();
     assert!(wrote.is_ok(), "the leader accepts the write: {wrote:?}");
 
+    // Member 2 sees the entry through the log.
     let follower = two.directory.clone();
-    let mut seen = false;
+    let mut seen_ann = false;
     for _ in 0..100 {
         let f = follower.clone();
         let found = tokio::task::spawn_blocking(move || {
             let admin = talaan_core::Principal::Admin("cn=test".into());
             let filter = talaan_core::domain::filter::parse("(objectClass=*)").unwrap();
-            f.search(&admin, dn, talaan_core::Scope::Base, &filter, &[], None)
+            f.search(&admin, ann, talaan_core::Scope::Base, &filter, &[], None)
                 .map(|v| v.len())
         })
         .await
         .unwrap();
         if found == Ok(1) {
-            seen = true;
+            seen_ann = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(seen, "member 2 never received the write");
+    assert!(seen_ann, "member 2 never received the write");
 
-    // Member 1's certificate reaches member 2's protocol routes with no bearer on the request.
-    let member1 = client(
-        two.raft_addr.expect("raft listener"),
-        "m1-chain.pem",
-        "m1.key",
+    // A write on the follower goes to the leader (/raft/forward on member 1).
+    let bob = write(
+        two.directory.clone(),
+        "uid=bob,ou=people,dc=example,dc=org",
+        "bob",
+    )
+    .await
+    .unwrap();
+    assert!(bob.is_ok(), "the follower forwards the write: {bob:?}");
+
+    let heads1 = seen1.lock().unwrap().clone();
+    let heads2 = seen2.lock().unwrap().clone();
+    (heads1, heads2)
+}
+
+/// The Raft requests that carry cluster traffic: append, vote and forward.
+fn cluster_requests(heads: &[(String, bool)]) -> Vec<(String, bool)> {
+    heads
+        .iter()
+        .filter(|(p, _)| matches!(p.as_str(), "/raft/append" | "/raft/vote" | "/raft/forward"))
+        .cloned()
+        .collect()
+}
+
+/// In certificate mode the member certificate is the only credential: no cluster request carries an
+/// Authorization header, and the replication and the forward still happen over TLS.
+#[tokio::test]
+async fn two_members_replicate_over_certificates() {
+    let (heads1, heads2) = two_members("certs").await;
+    assert!(
+        heads2.iter().any(|(p, _)| p == "/raft/append"),
+        "no append reached member 2: {heads2:?}"
     );
-    let status = member1
-        .get(url(members[1].1, "/raft/status"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(status.status(), 200);
+    assert!(
+        heads1.iter().any(|(p, _)| p == "/raft/forward"),
+        "no forward reached the leader: {heads1:?}"
+    );
+    for (path, auth) in cluster_requests(&heads1)
+        .into_iter()
+        .chain(cluster_requests(&heads2))
+    {
+        assert!(!auth, "certs mode sent an Authorization header on {path}");
+    }
+}
+
+/// In `both` the cluster secret still travels as a bearer on the cluster requests.
+#[tokio::test]
+async fn two_members_replicate_in_both_mode_with_the_secret() {
+    let (heads1, heads2) = two_members("both").await;
+    assert!(
+        heads2.iter().any(|(p, _)| p == "/raft/append"),
+        "no append reached member 2: {heads2:?}"
+    );
+    for (path, auth) in cluster_requests(&heads1)
+        .into_iter()
+        .chain(cluster_requests(&heads2))
+    {
+        assert!(auth, "both mode sent no Authorization header on {path}");
+    }
 }

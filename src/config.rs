@@ -117,8 +117,8 @@ pub struct ClusterConfig {
     pub members: std::collections::BTreeMap<String, ClusterMember>,
     /// Which credentials Raft accepts (design 3.3). `secret` (default): the cluster secret. `both`
     /// and `certs`: certificate mode, where the Raft listener requires a member certificate and
-    /// plain HTTP is refused. Certificate mode still checks the cluster secret: talaan-raft's routes
-    /// always do.
+    /// plain HTTP is refused. In `certs` the cluster secret is neither sent on Raft traffic nor checked
+    /// by the Raft routes; it is still required (32+ characters) for the other modes and for membership.
     #[serde(default)]
     pub auth: ClusterAuth,
     /// The cluster's UUID (lowercase), which every member certificate carries in its URI SAN.
@@ -137,8 +137,8 @@ pub struct ClusterConfig {
 pub enum ClusterAuth {
     #[default]
     Secret,
-    /// Currently behaves exactly like `Certs`: the same TLS listener and member-certificate checks.
-    /// It does not yet accept bearer-only members beside certificate members.
+    /// The TLS listener requires a member certificate. The Raft routes admit a member certificate or the
+    /// cluster secret, and outbound Raft traffic sends the secret as well as the certificate.
     Both,
     Certs,
 }

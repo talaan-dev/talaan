@@ -387,6 +387,8 @@ fn serve(path: Option<&Path>, args: ServeArgs) -> ExitCode {
                 seed_from: args
                     .seed_from
                     .or_else(|| std::env::var_os("TALAAN_SEED_FROM").map(PathBuf::from)),
+                #[cfg(feature = "raft")]
+                raft_observer: None,
             },
         )
         .await

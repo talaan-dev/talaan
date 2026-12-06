@@ -65,9 +65,28 @@ pub fn open_store(cfg: &Config) -> Result<RedbStore, String> {
     })
 }
 
+/// A test seam: sees the path and headers of every request on the Raft routes before admission.
+#[cfg(feature = "raft")]
+#[derive(Clone)]
+pub struct RaftObserver(pub Arc<RaftObserveFn>);
+
+/// The callback type behind [`RaftObserver`].
+#[cfg(feature = "raft")]
+pub type RaftObserveFn = dyn Fn(&str, &axum::http::HeaderMap) + Send + Sync;
+
+#[cfg(feature = "raft")]
+impl std::fmt::Debug for RaftObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RaftObserver")
+    }
+}
+
 /// How `talaan serve` was asked to start.
 #[derive(Debug, Default, Clone)]
 pub struct StartOptions {
+    /// Observes the Raft requests this member receives (tests use it to see the headers on the wire).
+    #[cfg(feature = "raft")]
+    pub raft_observer: Option<RaftObserver>,
     /// Start a new cluster from an existing single server's data file (member 1 only).
     pub seed_from: Option<std::path::PathBuf>,
     /// `seed_from` came from TALAAN_SEED_FROM: safe to leave set, so it only acts on the founder
@@ -574,7 +593,16 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             // On the HTTP port unless Raft has its own (or while moving there). Never in certificate
             // mode: the config refuses the layouts that would put Raft on plain HTTP.
             if !c.auth.certs() && (c.raft_listen.is_none() || c.raft_on_http_port) {
-                let routes = raft_routes(cfg, r, cl, secret, dir.clone(), c, raft_ca.as_deref())?;
+                let routes = raft_routes(
+                    cfg,
+                    r,
+                    cl,
+                    secret,
+                    dir.clone(),
+                    c,
+                    raft_ca.as_deref(),
+                    start.raft_observer.as_ref(),
+                )?;
                 app = app.merge(routes);
             }
         }
@@ -724,7 +752,16 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             let l = c.raft_listen.as_deref().unwrap_or_default();
             let listener = bind(l).await?;
             let addr = listener.local_addr().map_err(|e| e.to_string())?;
-            let app = raft_routes(cfg, r, cl, secret, dir.clone(), c, raft_ca.as_deref())?;
+            let app = raft_routes(
+                cfg,
+                r,
+                cl,
+                secret,
+                dir.clone(),
+                c,
+                raft_ca.as_deref(),
+                start.raft_observer.as_ref(),
+            )?;
             if c.auth.certs() {
                 // Certificate mode: TLS that requires a member certificate. The config guarantees
                 // the certificate, the key and the CA are set and that Raft is not on plain HTTP.
@@ -809,6 +846,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
 /// The Raft routes of this member: the library's, with the certificate-mode fields on `/raft/status`.
 /// Secret-checked on every route; a request with a certificate identity is also checked for revocation.
 #[cfg(feature = "raft")]
+#[allow(clippy::too_many_arguments)]
 fn raft_routes(
     cfg: &Config,
     r: &talaan_raft::TalaanRaft,
@@ -817,6 +855,7 @@ fn raft_routes(
     dir: Arc<talaan_core::Directory>,
     c: &crate::config::ClusterConfig,
     raft_ca: Option<&[u8]>,
+    observer: Option<&RaftObserver>,
 ) -> Result<axum::Router, String> {
     let auth = library_auth(c);
     let release = release_client(cfg, c, raft_ca)?;
@@ -840,7 +879,19 @@ fn raft_routes(
         accepted_member_spki: c.member_intermediates.clone(),
         cert_issuer_spki: raft_cert(cfg, c).and_then(|(cert, _)| raft_certs::cert_issuer_pin(cert)),
     };
-    Ok(raft_certs::status_layer(routes, fields))
+    let routes = raft_certs::status_layer(routes, fields);
+    Ok(match observer.cloned() {
+        Some(RaftObserver(seen)) => routes.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let seen = seen.clone();
+                async move {
+                    seen(req.uri().path(), req.headers());
+                    next.run(req).await
+                }
+            },
+        )),
+        None => routes,
+    })
 }
 
 /// The library's admission for the Raft routes: the secret, a member certificate, or either.
@@ -2786,8 +2837,17 @@ mod peer_refusal_tests {
             .await;
             let heads = seen.lock().unwrap().clone();
             assert!(!heads.is_empty(), "{mode}: no probe reached the recorder");
-            let leaked = heads.iter().any(|h| h.contains(SECRET));
-            assert_eq!(leaked, sends, "{mode}: the secret in a probe: {heads:?}");
+            let authorized = heads
+                .iter()
+                .any(|h| h.to_ascii_lowercase().contains("authorization:"));
+            assert_eq!(
+                authorized, sends,
+                "{mode}: an Authorization header on a probe: {heads:?}"
+            );
+            assert!(
+                !heads.iter().any(|h| h.contains(SECRET)) || sends,
+                "{mode}: the secret value on a probe: {heads:?}"
+            );
         }
     }
 }
