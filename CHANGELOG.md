@@ -30,8 +30,9 @@ All notable changes to this project are documented here. The format follows
   member certificate is the admission. The secret is still required in configuration.
 - Membership changes (add, remove, set addresses) are refused in certificate mode: operator certificates
   that would authorise them are not in this build. Use `cluster.auth = "secret"` for membership changes.
-- `cluster.auth = "both"` admits a member certificate or the cluster secret on the Raft routes, and sends the
-  secret on outbound Raft traffic.
+- `cluster.auth = "both"` sends the cluster secret and the member certificate on outbound Raft traffic. Inbound
+  admission currently needs a member certificate at the TLS handshake, so the secret-only path is not reachable
+  through the binary until the listener allows it.
 - The `https://` rule applies once membership changes are enabled (a joining or re-addressed member's `raft_url`).
 
 ## [0.7.1] - 2026-12-05

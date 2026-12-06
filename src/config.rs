@@ -137,8 +137,8 @@ pub struct ClusterConfig {
 pub enum ClusterAuth {
     #[default]
     Secret,
-    /// The TLS listener requires a member certificate. The Raft routes admit a member certificate or the
-    /// cluster secret, and outbound Raft traffic sends the secret as well as the certificate.
+    /// Outbound Raft traffic sends the cluster secret and the member certificate. Inbound, the TLS listener
+    /// requires a member certificate at the handshake, so the secret-only path is not reachable yet.
     Both,
     Certs,
 }

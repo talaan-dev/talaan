@@ -2,7 +2,8 @@
 //! listener over TLS, with a chain generated at test time (never committed keys). Covers: plain HTTP
 //! is refused, a member certificate is answered with the mode and the pins, a certificate that names
 //! no member or chains without a pinned intermediate is refused, and a revoked member is refused on
-//! the live server. Several members are not covered: talaan-raft cannot send a client certificate yet.
+//! the live server. With `test-hooks`, two founding members replicate over TLS in certificate and both
+//! mode, and the header observer checks what each member's Raft routes receive.
 #![cfg(all(feature = "raft", feature = "ldaps"))]
 
 use rcgen::{
@@ -217,7 +218,56 @@ async fn wait_for_leader(raft: &talaan_raft::TalaanRaft) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    #[cfg(feature = "test-hooks")]
+    {
+        let log = trace_log();
+        let tail: Vec<&str> = log.lines().collect();
+        let from = tail.len().saturating_sub(300);
+        panic!(
+            "the founding member never became leader. status: {:?}\n--- last {} trace lines \
+             (talaan, talaan_raft, openraft at debug) ---\n{}",
+            talaan_raft::status(raft),
+            tail.len() - from,
+            tail[from..].join("\n")
+        );
+    }
+    #[cfg(not(feature = "test-hooks"))]
     panic!("the founding member never became leader");
+}
+
+/// Test-only trace capture: talaan, talaan-raft and openraft at debug, into memory. A failing wait
+/// for leadership prints the tail, so the CI log shows what Raft did (RPC errors, elections).
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Default)]
+struct TraceBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+#[cfg(feature = "test-hooks")]
+impl std::io::Write for TraceBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+fn trace_log() -> String {
+    static BUF: OnceLock<TraceBuf> = OnceLock::new();
+    let buf = BUF.get_or_init(|| {
+        let buf = TraceBuf::default();
+        let writer = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_env_filter("talaan=debug,talaan_raft=debug,openraft=debug")
+            .finish();
+        let _ = tracing::subscriber::set_global_default(sub);
+        buf
+    });
+    String::from_utf8_lossy(&buf.0.lock().unwrap()).into_owned()
 }
 
 #[tokio::test]
@@ -474,6 +524,7 @@ fn recording() -> (Seen, server::StartOptions) {
 /// and a write on member 2 is forwarded to the leader. Returns what each member saw on the Raft routes.
 #[cfg(feature = "test-hooks")]
 async fn two_members(mode: &str) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
+    trace_log();
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let members = [(1, free_port()), (2, free_port())];
     let (seen1, opts1) = recording();
