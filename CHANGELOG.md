@@ -18,13 +18,14 @@ All notable changes to this project are documented here. The format follows
 - A `cluster.raft_ca_file` that is the committed test root (`testdata/raft-e2e/ca.pem`) is refused at start.
 
 ### Changed
-- The cluster build depends on talaan-raft at a git revision (237f47e, talaan-raft#20) until talaan-raft 0.7.0 is published.
+- The cluster build depends on talaan-raft at a git revision (45d97e5, talaan-raft#22) until talaan-raft 0.7.0 is published.
 - The package version is 0.8.0 (the version gate needs it to pass for this build).
 
 ### Limits
-- Certificate mode with several founding members is not yet verified end to end: a member's certificate needs a
-  URI SAN (its identity) and a DNS SAN (its `raft_url` host), and talaan-raft's peer check refuses more than one
-  SAN today. The two-member test is ignored until that is fixed. Joins in this mode are refused at start.
+- Certificate mode with several founding members replicates a write between two members in a test over
+  certificates (talaan-raft 45d97e5). Mutual member authentication is not complete: the outbound client does not
+  yet check that the peer's URI SAN matches the member it dials (a tracked release gate). Joins in this mode are
+  refused at start.
 - The cluster secret is still checked in certificate mode.
 - Membership changes (add, remove, set addresses) are refused in certificate mode: operator certificates
   that would authorise them are not in this build. Use `cluster.auth = "secret"` for membership changes.

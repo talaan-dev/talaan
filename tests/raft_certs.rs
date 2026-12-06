@@ -448,9 +448,6 @@ async fn certificate_mode_handshake_and_protocol_admission() {
 /// Each member's outbound Raft traffic presents its own certificate and no bearer is needed on the
 /// protocol routes. Replicates a write from the leader to the other member over real TLS.
 ///
-/// Ignored until talaan-raft accepts a single leaf that carries both the member URI SAN and the DNS SAN
-/// of its raft_url (its peer_identity check currently refuses any leaf with more than one SAN).
-#[ignore = "needs talaan-raft SAN fix"]
 #[tokio::test]
 async fn two_members_replicate_over_certificates_without_a_bearer() {
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
