@@ -6,6 +6,36 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Certificate mode for Raft (`cluster.auth = "both"` or `"certs"`, talaan-raft 0.7.0): the Raft listener
+  accepts TLS only and requires a member certificate chained to a pinned intermediate
+  (`cluster.member_intermediates`, `cluster.cluster_id`). Raft is refused on plain HTTP in this mode, and
+  `/raft/status` reports `mode`, `accepted_member_spki` and `cert_issuer_spki`.
+- Every member polls the others' release every 10 s, for the version gate (minimum release 0.8.0).
+- In `certs` and `both` the binary serves talaan-raft's certificate-aware routers (`router_with_auth`, with the
+  member certificate as the admission) and presents the member certificate on outbound Raft traffic and
+  forwarded writes.
+- A `cluster.raft_ca_file` that is the committed test root (`testdata/raft-e2e/ca.pem`) is refused at start.
+
+### Changed
+- The cluster build depends on talaan-raft at a git revision (fa3d734, talaan-raft#25) until talaan-raft 0.7.0 is published.
+- The package version is 0.8.0 (the version gate needs it to pass for this build).
+- The CLI's cluster commands send no cluster secret in `certs` mode and refuse a leader redirect from https to plain HTTP.
+
+### Limits
+- Certificate mode with several founding members replicates a write between two members in a test over
+  certificates (talaan-raft fa3d734). Mutual member authentication is not complete (tracked release gates),
+  including that the outbound client does not yet check that the peer's URI SAN matches the member it dials.
+  Joins in this mode are refused at start.
+- In `certs` mode the cluster secret is not sent on Raft traffic and the Raft routes do not check it; the
+  member certificate is the admission. The secret is still required in configuration.
+- Membership changes (add, remove, set addresses) are refused in certificate mode: operator certificates
+  that would authorise them are not in this build. Use `cluster.auth = "secret"` for membership changes.
+- `cluster.auth = "both"` sends the cluster secret and the member certificate on outbound Raft traffic. Inbound
+  admission currently needs a member certificate at the TLS handshake, so the secret-only path is not reachable
+  through the binary until the listener allows it.
+- The `https://` rule applies once membership changes are enabled (a joining or re-addressed member's `raft_url`).
+
 ## [0.7.1] - 2026-12-05
 
 ### Security
