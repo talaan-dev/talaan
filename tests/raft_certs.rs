@@ -1,26 +1,114 @@
 //! Certificate mode against a real server (design 2.4, 5.0): one founding member serving its Raft
-//! listener over TLS, with the test-only chain in testdata/raft-e2e. Covers: plain HTTP is refused,
-//! a member certificate is answered with the mode and the pins, a certificate that names no member
-//! or chains without a pinned intermediate is refused, and a revoked member is refused on the live
-//! server. Several members are not covered: talaan-raft cannot send a client certificate yet.
+//! listener over TLS, with a chain generated at test time (never committed keys). Covers: plain HTTP
+//! is refused, a member certificate is answered with the mode and the pins, a certificate that names
+//! no member or chains without a pinned intermediate is refused, and a revoked member is refused on
+//! the live server. Several members are not covered: talaan-raft cannot send a client certificate yet.
 #![cfg(all(feature = "raft", feature = "ldaps"))]
 
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    SanType,
+};
 use std::net::{SocketAddr, TcpListener as StdListener};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 use talaan::config::{Config, is_spki_pin};
+use talaan::raft_certs::pin_of;
 use talaan::server;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const CLUSTER: &str = "6f1c2f5e-8d7a-4c3b-9a21-0e5d7b8c9a10";
 const SECRET: &str = "cluster-secret-for-the-certificate-test-only-0123";
-/// The pin of the test intermediate (testdata/raft-e2e/int.pem).
-const PIN: &str = "sha256/ti3gJHLbSbpgrEwfxQkad4vfmS1PeVn1Yga+DHPCJgI=";
+
+/// The test PKI, written once per test process: a root, a member intermediate under it, and leaves.
+struct Pki {
+    dir: tempfile::TempDir,
+    /// The pin of the intermediate, in the config form.
+    pin: String,
+}
+
+static PKI: OnceLock<Pki> = OnceLock::new();
+
+fn pki() -> &'static Pki {
+    PKI.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, root_issuer) = ca("talaan raft test root (test only)", None);
+        let (int, int_issuer) = ca(
+            "talaan raft test member intermediate (test only)",
+            Some(&root_issuer),
+        );
+        let write = |name: &str, body: String| std::fs::write(dir.path().join(name), body).unwrap();
+        write("ca.pem", root.pem());
+        write("int.pem", int.pem());
+        let member = |name: &str,
+                      sans: Vec<SanType>,
+                      ekus: Vec<ExtendedKeyUsagePurpose>,
+                      issuer: &Issuer<'_, KeyPair>| {
+            let key = KeyPair::generate().unwrap();
+            let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+            p.subject_alt_names = sans;
+            p.extended_key_usages = ekus;
+            let cert = p.signed_by(&key, issuer).unwrap();
+            write(&format!("{name}.pem"), cert.pem());
+            write(&format!("{name}.key"), key.serialize_pem());
+            cert
+        };
+        let uri = |n: u32| {
+            SanType::URI(
+                format!("urn:talaan:{CLUSTER}:member:{n}")
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let dns = |h: &str| SanType::DnsName(h.try_into().unwrap());
+        let client = || vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let m1 = member(
+            "m1",
+            vec![uri(1), dns("localhost")],
+            vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ],
+            &int_issuer,
+        );
+        let m2 = member("m2", vec![uri(2)], client(), &int_issuer);
+        let nomember = member("nomember", vec![dns("client.test")], client(), &int_issuer);
+        let direct = member("direct", vec![uri(3)], client(), &root_issuer);
+        write("m1-chain.pem", format!("{}{}", m1.pem(), int.pem()));
+        write("m2-chain.pem", format!("{}{}", m2.pem(), int.pem()));
+        write(
+            "nomember-chain.pem",
+            format!("{}{}", nomember.pem(), int.pem()),
+        );
+        write("direct-chain.pem", direct.pem());
+        let pin = pin_of(int.der()).unwrap();
+        Pki { dir, pin }
+    })
+}
+
+/// A CA called `name`, signed by `parent` or self-signed.
+fn ca(
+    name: &str,
+    parent: Option<&Issuer<'_, KeyPair>>,
+) -> (rcgen::Certificate, Issuer<'static, KeyPair>) {
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    p.distinguished_name.push(DnType::CommonName, name);
+    let cert = match parent {
+        Some(issuer) => p.signed_by(&key, issuer).unwrap(),
+        None => p.self_signed(&key).unwrap(),
+    };
+    (cert, Issuer::new(p, key))
+}
+
+fn pin() -> &'static str {
+    &pki().pin
+}
 
 fn fixture(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata/raft-e2e")
-        .join(name)
+    pki().dir.path().join(name)
 }
 
 fn free_port() -> u16 {
@@ -54,7 +142,7 @@ raft_tls_key = "{key}"
 raft_ca_file = "{ca}"
 auth = "{mode}"
 cluster_id = "{CLUSTER}"
-member_intermediates = ["{PIN}"]
+member_intermediates = ["{pin}"]
 
 [cluster.members."1"]
 raft_url = "https://localhost:{port}"
@@ -66,6 +154,7 @@ api_url = "http://localhost:8080"
         cert = fixture("m1-chain.pem").display(),
         key = fixture("m1.key").display(),
         ca = fixture("ca.pem").display(),
+        pin = pin(),
     );
     let path = dir.join("talaan.toml");
     std::fs::write(&path, toml).unwrap();
@@ -143,9 +232,9 @@ async fn certificate_mode_refuses_plain_http_unnamed_and_revoked_members() {
     let st: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(st["mode"], "certs");
     assert_eq!(st["release"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(st["accepted_member_spki"], serde_json::json!([PIN]));
+    assert_eq!(st["accepted_member_spki"], serde_json::json!([pin()]));
     // The pin the server computes from its own chain equals the one openssl gives for the intermediate.
-    assert_eq!(st["cert_issuer_spki"], PIN);
+    assert_eq!(st["cert_issuer_spki"], pin());
 
     // 3. A certificate that names no member (DNS SAN only) is refused on the Raft routes.
     let unnamed = client(addr, "nomember-chain.pem", "nomember.key")
@@ -278,5 +367,53 @@ async fn refuse_membership_changes(mode: &str) {
 
 #[test]
 fn the_test_pin_is_in_the_config_form() {
-    assert!(is_spki_pin(PIN));
+    assert!(is_spki_pin(pin()));
+}
+
+/// The binary's real client-certificate verifier decides who reaches the library's gate: a client with no
+/// certificate never completes the handshake, and a member certificate is admitted by the library's
+/// certificate-only admission (not 401). No PeerIdentity is injected anywhere in this test.
+#[tokio::test]
+async fn certificate_mode_handshake_and_protocol_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let run = server::start(&config(dir.path(), port, "certs"))
+        .await
+        .expect("start");
+    let addr = run.raft_addr.expect("raft listener");
+    let cl = run.cluster.clone().expect("clustered");
+    wait_for_leader(cl.raft().expect("started")).await;
+
+    // No client certificate: the handshake is refused, even with the cluster secret.
+    let bare = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(
+            &std::fs::read(fixture("ca.pem")).unwrap(),
+        )
+        .unwrap()])
+        .resolve("localhost", addr)
+        .build()
+        .unwrap();
+    assert!(
+        bare.get(url(port, "/raft/status"))
+            .bearer_auth(SECRET)
+            .send()
+            .await
+            .is_err(),
+        "a client without a certificate completed the handshake"
+    );
+
+    // A member certificate passes the handshake and the library's certificate admission.
+    let member = client(addr, "m2-chain.pem", "m2.key");
+    let append = member
+        .post(url(port, "/raft/append"))
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(
+        append.status(),
+        401,
+        "the member certificate was not admitted"
+    );
 }

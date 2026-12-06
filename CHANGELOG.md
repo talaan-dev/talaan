@@ -24,7 +24,7 @@ All notable changes to this project are documented here. The format follows
 - Membership changes (add, remove, set addresses) are refused in certificate mode: operator certificates
   that would authorise them are not in this build. Use `cluster.auth = "secret"` for membership changes.
 - `cluster.auth = "both"` currently behaves exactly like `"certs"`.
-- A joining or re-addressed member's `raft_url` must be `https://` in certificate mode.
+- The `https://` rule applies once membership changes are enabled (a joining or re-addressed member's `raft_url`).
 
 ## [0.7.1] - 2026-12-05
 

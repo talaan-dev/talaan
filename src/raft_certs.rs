@@ -123,9 +123,10 @@ impl Listener for RaftListener {
 /// Serve `app` (the Raft routes) on `l` in the background. Every request gets its connection's
 /// [`PeerIdentity`]; a connection whose certificate names no member gets 403 before any route.
 pub fn serve(app: axum::Router, l: RaftListener) {
+    // The last layer is outermost: identity runs first, then the membership guard.
     let app = app
-        .layer(axum::middleware::from_fn(attach_identity))
-        .layer(axum::middleware::from_fn(membership_guard));
+        .layer(axum::middleware::from_fn(membership_guard))
+        .layer(axum::middleware::from_fn(attach_identity));
     tokio::spawn(async move {
         let make = app.into_make_service_with_connect_info::<RaftPeer>();
         if let Err(e) = axum::serve(l, make).await {
@@ -290,13 +291,12 @@ const RELEASE_POLL: Duration = Duration::from_secs(10);
 const _: () = assert!(RELEASE_POLL.as_secs() < talaan_raft::RELEASE_MAX_AGE.as_secs());
 
 /// Ask the other members for their release every [`RELEASE_POLL`], in the background (design 2.11).
-/// `ca` verifies their `https://` addresses (the cluster CA, when set).
+/// `client` comes from [`release_client`].
 pub fn spawn_release_poll(
     raft: talaan_raft::TalaanRaft,
     access: Arc<talaan_raft::Access>,
-    ca: Option<&[u8]>,
-) -> Result<(), String> {
-    let client = talaan_raft::release_client(ca)?;
+    client: reqwest::Client,
+) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RELEASE_POLL);
         loop {
@@ -304,7 +304,23 @@ pub fn spawn_release_poll(
             talaan_raft::poll_releases(&raft, &access, &client).await;
         }
     });
-    Ok(())
+}
+
+/// The client that reads other members' releases: it trusts `ca` (the cluster CA, when set) and, when
+/// `identity` gives this member's certificate and key, presents them. A certificate-mode listener asks
+/// for a client certificate at the handshake, so peers refuse a read without one.
+pub fn release_client(
+    ca: Option<&[u8]>,
+    identity: Option<(&Path, &Path)>,
+) -> Result<reqwest::Client, String> {
+    let identity = identity
+        .map(|(cert, key)| {
+            let mut pem = std::fs::read(cert).map_err(|e| format!("{}: {e}", cert.display()))?;
+            pem.extend(std::fs::read(key).map_err(|e| format!("{}: {e}", key.display()))?);
+            reqwest::Identity::from_pem(&pem).map_err(|e| format!("raft client identity: {e}"))
+        })
+        .transpose()?;
+    talaan_raft::release_client_with_identity(ca, identity)
 }
 
 /// The `/raft/status` fields for the certificate mode (design 2.9, 4.4).
@@ -365,8 +381,21 @@ pub fn cert_issuer_pin(cert: &Path) -> Option<String> {
         .and_then(|c| pin_of(c.as_ref()))
 }
 
+/// SPKI pins of the CA certificates committed under testdata/raft-e2e (`ca.pem`). Their keys are in the
+/// repository, so a cluster anchored on one would accept anyone holding those keys.
+pub const COMMITTED_TEST_ROOT_PINS: &[&str] =
+    &["sha256/VAlKl85czAtAxqdQJ4xCtFRxuYFAOQhbZd1CNCUwrU0="];
+
+/// Whether the first certificate in `ca` is one of [`COMMITTED_TEST_ROOT_PINS`].
+pub fn is_committed_test_root(ca: &Path) -> bool {
+    read_certs(ca)
+        .ok()
+        .and_then(|c| pin_of(c[0].as_ref()))
+        .is_some_and(|p| COMMITTED_TEST_ROOT_PINS.contains(&p.as_str()))
+}
+
 /// `sha256/<base64>` of a certificate's SubjectPublicKeyInfo.
-fn pin_of(der: &[u8]) -> Option<String> {
+pub fn pin_of(der: &[u8]) -> Option<String> {
     let (_, cert) = X509Certificate::from_der(der).ok()?;
     let digest = Sha256::digest(cert.public_key().raw);
     Some(format!(
@@ -397,4 +426,142 @@ fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
         return Err(format!("{}: no certificate in it", path.display()));
     }
     Ok(certs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, SanType,
+    };
+
+    const CLUSTER: &str = "6f1c2f5e-8d7a-4c3b-9a21-0e5d7b8c9a10";
+
+    /// A CA called `name`, signed by `parent` or self-signed: its certificate and an issuer to sign with.
+    fn ca(
+        name: &str,
+        parent: Option<&Issuer<'_, KeyPair>>,
+    ) -> (rcgen::Certificate, Issuer<'static, KeyPair>) {
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        p.distinguished_name.push(DnType::CommonName, name);
+        let cert = match parent {
+            Some(issuer) => p.signed_by(&key, issuer).unwrap(),
+            None => p.self_signed(&key).unwrap(),
+        };
+        (cert, Issuer::new(p, key))
+    }
+
+    /// A member leaf for `member` signed by `issuer`.
+    fn leaf(issuer: &Issuer<'_, KeyPair>, member: u32) -> (rcgen::Certificate, KeyPair) {
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.subject_alt_names = vec![SanType::URI(
+            format!("urn:talaan:{CLUSTER}:member:{member}")
+                .try_into()
+                .unwrap(),
+        )];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        (p.signed_by(&key, issuer).unwrap(), key)
+    }
+
+    /// The root, the real member intermediate (pinned), and a rogue intermediate that shares its
+    /// subject name but has its own key, both signed by the root.
+    struct Chain {
+        root: rcgen::Certificate,
+        real: rcgen::Certificate,
+        rogue: rcgen::Certificate,
+        rogue_issuer: Issuer<'static, KeyPair>,
+        real_issuer: Issuer<'static, KeyPair>,
+    }
+
+    fn chain() -> Chain {
+        let (root, root_issuer) = ca("talaan raft test root", None);
+        let name = "talaan raft test member intermediate";
+        let (real, real_issuer) = ca(name, Some(&root_issuer));
+        let (rogue, rogue_issuer) = ca(name, Some(&root_issuer));
+        Chain {
+            root,
+            real,
+            rogue,
+            rogue_issuer,
+            real_issuer,
+        }
+    }
+
+    fn verifier(root: &rcgen::Certificate, pins: Vec<String>) -> MemberPins {
+        let mut roots = RootCertStore::empty();
+        roots.add(root.der().clone()).unwrap();
+        MemberPins {
+            inner: WebPkiClientVerifier::builder(Arc::new(roots))
+                .build()
+                .unwrap(),
+            pins,
+        }
+    }
+
+    #[test]
+    fn a_same_named_rogue_intermediate_does_not_pass_the_pin() {
+        let c = chain();
+        let real_pin = pin_of(c.real.der()).unwrap();
+        assert_ne!(real_pin, pin_of(c.rogue.der()).unwrap());
+        let v = verifier(&c.root, vec![real_pin]);
+        let now = UnixTime::now();
+
+        let (via_real, _) = leaf(&c.real_issuer, 1);
+        let (via_rogue, _) = leaf(&c.rogue_issuer, 2);
+        let (real, rogue) = (c.real.der().clone(), c.rogue.der().clone());
+
+        // The real, pinned intermediate verifies a leaf it signed, in either order.
+        assert!(
+            v.verify_client_cert(via_real.der(), std::slice::from_ref(&real), now)
+                .is_ok()
+        );
+        assert!(
+            v.verify_client_cert(via_real.der(), &[rogue.clone(), real.clone()], now)
+                .is_ok()
+        );
+        // A leaf signed by the rogue intermediate is refused, whether the pinned one comes first or not.
+        for presented in [
+            vec![real.clone(), rogue.clone()],
+            vec![rogue.clone(), real.clone()],
+            vec![rogue.clone()],
+        ] {
+            assert!(
+                v.verify_client_cert(via_rogue.der(), &presented, now)
+                    .is_err(),
+                "a leaf from the rogue intermediate was accepted with {} intermediates",
+                presented.len()
+            );
+        }
+    }
+
+    #[test]
+    fn cert_issuer_pin_reports_the_real_signer() {
+        let c = chain();
+        let (leaf_cert, _) = leaf(&c.real_issuer, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain.pem");
+        // The rogue sits before the real signer and shares its name; the signature decides.
+        let pem = format!("{}{}{}", leaf_cert.pem(), c.rogue.pem(), c.real.pem());
+        std::fs::write(&path, pem).unwrap();
+        assert_eq!(cert_issuer_pin(&path), pin_of(c.real.der()));
+    }
+
+    #[test]
+    fn the_committed_test_root_is_recognised() {
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/raft-e2e/ca.pem");
+        assert!(is_committed_test_root(&ca));
+        let other = tempfile::tempdir().unwrap();
+        let (cert, _) = ca_fresh();
+        let p = other.path().join("ca.pem");
+        std::fs::write(&p, cert.pem()).unwrap();
+        assert!(!is_committed_test_root(&p));
+    }
+
+    fn ca_fresh() -> (rcgen::Certificate, Issuer<'static, KeyPair>) {
+        ca("some other root", None)
+    }
 }

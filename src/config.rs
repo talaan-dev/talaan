@@ -1378,6 +1378,13 @@ fn check_cluster_certs(c: &ClusterConfig) -> Result<(), String> {
             "cluster.auth = {mode:?} needs cluster.raft_ca_file: the CA that member certificates chain to"
         ));
     }
+    if committed_test_root(c) {
+        return Err(format!(
+            "cluster.raft_ca_file {} is the committed test root (testdata/raft-e2e/ca.pem): its key is \
+             in the repository, so it cannot anchor a cluster; use a CA you control",
+            c.raft_ca_file.as_deref().unwrap_or(Path::new("")).display()
+        ));
+    }
     if c.member_intermediates.is_empty() || c.member_intermediates.len() > 2 {
         return Err("cluster.member_intermediates: give 1 or 2 pins (sha256/<base64>)".into());
     }
@@ -1402,6 +1409,18 @@ fn check_cluster_certs(c: &ClusterConfig) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(feature = "raft")]
+fn committed_test_root(c: &ClusterConfig) -> bool {
+    c.raft_ca_file
+        .as_deref()
+        .is_some_and(crate::raft_certs::is_committed_test_root)
+}
+
+#[cfg(not(feature = "raft"))]
+fn committed_test_root(_: &ClusterConfig) -> bool {
+    false
 }
 
 /// `sha256/` and the base64 of a 32-byte digest (44 characters, one `=` at the end).
@@ -1742,6 +1761,11 @@ mod tests {
             "legacy_raft_on_http_port",
         );
         refuse(|c| c.raft_ca_file = None, "raft_ca_file");
+        let mut c = base();
+        c.cluster.as_mut().unwrap().raft_ca_file =
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/raft-e2e/ca.pem"));
+        let e = c.resolve().unwrap_err();
+        assert!(e.contains("committed test root"), "{e}");
         refuse(|c| c.cluster_id = None, "cluster_id");
         refuse(
             |c| c.cluster_id = Some("6F1C2F5E-8D7A-4C3B-9A21-0E5D7B8C9A10".into()),

@@ -558,7 +558,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             // On the HTTP port unless Raft has its own (or while moving there). Never in certificate
             // mode: the config refuses the layouts that would put Raft on plain HTTP.
             if !c.auth.certs() && (c.raft_listen.is_none() || c.raft_on_http_port) {
-                let routes = raft_routes(cfg, r, cl, secret, dir.clone(), c);
+                let routes = raft_routes(cfg, r, cl, secret, dir.clone(), c, raft_ca.as_deref())?;
                 app = app.merge(routes);
             }
         }
@@ -708,7 +708,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             let l = c.raft_listen.as_deref().unwrap_or_default();
             let listener = bind(l).await?;
             let addr = listener.local_addr().map_err(|e| e.to_string())?;
-            let app = raft_routes(cfg, r, cl, secret, dir.clone(), c);
+            let app = raft_routes(cfg, r, cl, secret, dir.clone(), c, raft_ca.as_deref())?;
             if c.auth.certs() {
                 // Certificate mode: TLS that requires a member certificate. The config guarantees
                 // the certificate, the key and the CA are set and that Raft is not on plain HTTP.
@@ -760,7 +760,8 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         let mut all = vec![cfg.suffix.clone()];
         all.extend(cfg.additional_suffixes.iter().cloned());
         // A member that lost its data never forms a second cluster (see `founder` above).
-        raft_certs::spawn_release_poll(raft.clone(), cl.access(), raft_ca.as_deref())?;
+        let release = release_client(cfg, c, raft_ca.as_deref())?;
+        raft_certs::spawn_release_poll(raft.clone(), cl.access(), release);
         tokio::spawn(run_cluster(
             cl,
             raft,
@@ -799,24 +800,57 @@ fn raft_routes(
     secret: &str,
     dir: Arc<talaan_core::Directory>,
     c: &crate::config::ClusterConfig,
-) -> axum::Router {
-    let routes = talaan_raft::http::router_with_body_limit(
+    raft_ca: Option<&[u8]>,
+) -> Result<axum::Router, String> {
+    let auth = library_auth(c);
+    let release = release_client(cfg, c, raft_ca)?;
+    let routes = talaan_raft::http::router_with_auth(
         r.clone(),
         secret.to_string(),
         c.max_message_bytes(),
         cl.access(),
+        auth,
+        release,
     )
-    .merge(talaan_raft::forward::router(
+    .merge(talaan_raft::forward::router_with_auth(
         dir,
         secret.to_string(),
+        talaan_raft::forward::FORWARD_BODY_LIMIT,
         cl.access(),
+        auth,
     ));
     let fields = raft_certs::StatusFields {
         mode: c.auth.as_str(),
         accepted_member_spki: c.member_intermediates.clone(),
         cert_issuer_spki: raft_cert(cfg, c).and_then(|(cert, _)| raft_certs::cert_issuer_pin(cert)),
     };
-    raft_certs::status_layer(routes, fields)
+    Ok(raft_certs::status_layer(routes, fields))
+}
+
+/// The library's admission for the Raft routes: the secret, a member certificate, or either.
+#[cfg(feature = "raft")]
+fn library_auth(c: &crate::config::ClusterConfig) -> talaan_raft::http::Auth {
+    use crate::config::ClusterAuth;
+    match c.auth {
+        ClusterAuth::Secret => talaan_raft::http::Auth::Secret,
+        ClusterAuth::Both => talaan_raft::http::Auth::Either,
+        ClusterAuth::Certs => talaan_raft::http::Auth::Certificate,
+    }
+}
+
+/// The client for release reads. Certificate modes present this member's own certificate.
+#[cfg(feature = "raft")]
+fn release_client(
+    cfg: &Config,
+    c: &crate::config::ClusterConfig,
+    raft_ca: Option<&[u8]>,
+) -> Result<reqwest::Client, String> {
+    let identity = if c.auth.certs() {
+        raft_cert(cfg, c)
+    } else {
+        None
+    };
+    raft_certs::release_client(raft_ca, identity)
 }
 
 /// The certificate `raft_listen` serves: its own, else the HTTPS one; None with insecure_raft.
