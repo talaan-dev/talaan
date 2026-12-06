@@ -20,7 +20,7 @@ All notable changes to this project are documented here. The format follows
 ### Changed
 - The cluster build depends on talaan-raft at a git revision (fa3d734, talaan-raft#25) until talaan-raft 0.7.0 is published.
 - The package version is 0.8.0 (the version gate needs it to pass for this build).
-- The CLI's cluster commands send no cluster secret in `certs` mode and refuse a non-https leader redirect.
+- The CLI's cluster commands send no cluster secret in `certs` mode and refuse a leader redirect from https to plain HTTP.
 
 ### Limits
 - Certificate mode with several founding members replicates a write between two members in a test over

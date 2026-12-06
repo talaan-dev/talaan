@@ -655,22 +655,23 @@ mod login_tests {
     }
 }
 
-/// The base URL of a leader named by a NotLeader redirect, if it is https. The cluster secret goes to it
-/// next, so a plain-HTTP redirect is refused.
+/// The base URL of a leader named by a NotLeader redirect. The cluster secret goes to it next, so a
+/// redirect from an https member to a plain-HTTP one is refused (a cluster configured on http:// keeps working).
 #[cfg(feature = "raft")]
-fn https_leader(raft_url: &str) -> Result<String, String> {
+fn leader_base(from: &str, raft_url: &str) -> Result<String, String> {
     let url = reqwest::Url::parse(raft_url)
         .map_err(|e| format!("the leader redirect {raft_url:?} is not a URL: {e}"))?;
-    if url.scheme() != "https" {
+    let tls_before = from.starts_with("https://");
+    if !matches!(url.scheme(), "https" | "http") || (tls_before && url.scheme() != "https") {
         return Err(format!(
-            "refusing to follow the leader redirect to {raft_url}: it is not https, and the cluster secret would be sent to it"
+            "refusing to follow the leader redirect to {raft_url}: it drops https, and the cluster secret would be sent to it"
         ));
     }
     Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 /// Call a member's `/raft/*` route with the cluster secret (none when `secret` is empty). A membership
-/// change sent to a follower is answered 409 with the leader; follow it once, over https only.
+/// change sent to a follower is answered 409 with the leader; follow it once, never from https to http.
 #[cfg(feature = "raft")]
 pub async fn cluster_call(
     base: &str,
@@ -705,7 +706,7 @@ pub async fn cluster_call(
             Ok(MemberError::NotLeader(Some(m)))
                 if first && status == reqwest::StatusCode::CONFLICT =>
             {
-                base = https_leader(&m.raft_url)?;
+                base = leader_base(&base, &m.raft_url)?;
             }
             Ok(e) => return Err(format!("{status}: {e}")),
             Err(_) if status == reqwest::StatusCode::UNAUTHORIZED => {
@@ -719,17 +720,24 @@ pub async fn cluster_call(
 
 #[cfg(all(test, feature = "raft"))]
 mod leader_redirect_tests {
-    use super::https_leader;
+    use super::leader_base;
 
     #[test]
-    fn only_an_https_leader_is_followed() {
+    fn a_leader_redirect_never_drops_https() {
+        let from = "https://m1.example:7946";
         assert_eq!(
-            https_leader("https://m2.example:7946/").unwrap(),
+            leader_base(from, "https://m2.example:7946/").unwrap(),
             "https://m2.example:7946"
         );
-        let plain = https_leader("http://m2.example:7946").unwrap_err();
-        assert!(plain.contains("not https"), "{plain}");
-        assert!(https_leader("not a url").is_err());
+        let plain = leader_base(from, "http://m2.example:7946").unwrap_err();
+        assert!(plain.contains("drops https"), "{plain}");
+        // A cluster configured on http:// keeps following its leader.
+        assert_eq!(
+            leader_base("http://t1:8080", "http://t2:8080").unwrap(),
+            "http://t2:8080"
+        );
+        assert!(leader_base(from, "not a url").is_err());
+        assert!(leader_base("http://t1:8080", "ftp://t2:8080").is_err());
     }
 }
 
