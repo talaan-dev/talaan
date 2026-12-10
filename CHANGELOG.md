@@ -6,6 +6,14 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-11
+
+### Security
+
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). A crafted JSON request body could exhaust the
+  stack while it was parsed (the depth limit did not apply to it) and stop the process. Talaan builds serde_json
+  with the `raw_value` feature, so the server was affected. No other change from 0.7.1.
+
 ## [0.7.1] - 2026-12-05
 
 ### Security
