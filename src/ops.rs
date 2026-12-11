@@ -507,9 +507,28 @@ pub struct CompactReply {
     pub before: u64,
 }
 
+/// Why a window did not run. `Retry` is transient (a deferral, a timeout, a leader change). `Gate` is
+/// the version gate or a member without a compactor: false only until the first release poll after a
+/// start or join, so it is retried for a bounded time. `Fatal` is not retried.
+#[cfg(feature = "raft")]
+#[derive(Debug)]
+pub enum WindowError {
+    Retry(String),
+    Gate(String),
+    Fatal(String),
+}
+
+#[cfg(feature = "raft")]
+impl WindowError {
+    pub fn message(&self) -> &str {
+        match self {
+            WindowError::Retry(m) | WindowError::Gate(m) | WindowError::Fatal(m) => m,
+        }
+    }
+}
+
 /// One compaction window, sent to the member at `base` with the cluster secret. A 409 follows the
-/// leader once. `Err((true, _))` is worth retrying with the same `before`: a deferral (503), a
-/// transport error or a leader change. `Err((false, _))` is not.
+/// leader once, and only to a configured member.
 #[cfg(feature = "raft")]
 pub async fn compact_window(
     base: &str,
@@ -517,7 +536,7 @@ pub async fn compact_window(
     ca: Option<&[u8]>,
     before: &serde_json::Value,
     members: &[String],
-) -> Result<CompactReply, (bool, String)> {
+) -> Result<CompactReply, WindowError> {
     use reqwest::StatusCode;
     use talaan_raft::MemberError;
     let client = talaan_raft::http::client_builder(ca)
@@ -526,7 +545,7 @@ pub async fn compact_window(
                 .build()
                 .map_err(|e| e.to_string())
         })
-        .map_err(|e| (false, e))?;
+        .map_err(WindowError::Fatal)?;
     let mut base = base.trim_end_matches('/').to_string();
     for first in [true, false] {
         let mut req = client
@@ -538,38 +557,229 @@ pub async fn compact_window(
         let r = req
             .send()
             .await
-            .map_err(|e| (true, format!("{base}: {e}")))?;
+            .map_err(|e| WindowError::Retry(format!("{base}: {e}")))?;
         let status = r.status();
         if status.is_success() {
-            return r.json().await.map_err(|e| (false, format!("{base}: {e}")));
+            return r
+                .json()
+                .await
+                .map_err(|e| WindowError::Fatal(format!("{base}: {e}")));
         }
         let text = r.text().await.unwrap_or_default();
         match serde_json::from_str::<MemberError>(&text) {
             Ok(MemberError::NotLeader(Some(m))) if first && status == StatusCode::CONFLICT => {
-                base = leader_base(&base, &m.raft_url, members).map_err(|e| (false, e))?;
+                base = leader_base(&base, &m.raft_url, members).map_err(WindowError::Fatal)?;
             }
             Ok(MemberError::NotLeader(_)) => {
-                return Err((
-                    true,
-                    format!("{base}: not the leader and no leader to follow yet"),
-                ));
+                return Err(WindowError::Retry(format!(
+                    "{base}: not the leader and no leader to follow yet"
+                )));
             }
-            Ok(MemberError::Refused(m)) => {
-                return Err((
-                    status == StatusCode::SERVICE_UNAVAILABLE,
-                    format!("{status}: {m}"),
-                ));
+            // The server answers 422 only for the version gate and a member without a compactor.
+            Ok(MemberError::Refused(m)) if status == StatusCode::UNPROCESSABLE_ENTITY => {
+                return Err(WindowError::Gate(format!("{status}: {m}")));
+            }
+            Ok(MemberError::Refused(m)) if status == StatusCode::SERVICE_UNAVAILABLE => {
+                return Err(WindowError::Retry(format!("{status}: {m}")));
             }
             Err(_) if status == StatusCode::UNAUTHORIZED => {
-                return Err((false, format!("{base}: the cluster secret was refused")));
+                return Err(WindowError::Fatal(format!(
+                    "{base}: the cluster secret was refused"
+                )));
             }
             Err(_) if status == StatusCode::SERVICE_UNAVAILABLE => {
-                return Err((true, format!("{base}: {status} {text}")));
+                return Err(WindowError::Retry(format!("{base}: {status} {text}")));
             }
-            _ => return Err((false, format!("{base}: {status} {text}"))),
+            _ => return Err(WindowError::Fatal(format!("{base}: {status} {text}"))),
         }
     }
-    Err((true, "the leader changed again; retrying".into()))
+    Err(WindowError::Retry(
+        "the leader changed again; retrying".into(),
+    ))
+}
+
+/// How `run_windows` retries: transient failures up to `tries` times (backoff to `transient_cap`), and
+/// gate refusals until `gate_budget` is spent in total (backoff `gate_first`, doubling to `gate_cap`).
+#[cfg(feature = "raft")]
+pub struct Pace {
+    pub tries: u32,
+    pub transient_cap: std::time::Duration,
+    pub gate_budget: std::time::Duration,
+    pub gate_first: std::time::Duration,
+    pub gate_cap: std::time::Duration,
+}
+
+#[cfg(feature = "raft")]
+impl Pace {
+    /// The CLI's pacing: 10 transient tries (1 s to 16 s), and 30 s of gate retries (2 s to 5 s).
+    pub fn cli() -> Pace {
+        use std::time::Duration;
+        Pace {
+            tries: 10,
+            transient_cap: Duration::from_secs(16),
+            gate_budget: Duration::from_secs(30),
+            gate_first: Duration::from_secs(2),
+            gate_cap: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Runs compaction windows toward the cut until the leader reports done, and returns the cut it made.
+/// `window` sends one window toward `cut` (the CLI passes `compact_window`). `requested` is the sequence
+/// the operator asked for, when it was one; `progress` gets each line to print.
+#[cfg(feature = "raft")]
+pub async fn run_windows<F, Fut>(
+    mut cut: serde_json::Value,
+    requested: Option<u64>,
+    pace: &Pace,
+    mut window: F,
+    mut progress: impl FnMut(String),
+) -> Result<u64, String>
+where
+    F: FnMut(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = Result<CompactReply, WindowError>>,
+{
+    use std::time::Duration;
+    let (mut tries, mut wait) = (0u32, Duration::from_secs(1));
+    let (mut gate_spent, mut gate_wait) = (Duration::ZERO, pace.gate_first);
+    let mut windows = 0u64;
+    loop {
+        match window(cut.clone()).await {
+            Ok(r) => {
+                // The first answer names the cut the leader made (clamped to head + 1); later windows
+                // run toward that same cut, so the cut does not drift.
+                if windows == 0 && requested.is_some_and(|q| q > r.before) {
+                    progress(format!(
+                        "--before is beyond the last event: cut at seq {} (one past the last event) instead",
+                        r.before
+                    ));
+                }
+                cut = serde_json::json!(r.before);
+                (tries, wait) = (0, Duration::from_secs(1));
+                windows += 1;
+                if r.done {
+                    progress(format!(
+                        "compacted: history before seq {} is cut on the cluster (scanned to {})",
+                        r.before, r.scanned
+                    ));
+                    return Ok(r.before);
+                }
+                // A cut of n sequences takes ceil(n / window) windows; allow some slack, then stop.
+                let cap = r.before.div_ceil(talaan_raft::COMPACT_WINDOW) + 10;
+                if windows >= cap {
+                    return Err(format!(
+                        "not done after {windows} windows toward seq {}; the leader may be cutting slower than expected",
+                        r.before
+                    ));
+                }
+                progress(format!(
+                    "window done: scanned to seq {} of {}",
+                    r.scanned, r.before
+                ));
+            }
+            Err(WindowError::Retry(e)) if tries < pace.tries => {
+                tries += 1;
+                progress(format!(
+                    "talaan: {e}; retrying in {}s ({tries}/{})",
+                    wait.as_secs(),
+                    pace.tries
+                ));
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(pace.transient_cap);
+            }
+            Err(WindowError::Gate(e)) if gate_spent < pace.gate_budget => {
+                let w = gate_wait.min(pace.gate_budget - gate_spent);
+                progress(format!(
+                    "talaan: {e}; retrying in {:.0}s (the version gate or a compactor clears after the first release poll)",
+                    w.as_secs_f64()
+                ));
+                tokio::time::sleep(w).await;
+                gate_spent += w;
+                gate_wait = (gate_wait * 2).min(pace.gate_cap);
+            }
+            Err(WindowError::Gate(e)) => {
+                return Err(format!(
+                    "{e}; if every member runs this release, wait a few seconds and run it again"
+                ));
+            }
+            Err(e) => return Err(e.message().to_string()),
+        }
+    }
+}
+
+#[cfg(all(test, feature = "raft"))]
+mod window_loop_tests {
+    use super::{CompactReply, Pace, WindowError, run_windows};
+    use std::time::{Duration, Instant};
+
+    fn fast() -> Pace {
+        Pace {
+            tries: 3,
+            transient_cap: Duration::from_millis(40),
+            gate_budget: Duration::from_millis(300),
+            gate_first: Duration::from_millis(20),
+            gate_cap: Duration::from_millis(60),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gate_is_retried_for_its_budget_then_fails_with_the_hint() {
+        let calls = std::cell::Cell::new(0u32);
+        let t0 = Instant::now();
+        let err = run_windows(
+            serde_json::json!(5),
+            Some(5),
+            &fast(),
+            |_| {
+                calls.set(calls.get() + 1);
+                async { Err::<CompactReply, _>(WindowError::Gate("422: version gate".into())) }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("wait a few seconds and run it again"), "{err}");
+        // Bounded by the budget (plus one step), not retried for the transient tries.
+        assert!(
+            t0.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert!(
+            calls.get() >= 3 && calls.get() <= 12,
+            "{} calls",
+            calls.get()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gate_that_clears_lets_the_run_finish() {
+        let calls = std::cell::Cell::new(0u32);
+        let done = run_windows(
+            serde_json::json!(5),
+            Some(5),
+            &fast(),
+            |cut| {
+                let n = calls.get();
+                calls.set(n + 1);
+                async move {
+                    if n < 2 {
+                        Err(WindowError::Gate("422: version gate".into()))
+                    } else {
+                        Ok(CompactReply {
+                            scanned: 5,
+                            done: true,
+                            before: cut.as_u64().unwrap(),
+                        })
+                    }
+                }
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(done, 5);
+    }
 }
 
 /// Saved login for `talaan login` (file mode 0600).

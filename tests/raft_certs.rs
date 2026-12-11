@@ -1541,16 +1541,16 @@ async fn compact_window_follows_the_leader() {
         .await
         {
             Ok(r) => break r,
-            Err((retry, e)) if attempt < 60 && (retry || e.contains("version gate")) => {
+            Err(e) if attempt < 60 && !matches!(e, talaan::ops::WindowError::Fatal(_)) => {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-            Err((_, e)) => panic!("{e}"),
+            Err(e) => panic!("{}", e.message()),
         }
     };
     assert!(reply.done, "a cut of seq 1 is one window");
     assert_eq!(reply.before, 1);
-    let (retry, e) = talaan::ops::compact_window(
+    let e = talaan::ops::compact_window(
         &base,
         "wrong-secret",
         Some(&ca),
@@ -1559,7 +1559,11 @@ async fn compact_window_follows_the_leader() {
     )
     .await
     .expect_err("a wrong secret is refused");
-    assert!(!retry, "a refused secret is not retried: {e}");
+    assert!(
+        matches!(e, talaan::ops::WindowError::Fatal(_)),
+        "not retried: {}",
+        e.message()
+    );
     m1.stop();
     m2.stop();
 }
@@ -1618,11 +1622,11 @@ async fn multi_window_run_clamps_once_and_keeps_later_writes() {
         let r = match talaan::ops::compact_window(&base, SECRET, Some(&ca), &cut, &configured).await
         {
             Ok(r) => r,
-            Err((retry, e)) if retry || e.contains("version gate") => {
+            Err(e) if !matches!(e, talaan::ops::WindowError::Fatal(_)) => {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
-            Err((_, e)) => panic!("{e}"),
+            Err(e) => panic!("{}", e.message()),
         };
         first.get_or_insert(r.before);
         cut = serde_json::json!(r.before);
@@ -1753,12 +1757,15 @@ async fn an_unlisted_leader_hint_is_refused_and_never_contacted() {
     let err = talaan::ops::compact_window(&base, SECRET, None, &serde_json::json!(1), &configured)
         .await
         .expect_err("an unlisted hint is refused");
-    assert!(!err.0, "not retried");
     assert!(
-        err.1.contains("not a configured cluster member")
-            && err.1.contains(&decoy_port.to_string()),
+        matches!(err, talaan::ops::WindowError::Fatal(_)),
+        "not retried: {err:?}"
+    );
+    assert!(
+        err.message().contains("not a configured cluster member")
+            && err.message().contains(&decoy_port.to_string()),
         "{}",
-        err.1
+        err.message()
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(

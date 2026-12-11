@@ -445,7 +445,6 @@ async fn shutdown_signal() {
 /// sequence is sent on every later window, so the cut does not drift.
 #[cfg(feature = "raft")]
 fn compact_member(path: Option<&Path>, before: &str) -> ExitCode {
-    const MAX_RETRIES: u32 = 10;
     let cfg = match config::Config::load(path) {
         Ok(cfg) => cfg,
         Err(e) => return fail(e),
@@ -469,60 +468,26 @@ fn compact_member(path: Option<&Path>, before: &str) -> ExitCode {
     };
     let before = before.trim();
     let requested = before.parse::<u64>().ok();
-    let mut cut = match requested {
+    let cut = match requested {
         Some(s) => serde_json::json!(s),
         None => serde_json::json!(before),
     };
     let members: Vec<String> = cl.members.values().map(|m| m.raft_url.clone()).collect();
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    rt.block_on(async {
-        let (mut tries, mut wait) = (0u32, std::time::Duration::from_secs(1));
-        let mut windows = 0u64;
-        loop {
-            match ops::compact_window(&base, &secret, ca.as_deref(), &cut, &members).await {
-                Ok(r) => {
-                    // From the first answer on, the cut is the sequence the leader resolved, clamped
-                    // to head + 1 there; later windows run toward that same cut.
-                    if windows == 0 && requested.is_some_and(|q| q > r.before) {
-                        println!(
-                            "--before is beyond the last event: cut at seq {} (one past the last event) instead",
-                            r.before
-                        );
-                    }
-                    cut = serde_json::json!(r.before);
-                    tries = 0;
-                    wait = std::time::Duration::from_secs(1);
-                    windows += 1;
-                    if r.done {
-                        println!(
-                            "compacted: history before seq {} is cut on the cluster (scanned to {})",
-                            r.before, r.scanned
-                        );
-                        return ExitCode::SUCCESS;
-                    }
-                    // A cut of n sequences takes ceil(n / window) windows; allow some slack, then stop.
-                    let cap = r.before.div_ceil(talaan_raft::COMPACT_WINDOW) + 10;
-                    if windows >= cap {
-                        return fail(format!(
-                            "not done after {windows} windows toward seq {}; the leader may be cutting slower than expected",
-                            r.before
-                        ));
-                    }
-                    println!("window done: scanned to seq {} of {}", r.scanned, r.before);
-                }
-                Err((true, e)) if tries < MAX_RETRIES => {
-                    tries += 1;
-                    eprintln!(
-                        "talaan: {e}; retrying in {}s ({tries}/{MAX_RETRIES})",
-                        wait.as_secs()
-                    );
-                    tokio::time::sleep(wait).await;
-                    wait = (wait * 2).min(std::time::Duration::from_secs(16));
-                }
-                Err((_, e)) => return fail(e),
-            }
-        }
-    })
+    let made = rt.block_on(ops::run_windows(
+        cut,
+        requested,
+        &ops::Pace::cli(),
+        |c| {
+            let (base, secret, ca, members) = (&base, &secret, ca.as_deref(), &members);
+            async move { ops::compact_window(base, secret, ca, &c, members).await }
+        },
+        |line| println!("{line}"),
+    ));
+    match made {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => fail(e),
+    }
 }
 
 /// Without the raft feature there is no cluster to talk to.
