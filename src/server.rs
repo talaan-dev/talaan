@@ -997,20 +997,99 @@ async fn require_secret(
 #[cfg(feature = "raft")]
 #[derive(serde::Deserialize)]
 struct CompactBody {
+    before: Before,
+}
+
+/// `before` as a sequence number, or a time string in the formats `talaan compact` takes.
+#[cfg(feature = "raft")]
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Before {
+    Seq(u64),
+    Text(String),
+}
+
+/// The cut as a sequence number. A time is resolved on the leader, after its leadership check and a
+/// linearizable read, the same `seq_at_time + 1` as `talaan compact` on a single server. `Err` is the
+/// response to send instead.
+#[cfg(feature = "raft")]
+// The error is the response we send anyway.
+#[allow(clippy::result_large_err)]
+async fn resolve_before(
+    cl: &talaan_raft::Cluster,
+    before: Before,
+) -> Result<u64, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let text = match before {
+        Before::Seq(s) => return Ok(s),
+        Before::Text(t) => t,
+    };
+    let bad = |m: &str| (axum::http::StatusCode::BAD_REQUEST, m.to_string()).into_response();
+    let at = match talaan_core::AsOf::parse(&text) {
+        Some(talaan_core::AsOf::Seq(s)) => return Ok(s),
+        Some(talaan_core::AsOf::TimeMs(t)) => t,
+        None => return Err(bad("before must be a sequence number or RFC 3339 time")),
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    if at > now {
+        return Err(bad("before must be a time in the past"));
+    }
+    let not_leader = || {
+        (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(talaan_raft::MemberError::NotLeader(cl.leader())),
+        )
+            .into_response()
+    };
+    let Some(raft) = cl.raft() else {
+        return Err(bad("cluster not started"));
+    };
+    if talaan_raft::status(raft).leader != Some(cl.id()) {
+        return Err(not_leader());
+    }
+    if raft
+        .ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex)
+        .await
+        .is_err()
+    {
+        return Err(not_leader());
+    }
+    let Some(dir) = cl.directory() else {
+        return Err(bad("cluster not started"));
+    };
+    dir.store()
+        .seq_at_time(at)
+        .map(|s| s + 1)
+        .map_err(|e| (axum::http::StatusCode::SERVICE_UNAVAILABLE, e.0).into_response())
+}
+
+/// `{"scanned", "done", "before"}`: one window, and the cut it was run toward as a sequence number.
+/// The CLI sends that sequence on later calls, so the cut does not drift.
+#[cfg(feature = "raft")]
+#[derive(serde::Serialize)]
+struct CompactReply {
+    #[serde(flatten)]
+    step: talaan_raft::CompactStep,
     before: u64,
 }
 
 /// One window of `POST /raft/compact`. Not the leader: 409 with the leader, as the membership routes.
 /// A refusal (a pending membership change, the version gate, a window that got no majority in time)
-/// is 503: retry with the same cut.
+/// is 503: retry with the same cut. A bad time is 400.
 #[cfg(feature = "raft")]
 async fn compact_route(
     axum::extract::State(cl): axum::extract::State<Arc<talaan_raft::Cluster>>,
     axum::Json(b): axum::Json<CompactBody>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match cl.compact(b.before).await {
-        Ok(step) => axum::Json(step).into_response(),
+    let before = match resolve_before(&cl, b.before).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match cl.compact(before).await {
+        Ok(step) => axum::Json(CompactReply { step, before }).into_response(),
         Err(e @ talaan_raft::MemberError::NotLeader(_)) => {
             (axum::http::StatusCode::CONFLICT, axum::Json(e)).into_response()
         }
