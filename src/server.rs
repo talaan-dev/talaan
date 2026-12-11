@@ -1121,7 +1121,7 @@ struct CompactReply {
 }
 
 /// Whether a refusal from `Cluster::compact` needs an operator (the version gate, a member without a
-/// compactor). Matches talaan-raft 0.7.0's texts; the library is pinned.
+/// compactor). Matches talaan-raft 0.7.1's texts (src/lib.rs); the library is pinned.
 #[cfg(feature = "raft")]
 fn refusal_is_permanent(msg: &str) -> bool {
     msg.starts_with("the version gate does not pass")
@@ -1135,7 +1135,7 @@ fn refusal_is_permanent(msg: &str) -> bool {
 fn refusal_response(msg: String) -> axum::response::Response {
     use axum::response::IntoResponse;
     // The library's text for each transient kind, and the fixed body sent in its place.
-    const TRANSIENT: [(&str, &str); 3] = [
+    const TRANSIENT: [(&str, &str); 4] = [
         (
             "a membership change is not committed",
             "a membership change is in progress: retry the same cut",
@@ -1147,6 +1147,10 @@ fn refusal_response(msg: String) -> axum::response::Response {
         (
             "no linearizable read",
             "the member could not confirm its leadership: retry the same cut",
+        ),
+        (
+            "the leader has not applied its commit index in time",
+            "the leader is still applying its log: retry the same cut",
         ),
     ];
     if refusal_is_permanent(&msg) {
@@ -1230,6 +1234,52 @@ mod compact_refusal_tests {
             !body.contains("10.1.2.3") && !body.contains("node 7"),
             "{body}"
         );
+    }
+
+    /// The refusal texts talaan-raft 0.7.1 produces for `Cluster::compact` (src/lib.rs, the lines noted).
+    /// A library bump that changes a text fails here: update the literal and its mapping together.
+    #[tokio::test]
+    async fn talaan_raft_071_refusals_map_to_their_status() {
+        use axum::http::StatusCode;
+        let cases: [(&str, StatusCode); 6] = [
+            // lib.rs:376 (no compactor), 417-418 (version gate), both permanent.
+            (
+                "this member has no compactor (Cluster::with_compactor)",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                "the version gate does not pass: a member's release is unknown or older than compaction needs, or a member has no compactor",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            // lib.rs:393-394: a membership change is in flight.
+            (
+                "a membership change is not committed yet; the compaction window waits for it",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            // lib.rs:428-429: the write did not reach a majority in time.
+            (
+                "no majority confirmed the compaction window in time; retry with the same cut",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            // lib.rs:728: the read barrier failed without a leader to forward to.
+            (
+                "no linearizable read: the leader could not be reached",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            // lib.rs:730-731: the 10 s read-barrier bound expired.
+            (
+                "the leader has not applied its commit index in time; retry",
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ];
+        for (msg, want) in cases {
+            let (s, body) = body_of(refusal_response(msg.into())).await;
+            assert_eq!(s, want, "{msg}");
+            // A transient refusal never echoes the library text (it may carry node addresses).
+            if want == StatusCode::SERVICE_UNAVAILABLE {
+                assert!(body.contains("retry the same cut"), "{msg}: {body}");
+            }
+        }
     }
 
     #[tokio::test]
