@@ -7,14 +7,78 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
-- `[ldap] paging_key_file`: a random key (at least 32 bytes) that signs LDAP paged-results cookies. Required in cluster mode, the same file on every member. On a single server, unset means a random key per process, so paged searches end at restart. The file must not be writable by its group or readable by other users (0400 or 0440), and is at most 4 KiB. The key is not derived from the cluster secret: cookies are readable by every LDAP reader, so a key derived from a shared secret would be checkable offline. The key is never printed.
+- `[ldap] paging_key_file`: a random key (at least 32 bytes) that signs LDAP paged-results cookies. Required in cluster mode, the same file on every member. On a single server, unset means a random key per process, so paged searches end at restart. On Unix the file must be owner-only (mode 0400 or 0600: no group or other access), and is at most 4 KiB; startup reads it once and refuses a key under 32 bytes. The key is not derived from the cluster secret: cookies are readable by every LDAP reader, so a key derived from a shared secret would be checkable offline. The key is never printed.
+- `/metrics` exports `talaan_ldap_paged_history_pages_total`: paged LDAP search pages read from history instead of the live index (a page after a write, or from a member that lags).
+- Certificate mode for Raft (`cluster.auth = "both"` or `"certs"`, talaan-raft 0.7.0): the Raft listener
+  accepts TLS only and requires a member certificate chained to a pinned intermediate
+  (`cluster.member_intermediates`, `cluster.cluster_id`). Raft is refused on plain HTTP in this mode, and
+  `/raft/status` reports `mode`, `accepted_member_spki` and `cert_issuer_spki`.
+- Every member polls the others' release every 10 s, for the version gate (minimum release 0.8.0).
+- In `certs` and `both` the binary serves talaan-raft's certificate-aware routers (`router_with_auth`, with the
+  member certificate as the admission) and presents the member certificate on outbound Raft traffic and
+  forwarded writes.
+- A `cluster.raft_ca_file` that is the committed test root (`testdata/raft-e2e/ca.pem`) is refused at start.
+- `talaan cluster add --spki <pin>` sets the joiner's certificate pin on its member record (`sha256/<base64>`).
+- `talaan cluster rebind <id> --spki <pin>` sets the pin a member's record is bound to (talaan-raft
+  `rebind_member`), to renew a member's key. Both work only with `cluster.auth = "secret"`: in `both` and `certs` the
+  certificate listener refuses membership changes (403).
+- The release poll logs a warning when a certificate admission is made without a bound key (a record with no
+  pin). The count is `Access::unbound_admissions()`; it is in the log only, not in `/metrics`.
 
 ### Changed
 - LDAP paged results pin the search to one directory snapshot (talaan-ldap). Cookies from earlier versions are refused with unwillingToPerform (53), so a client that was paging when the server was upgraded starts the search again. Across a rolling upgrade, a paged search that moves between old and new members also restarts.
 - Cluster deployments need `paging_key_file` (startup fails without it). The Helm chart provides it.
-- `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: mode 0400 or 0440 (no group write, no access for other users), at most 4 KiB, at least 32 bytes once trimmed. A session key file that is group-writable or world-readable now stops the start.
+- `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: mode 0400 or 0600 (no access for group or other users), at most 4 KiB, at least 32 bytes once trimmed. A session key file that is readable by its group or other users now stops the start. A Kubernetes secret mounted with `fsGroup` (group-readable, 0440) must be mounted with `defaultMode: 0400` instead.
+- The search time limit (`[limits] search_time_limit_ms`) also bounds the history replay of an as-of search (talaan-core 0.4.24, talaan-store-redb 0.4.5): past it, the search ends with timeLimitExceeded.
 - `[web] session_secret_file` and `[ldap] paging_key_file` must hold different keys; startup refuses identical keys. Both files are read through one open handle, so the mode and size checks apply to the bytes that are read.
-- Builds against talaan-ldap from git (commit 23825f7) until talaan-ldap 0.6.0 is released.
+- The cluster build depends on talaan-raft 0.7.0 from crates.io (no git revision).
+- Founding members start unbound: a `[cluster.members]` or `--seed-from` record has no certificate pin, so its
+  admissions are by id alone (any certificate from the member intermediates that names the id) and count as
+  unbound until it is rebound.
+- The package version is 0.8.0 (the version gate needs it to pass for this build).
+- The CLI's cluster commands send no cluster secret in `certs` mode and refuse a leader redirect from https to plain HTTP.
+- `/readyz` on a clustered member returns 503 until it knows a leader and has applied up to the commit index it last
+  learned from the leader (within 16 entries); the leader is ready once it has applied an entry of its own term.
+  A non-clustered server answers as before.
+
+### Upgrade
+- Order for certificate mode: upgrade every member with `cluster.auth = "secret"`; once all run 0.8.0, set each
+  member's pin with `talaan cluster rebind <id> --spki <pin>`; then switch to `"both"` or `"certs"`. The switch is
+  not rolling: members in `"secret"` and in certificate mode do not replicate with each other, so stop every member,
+  change `cluster.auth` on all of them, then start them again. Writes are unavailable while they are stopped. Membership
+  changes, rebind included, are refused on the certificate listener, so a cluster already in `both` or `certs`
+  goes back to `"secret"` to rebind. The unpinned-admission warning stops growing once every member is pinned.
+- A downgrade drops the pins (an earlier release does not keep the field when it rewrites a record): rebind after
+  upgrading again.
+- talaan-store-redb 0.4.4 (LAYOUT 4) rebuilds the index on the first start. For 50k entries that is about 34 s and
+  204 MB peak RSS. A rollback to an earlier layout rebuilds again, peaking at about 305 MB, so the first start
+  after a rollback needs a 384Mi memory limit.
+- A `[cluster.members]` key must be the plain decimal member id. A key with a sign or leading zeros (`08`, `+8`),
+  or two keys for the same id (`8` and `+8`), is now refused at start; earlier releases accepted them. Before
+  upgrading, change each such key to its plain id (`8`) in the config of every member: a member that still has one
+  does not start.
+
+### Limits
+- Mutual member authentication is not complete (tracked release gates),
+  including that the outbound client does not yet check that the peer's URI SAN matches the member it dials.
+  Joins in this mode are refused at start.
+- In `certs` mode the cluster secret is not sent on Raft traffic and the Raft routes do not check it; the
+  member certificate is the admission. The secret is still required in configuration.
+- Membership changes (add, remove, set addresses) are refused in certificate mode: operator certificates
+  that would authorise them are not in this build. Use `cluster.auth = "secret"` for membership changes.
+- `cluster.auth = "both"` sends the cluster secret and the member certificate on outbound Raft traffic. Inbound
+  admission currently needs a member certificate at the TLS handshake, so the secret-only path is not reachable
+  through the binary until the listener allows it.
+- The `https://` rule applies once membership changes are enabled (a joining or re-addressed member's `raft_url`).
+
+## [0.7.2] - 2026-12-11
+
+### Security
+
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650). A crafted JSON request body could exhaust the
+  stack while it was parsed (the depth limit did not apply to it) and stop the process. This affects builds with
+  the default features, which enable serde_json's `raw_value` (every release binary and image except
+  talaan-minimal). RUSTSEC-2026-0649 is patched too; no use of it in Talaan was found. No other change from 0.7.1.
 
 ## [0.7.1] - 2026-12-05
 

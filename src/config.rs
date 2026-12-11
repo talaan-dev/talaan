@@ -115,6 +115,47 @@ pub struct ClusterConfig {
     /// id -> how to reach that member: the founding members (not needed with `join`).
     #[serde(default)]
     pub members: std::collections::BTreeMap<String, ClusterMember>,
+    /// Which credentials Raft accepts (design 3.3). `secret` (default): the cluster secret. `both`
+    /// and `certs`: certificate mode, where the Raft listener requires a member certificate and
+    /// plain HTTP is refused. In `certs` the cluster secret is neither sent on Raft traffic nor checked
+    /// by the Raft routes; it is still required (32+ characters) for the other modes and for membership.
+    #[serde(default)]
+    pub auth: ClusterAuth,
+    /// The cluster's UUID (lowercase), which every member certificate carries in its URI SAN.
+    /// Required in certificate mode.
+    #[serde(default)]
+    pub cluster_id: Option<String>,
+    /// `sha256/<base64>` of each intermediate that signs member certificates (1 or 2). A member
+    /// certificate must chain through one of them. Required in certificate mode.
+    #[serde(default)]
+    pub member_intermediates: Vec<String>,
+}
+
+/// `cluster.auth` (design 3.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClusterAuth {
+    #[default]
+    Secret,
+    /// Outbound Raft traffic sends the cluster secret and the member certificate. Inbound, the TLS listener
+    /// requires a member certificate at the handshake, so the secret-only path is not reachable yet.
+    Both,
+    Certs,
+}
+
+impl ClusterAuth {
+    /// The certificate modes: Raft requires a member certificate on TLS.
+    pub fn certs(self) -> bool {
+        self != ClusterAuth::Secret
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClusterAuth::Secret => "secret",
+            ClusterAuth::Both => "both",
+            ClusterAuth::Certs => "certs",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -508,8 +549,8 @@ pub struct LdapConfig {
     /// Random key (at least 32 bytes) that signs paged-results cookies. Required in cluster
     /// mode: the same file on every member, so a cookie works on any of them. On a single server,
     /// unset means a random key per process, and paged searches end at restart. Not derived from
-    /// the cluster secret: cookies are readable by every LDAP reader. Must not be readable by
-    /// other users (no group write, no world access); at most 4 KiB.
+    /// the cluster secret: cookies are readable by every LDAP reader. Mode 0400 (no group or
+    /// other access, Unix); at most 4 KiB.
     pub paging_key_file: Option<PathBuf>,
     /// The key read from `paging_key_file` by `resolve`.
     #[serde(skip)]
@@ -579,7 +620,7 @@ impl HttpConfig {
 pub struct WebUiConfig {
     /// Key that signs session cookies; the same on every server so a session works on all of
     /// them. Unset: a random key per process (sessions end at restart). Same file rules as
-    /// `ldap.paging_key_file`: at most 4 KiB, mode 0400 or 0440, at least 32 bytes once trimmed.
+    /// `ldap.paging_key_file`: at most 4 KiB, mode 0400 (Unix), at least 32 bytes once trimmed.
     pub session_secret_file: Option<PathBuf>,
     /// Mark cookies Secure (HTTPS only). Default: on when this server serves HTTPS.
     pub secure_cookie: Option<bool>,
@@ -757,7 +798,7 @@ pub const MODULES: &[(&str, bool)] = &[
 /// Compiled-in capabilities that are not `[modules]` switches.
 pub const REPLICA_BUILT: bool = cfg!(feature = "replica");
 
-/// A signing-key file: at most 4 KiB, not writable by its group or readable by other users, and
+/// A signing-key file: at most 4 KiB, readable and writable by its owner only (Unix), and
 /// at least 32 bytes once trimmed. The file is opened once, and its size and mode are read from
 /// that open handle, so the checks and the read see the same file. `setting` names the config key
 /// in errors; `purpose` says what the key signs and why a short one is weak.
@@ -780,17 +821,19 @@ fn read_key_file(p: &Path, setting: &str, purpose: &str) -> Result<Vec<u8>, Stri
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Group write, and any access for other users, are refused. Group read is allowed (a
-        // Kubernetes secret mounted with fsGroup is group-readable).
-        if meta.permissions().mode() & 0o027 != 0 {
+        // Any group or other permission bit is refused: a key readable by another account is no
+        // longer secret. Owner-only (0400 or 0600) is required.
+        if meta.permissions().mode() & 0o077 != 0 {
             return Err(format!(
-                "{setting} {} is writable by its group or readable by other users: \
-                 make it mode 0400 or 0440 (`chmod 0400 {}`)",
+                "{setting} {} is readable or writable by its group or other users: \
+                 make it mode 0400 (`chmod 0400 {}`)",
                 p.display(),
                 p.display()
             ));
         }
     }
+    // Non-Unix builds have no mode bits to check: the key file must sit where only the service
+    // account can read it. The rest of the checks run everywhere.
     // Read at most one byte past the limit: a file that grew after its size was read is refused.
     let mut raw = Vec::new();
     (&file)
@@ -1183,9 +1226,23 @@ impl Config {
             }
             let id =
                 c.id.ok_or("cluster.id is required (or a host name ending in -<ordinal>)")?;
+            // Keys must be the canonical id ("7", not "+7" or "07"): the lookups by `id.to_string()` need it.
+            // Two keys can't parse to one id, so the duplicate check names both.
+            let mut member_ids = std::collections::BTreeMap::new();
             for k in c.members.keys() {
-                k.parse::<u64>()
+                let n: u64 = k
+                    .parse()
                     .map_err(|_| format!("cluster.members: `{k}` is not a member id"))?;
+                if let Some(other) = member_ids.insert(n, k) {
+                    return Err(format!(
+                        "cluster.members: keys `{other}` and `{k}` both name member id {n}; keep one"
+                    ));
+                }
+                if n.to_string() != *k {
+                    return Err(format!(
+                        "cluster.members: `{k}` is not a canonical member id; write `{n}`"
+                    ));
+                }
             }
             // Two pods must never take the same id (two members voting as one).
             let mut ids = std::collections::BTreeMap::new();
@@ -1285,6 +1342,9 @@ impl Config {
                 return Err("cluster.legacy_raft_on_http_port is for clusters without \
                             cluster.raft_listen; while moving, use cluster.raft_on_http_port"
                     .into());
+            }
+            if c.auth.certs() {
+                check_cluster_certs(c)?;
             }
             // Each founding member's raft_url must match how that port speaks: the Raft port is
             // https:// unless insecure_raft; the HTTP port is https:// once http.tls_cert is set
@@ -1411,6 +1471,103 @@ fn yes() -> bool {
 }
 
 /// (https?, port) of an http(s) URL; the port defaults to 80/443.
+/// Certificate mode (`cluster.auth` = both or certs, design 3.3): Raft only on `raft_listen`, over
+/// TLS, with member certificates. Every layout that would serve Raft in plain HTTP, or without the
+/// certificate check, is refused here, so plain HTTP cannot carry Raft in this mode.
+fn check_cluster_certs(c: &ClusterConfig) -> Result<(), String> {
+    let mode = c.auth.as_str();
+    let Some(id) = c.cluster_id.as_deref() else {
+        return Err(format!(
+            "cluster.auth = {mode:?} needs cluster.cluster_id (the cluster's UUID, lowercase)"
+        ));
+    };
+    if !is_lower_uuid(id) {
+        return Err(format!("cluster.cluster_id {id:?} is not a lowercase UUID"));
+    }
+    if c.raft_listen.is_none() {
+        return Err(format!(
+            "cluster.auth = {mode:?} serves Raft only on cluster.raft_listen over TLS; \
+             Raft on the HTTP port is plain HTTP, which this mode refuses"
+        ));
+    }
+    if c.insecure_raft {
+        return Err(format!(
+            "cluster.auth = {mode:?} refuses cluster.insecure_raft: Raft must be TLS"
+        ));
+    }
+    if c.raft_on_http_port || c.legacy_raft_on_http_port {
+        return Err(format!(
+            "cluster.auth = {mode:?} refuses raft_on_http_port and legacy_raft_on_http_port: \
+             Raft is only on cluster.raft_listen"
+        ));
+    }
+    if c.raft_ca_file.is_none() {
+        return Err(format!(
+            "cluster.auth = {mode:?} needs cluster.raft_ca_file: the CA that member certificates chain to"
+        ));
+    }
+    if committed_test_root(c) {
+        return Err(format!(
+            "cluster.raft_ca_file {} is the committed test root (testdata/raft-e2e/ca.pem): its private key \
+             was once committed to the repository, so it cannot anchor a cluster; use a CA you control",
+            c.raft_ca_file.as_deref().unwrap_or(Path::new("")).display()
+        ));
+    }
+    if c.member_intermediates.is_empty() || c.member_intermediates.len() > 2 {
+        return Err("cluster.member_intermediates: give 1 or 2 pins (sha256/<base64>)".into());
+    }
+    if let Some(p) = c.member_intermediates.iter().find(|p| !is_spki_pin(p)) {
+        return Err(format!(
+            "cluster.member_intermediates: {p:?} is not a sha256/<base64> pin"
+        ));
+    }
+    for (k, m) in &c.members {
+        if !m.raft_url.starts_with("https://") {
+            return Err(format!(
+                "cluster.members.{k}: raft_url must be https:// in cluster.auth = {mode:?}"
+            ));
+        }
+    }
+    // Membership changes are refused in certificate mode, so a member joins only through the founding list.
+    if c.join {
+        return Err(format!(
+            "cluster.auth = {mode:?} refuses cluster.join: membership changes are refused in certificate mode"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "raft")]
+fn committed_test_root(c: &ClusterConfig) -> bool {
+    c.raft_ca_file
+        .as_deref()
+        .is_some_and(crate::raft_certs::is_committed_test_root)
+}
+
+#[cfg(not(feature = "raft"))]
+fn committed_test_root(_: &ClusterConfig) -> bool {
+    false
+}
+
+/// `sha256/` and the base64 of a 32-byte digest (44 characters, one `=` at the end).
+pub fn is_spki_pin(p: &str) -> bool {
+    p.strip_prefix("sha256/").is_some_and(|b| {
+        b.len() == 44
+            && b.ends_with('=')
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=')
+    })
+}
+
+/// A lowercase UUID in the 8-4-4-4-12 form.
+fn is_lower_uuid(s: &str) -> bool {
+    s.len() == 36
+        && s.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_digit() || ('a'..='f').contains(&c),
+        })
+}
+
 pub fn url_scheme_port(u: &str) -> (bool, Option<u16>) {
     let (https, rest) = match u.split_once("://") {
         Some(("https", r)) => (true, r),
@@ -1490,6 +1647,9 @@ mod tests {
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
                     .collect(),
+                auth: ClusterAuth::Secret,
+                cluster_id: None,
+                member_intermediates: Vec::new(),
             });
             c.ldap.paging_key = Some(PagingKey(vec![7; 32]));
             c
@@ -1544,6 +1704,76 @@ mod tests {
         let mut c = base(&[]);
         c.cluster.as_mut().unwrap().ordinal_ids_file = Some(f);
         assert!(c.resolve().is_ok(), "an empty file: no mappings");
+    }
+
+    #[test]
+    fn member_keys_are_unique_canonical_ids() {
+        let base = |keys: &[&str]| {
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                api_token: Some("x".repeat(32)),
+                ..Config::default()
+            };
+            c.ldap.paging_key = Some(PagingKey::for_tests());
+            let m = |n: &str| ClusterMember {
+                raft_url: format!("http://t-{n}:8080"),
+                ldap_url: format!("ldap://t-{n}:3389"),
+                api_url: format!("http://t-{n}:8080"),
+            };
+            c.cluster = Some(ClusterConfig {
+                id: Some(7),
+                secret: Some("s".repeat(32)),
+                secret_file: None,
+                snapshot_every: None,
+                max_message_mib: None,
+                join: false,
+                ordinal_ids: Default::default(),
+                ordinal_ids_file: None,
+                replacement: false,
+                raft_listen: None,
+                raft_tls_cert: None,
+                raft_tls_key: None,
+                raft_ca_file: None,
+                insecure_raft: false,
+                forward_writes: true,
+                raft_on_http_port: false,
+                legacy_raft_on_http_port: true,
+                members: keys.iter().map(|k| (k.to_string(), m(k))).collect(),
+                auth: ClusterAuth::Secret,
+                cluster_id: None,
+                member_intermediates: Vec::new(),
+            });
+            c
+        };
+        if !cfg!(feature = "raft") {
+            return;
+        }
+        assert!(base(&["7", "8"]).resolve().is_ok(), "valid ids load");
+        for dup in [["7", "+7"], ["07", "7"]] {
+            let e = base(&dup).resolve().unwrap_err();
+            assert!(
+                e.contains(&format!("`{}`", dup[0])) && e.contains(&format!("`{}`", dup[1])),
+                "names both keys: {e}"
+            );
+        }
+        let e = base(&["7", "x8"]).resolve().unwrap_err();
+        assert!(e.contains("`x8` is not a member id"), "{e}");
+        let e = base(&["+8"]).resolve().unwrap_err();
+        assert!(
+            e.contains("`+8` is not a canonical member id; write `8`"),
+            "{e}"
+        );
+        // a lone non-canonical key next to valid ones, and this member's own id as `07`
+        let e = base(&["07", "8"]).resolve().unwrap_err();
+        assert!(
+            e.contains("`07` is not a canonical member id; write `7`"),
+            "{e}"
+        );
+        let e = base(&["7", "08"]).resolve().unwrap_err();
+        assert!(
+            e.contains("`08` is not a canonical member id; write `8`"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -1673,11 +1903,10 @@ mod tests {
             c.web.session_secret_file = Some(f.clone());
             c.resolve().map(|_| ())
         };
-        // Owner-only, and group-read (a fsGroup secret): accepted.
+        // Owner-only: accepted. Group read (0440) is refused.
         assert!(check(0o400).is_ok());
-        assert!(check(0o440).is_ok());
         // World-readable, group-writable: refused before the key is used.
-        assert!(check(0o644).unwrap_err().contains("writable by its group"));
+        assert!(check(0o644).unwrap_err().contains("group or other users"));
         assert!(check(0o660).is_err());
         // Too big for a key: refused before it is read.
         std::fs::write(&f, vec![b'k'; 5000]).unwrap();
@@ -1700,12 +1929,12 @@ mod tests {
             c.ldap.paging_key_file = Some(f.clone());
             c.resolve().map(|_| ())
         };
-        // Owner-only, and group-read (a fsGroup secret): accepted.
+        // Owner-only: accepted. Group read (0440) is refused.
         assert!(check(0o400).is_ok());
-        assert!(check(0o440).is_ok());
         assert!(check(0o600).is_ok());
-        // World-readable, group-writable: refused.
-        assert!(check(0o644).unwrap_err().contains("writable by its group"));
+        // Readable by the group or others, or group-writable: refused.
+        assert!(check(0o440).unwrap_err().contains("group or other users"));
+        assert!(check(0o644).unwrap_err().contains("group or other users"));
         assert!(check(0o660).is_err());
         // Too big for a key: refused before it is read.
         std::fs::write(&f, vec![b'k'; 5000]).unwrap();
@@ -1799,6 +2028,106 @@ mod tests {
     }
 
     #[test]
+    fn certificate_mode_refuses_every_plain_http_layout() {
+        if !cfg!(feature = "raft") {
+            return;
+        }
+        // The pin of the test intermediate (testdata/raft-e2e), in the form the config takes.
+        const PIN: &str = "sha256/ti3gJHLbSbpgrEwfxQkad4vfmS1PeVn1Yga+DHPCJgI=";
+        assert!(is_spki_pin(PIN));
+        let base = || {
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                api_token: Some("x".repeat(32)),
+                ..Config::default()
+            };
+            c.ldap.paging_key = Some(PagingKey::for_tests());
+            c.http.listen = "0.0.0.0:8080".into();
+            c.ldap.listen = "0.0.0.0:3389".into();
+            c.cluster = Some(ClusterConfig {
+                id: Some(1),
+                secret: Some("s".repeat(32)),
+                secret_file: None,
+                snapshot_every: None,
+                max_message_mib: None,
+                join: false,
+                ordinal_ids: Default::default(),
+                ordinal_ids_file: None,
+                replacement: false,
+                raft_listen: Some("0.0.0.0:7946".into()),
+                raft_tls_cert: Some("/x/raft.pem".into()),
+                raft_tls_key: Some("/x/raft.key".into()),
+                raft_ca_file: Some("/x/ca.pem".into()),
+                insecure_raft: false,
+                forward_writes: true,
+                raft_on_http_port: false,
+                legacy_raft_on_http_port: false,
+                members: [(1, "https://t-1:7946")]
+                    .into_iter()
+                    .map(|(n, u)| {
+                        (
+                            n.to_string(),
+                            ClusterMember {
+                                raft_url: u.into(),
+                                ldap_url: "ldap://t-1:3389".into(),
+                                api_url: "https://t-1:8080".into(),
+                            },
+                        )
+                    })
+                    .collect(),
+                auth: ClusterAuth::Certs,
+                cluster_id: Some("6f1c2f5e-8d7a-4c3b-9a21-0e5d7b8c9a10".into()),
+                member_intermediates: vec![PIN.into()],
+            });
+            c
+        };
+        base()
+            .resolve()
+            .expect("the certificate layout is accepted");
+        let refuse = |edit: fn(&mut ClusterConfig), want: &str| {
+            let mut c = base();
+            edit(c.cluster.as_mut().unwrap());
+            let e = c.resolve().unwrap_err();
+            assert!(e.contains(want), "expected {want:?}: {e}");
+        };
+        refuse(
+            |c| {
+                c.raft_listen = None;
+                c.raft_tls_cert = None;
+                c.raft_tls_key = None;
+            },
+            "serves Raft only on cluster.raft_listen",
+        );
+        refuse(|c| c.insecure_raft = true, "insecure_raft");
+        refuse(|c| c.raft_on_http_port = true, "refuses raft_on_http_port");
+        refuse(
+            |c| c.legacy_raft_on_http_port = true,
+            "legacy_raft_on_http_port",
+        );
+        refuse(|c| c.raft_ca_file = None, "raft_ca_file");
+        let mut c = base();
+        c.cluster.as_mut().unwrap().raft_ca_file =
+            Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/raft-e2e/ca.pem"));
+        let e = c.resolve().unwrap_err();
+        assert!(e.contains("committed test root"), "{e}");
+        refuse(|c| c.cluster_id = None, "cluster_id");
+        refuse(
+            |c| c.cluster_id = Some("6F1C2F5E-8D7A-4C3B-9A21-0E5D7B8C9A10".into()),
+            "lowercase UUID",
+        );
+        refuse(|c| c.member_intermediates.clear(), "member_intermediates");
+        refuse(
+            |c| c.member_intermediates = vec!["sha256/short".into()],
+            "not a sha256",
+        );
+        refuse(
+            |c| c.members.get_mut("1").unwrap().raft_url = "http://t-1:7946".into(),
+            "must be https",
+        );
+        refuse(|c| c.join = true, "refuses cluster.join");
+    }
+
+    #[test]
     fn raft_listen_tls_and_https_in_a_cluster() {
         if !cfg!(feature = "raft") {
             return;
@@ -1853,6 +2182,9 @@ mod tests {
                     .into_iter()
                     .map(|n| (n.to_string(), m(n)))
                     .collect(),
+                auth: ClusterAuth::Secret,
+                cluster_id: None,
+                member_intermediates: Vec::new(),
             });
             c.ldap.paging_key = Some(PagingKey(vec![7; 32]));
             c

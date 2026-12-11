@@ -61,6 +61,18 @@ enum ClusterCmd {
         /// Keep it as a read replica that never votes.
         #[arg(long)]
         learner: bool,
+        /// The joiner's certificate pin (`sha256/<base64>` of its SPKI). Required in certs mode.
+        #[arg(long)]
+        spki: Option<String>,
+        #[command(flatten)]
+        target: ClusterTarget,
+    },
+    /// Set the certificate pin a member's record is bound to, to renew its key. Run it before
+    /// restarting that member with the new certificate: its peers refuse it in between.
+    Rebind {
+        id: u64,
+        #[arg(long)]
+        spki: String,
         #[command(flatten)]
         target: ClusterTarget,
     },
@@ -387,6 +399,8 @@ fn serve(path: Option<&Path>, args: ServeArgs) -> ExitCode {
                 seed_from: args
                     .seed_from
                     .or_else(|| std::env::var_os("TALAAN_SEED_FROM").map(PathBuf::from)),
+                #[cfg(all(feature = "raft", feature = "test-hooks"))]
+                raft_observer: None,
             },
         )
         .await
@@ -432,7 +446,11 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
     let Some(cl) = &cfg.cluster else {
         return fail("this config has no [cluster] section");
     };
-    let secret = cl.secret.clone().unwrap_or_default();
+    // certs mode: the member certificate is the only credential, so the secret is not sent.
+    let secret = match cl.auth {
+        config::ClusterAuth::Certs => String::new(),
+        _ => cl.secret.clone().unwrap_or_default(),
+    };
     // This member's own Raft: its raft_url from the config (the name its certificate carries),
     // else this host's raft_listen, else the HTTP listener (which then serves /raft/*).
     let own = cl
@@ -475,17 +493,34 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
             ldap_url,
             api_url,
             learner,
+            spki,
             target,
-        } => (
-            base(target),
-            reqwest::Method::POST,
-            "/raft/members".to_string(),
-            Some(serde_json::json!({
-                "id": id,
-                "member": { "raft_url": raft_url, "ldap_url": ldap_url, "api_url": api_url },
-                "voter": !learner,
-            })),
-        ),
+        } => {
+            if let Some(p) = spki.as_deref().filter(|p| !config::is_spki_pin(p)) {
+                return fail(format!("--spki {p}: not a sha256/<base64> pin"));
+            }
+            (
+                base(target),
+                reqwest::Method::POST,
+                "/raft/members".to_string(),
+                Some(serde_json::json!({
+                    "id": id,
+                    "member": { "raft_url": raft_url, "ldap_url": ldap_url, "api_url": api_url, "spki": spki },
+                    "voter": !learner,
+                })),
+            )
+        }
+        ClusterCmd::Rebind { id, spki, target } => {
+            if !config::is_spki_pin(spki) {
+                return fail(format!("--spki {spki}: not a sha256/<base64> pin"));
+            }
+            (
+                base(target),
+                reqwest::Method::PUT,
+                format!("/raft/members/{id}/spki"),
+                Some(serde_json::json!({ "spki": spki })),
+            )
+        }
         ClusterCmd::Move {
             id,
             raft_url,
@@ -513,6 +548,7 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
                 raft_url: raft_url.clone().unwrap_or_else(|| now.raft_url.clone()),
                 ldap_url: ldap_url.clone().unwrap_or_else(|| now.ldap_url.clone()),
                 api_url: api_url.clone().unwrap_or_else(|| now.api_url.clone()),
+                spki: now.spki.clone(),
             };
             (
                 base(target),

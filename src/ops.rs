@@ -655,8 +655,29 @@ mod login_tests {
     }
 }
 
-/// Call a member's `/raft/*` route with the cluster secret. A membership change sent to a
-/// follower is answered 409 with the leader; follow it once.
+/// The base URL of a leader named by a NotLeader redirect. The cluster secret goes to it next, so a
+/// redirect from an https member to a plain-HTTP one is refused (a cluster configured on http:// keeps working).
+#[cfg(feature = "raft")]
+fn leader_base(from: &str, raft_url: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(raft_url)
+        .map_err(|e| format!("the leader redirect {raft_url:?} is not a URL: {e}"))?;
+    // Url::parse lowercases the scheme, so `HTTPS://` counts as https.
+    let tls_before = reqwest::Url::parse(from).is_ok_and(|u| u.scheme() == "https");
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(format!(
+            "refusing to follow the leader redirect to {raft_url}: not an http(s) URL"
+        ));
+    }
+    if tls_before && url.scheme() != "https" {
+        return Err(format!(
+            "refusing to follow the leader redirect to {raft_url}: it drops https, and the cluster secret would be sent to it"
+        ));
+    }
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// Call a member's `/raft/*` route with the cluster secret (none when `secret` is empty). A membership
+/// change sent to a follower is answered 409 with the leader; follow it once, never from https to http.
 #[cfg(feature = "raft")]
 pub async fn cluster_call(
     base: &str,
@@ -674,9 +695,10 @@ pub async fn cluster_call(
         .map_err(|e| e.to_string())?;
     let mut base = base.trim_end_matches('/').to_string();
     for first in [true, false] {
-        let mut req = client
-            .request(method.clone(), format!("{base}{path}"))
-            .bearer_auth(secret);
+        let mut req = client.request(method.clone(), format!("{base}{path}"));
+        if !secret.is_empty() {
+            req = req.bearer_auth(secret);
+        }
         if let Some(b) = &body {
             req = req.json(b);
         }
@@ -690,7 +712,7 @@ pub async fn cluster_call(
             Ok(MemberError::NotLeader(Some(m)))
                 if first && status == reqwest::StatusCode::CONFLICT =>
             {
-                base = m.raft_url.trim_end_matches('/').to_string();
+                base = leader_base(&base, &m.raft_url)?;
             }
             Ok(e) => return Err(format!("{status}: {e}")),
             Err(_) if status == reqwest::StatusCode::UNAUTHORIZED => {
@@ -700,6 +722,31 @@ pub async fn cluster_call(
         }
     }
     Err("the leader changed while asking; try again".into())
+}
+
+#[cfg(all(test, feature = "raft"))]
+mod leader_redirect_tests {
+    use super::leader_base;
+
+    #[test]
+    fn a_leader_redirect_never_drops_https() {
+        let from = "https://m1.example:7946";
+        assert_eq!(
+            leader_base(from, "https://m2.example:7946/").unwrap(),
+            "https://m2.example:7946"
+        );
+        let plain = leader_base(from, "http://m2.example:7946").unwrap_err();
+        assert!(plain.contains("drops https"), "{plain}");
+        // A cluster configured on http:// keeps following its leader.
+        assert_eq!(
+            leader_base("http://t1:8080", "http://t2:8080").unwrap(),
+            "http://t2:8080"
+        );
+        let upper = leader_base("HTTPS://m1.example:7946", "http://m2.example:7946").unwrap_err();
+        assert!(upper.contains("drops https"), "{upper}");
+        assert!(leader_base(from, "not a url").is_err());
+        assert!(leader_base("http://t1:8080", "ftp://t2:8080").is_err());
+    }
 }
 
 #[cfg(test)]

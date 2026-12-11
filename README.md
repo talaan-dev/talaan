@@ -121,7 +121,8 @@ talaan config show
 | `mcp` | `talaan-mcp` | `/mcp`: an MCP server for AI assistants (off by default) |
 | `legacy-hashes` | `talaan-core` | password hashes migrated from OpenLDAP, 389-DS, FreeIPA |
 
-Any HTTP module also adds `/livez` and `/readyz`.
+Any HTTP module also adds `/livez` and `/readyz`. `/readyz` returns 503 on a clustered member until it knows a
+leader and has caught up to the leader's commit index.
 
 ## Monitoring
 
@@ -180,6 +181,17 @@ A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
 
 HTTP clients authenticate with `Authorization: Bearer <api token>` or HTTP Basic with a
 directory login (`admin`, a `uid`, or a full DN).
+
+Paged LDAP searches carry a signed cookie. In a cluster, set `[ldap] paging_key_file` to the same key file on
+every member, so a cookie from one member works on any other. Create it once and copy it to each member:
+
+```sh
+openssl rand -base64 48 > /etc/talaan/paging.key
+chmod 600 /etc/talaan/paging.key
+```
+
+On Unix Talaan refuses a file readable or writable by its group or other users, and a key under 32 bytes. Unset, a
+single server uses a random key per process, so paged searches end at restart. The key is never logged.
 
 ## Security and access
 
