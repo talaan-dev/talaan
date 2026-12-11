@@ -12,7 +12,7 @@ use rcgen::{
 };
 use std::net::{SocketAddr, TcpListener as StdListener};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use talaan::config::{Config, is_spki_pin};
 use talaan::raft_certs::pin_of;
@@ -27,6 +27,9 @@ struct Pki {
     dir: tempfile::TempDir,
     /// The pin of the intermediate, in the config form.
     pin: String,
+    /// The key pins of the leaves member 1 (`m1`) and member 2 (`p2`) present: what `cluster rebind` sets.
+    m1_pin: String,
+    p2_pin: String,
 }
 
 static PKI: OnceLock<Pki> = OnceLock::new();
@@ -94,8 +97,20 @@ fn pki() -> &'static Pki {
             format!("{}{}", nomember.pem(), int.pem()),
         );
         write("direct-chain.pem", direct.pem());
+        // Member 2's id under a different key, and an id no test config lists, both under the pinned intermediate.
+        let m2b = member("m2b", vec![uri(2)], client(), &int_issuer);
+        write("m2b-chain.pem", format!("{}{}", m2b.pem(), int.pem()));
+        let m3 = member("m3", vec![uri(3)], client(), &int_issuer);
+        write("m3-chain.pem", format!("{}{}", m3.pem(), int.pem()));
         let pin = pin_of(int.der()).unwrap();
-        Pki { dir, pin }
+        let m1_pin = pin_of(m1.der()).unwrap();
+        let p2_pin = pin_of(p2.der()).unwrap();
+        Pki {
+            dir,
+            pin,
+            m1_pin,
+            p2_pin,
+        }
     })
 }
 
@@ -620,6 +635,180 @@ fn recording() -> (Seen, server::StartOptions) {
     )
 }
 
+/// Adds the `ou=people` base and `dn` through `dir`. The base entries appear once the cluster has
+/// bootstrapped, so the write is retried for up to 10 s. Directory calls block on the Raft runtime, so
+/// they run on a blocking thread.
+async fn add_user(
+    dir: Arc<talaan_core::Directory>,
+    dn: &'static str,
+    uid: &'static str,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let admin = talaan_core::Principal::Admin("cn=test".into());
+        let ou = || {
+            talaan_core::Entry::new("ou=people,dc=example,dc=org")
+                .with("objectClass", &["organizationalUnit"])
+                .with("ou", &["people"])
+        };
+        let user = || {
+            talaan_core::Entry::new(dn)
+                .with("objectClass", &["inetOrgPerson"])
+                .with("uid", &[uid])
+                .with("cn", &["Test"])
+                .with("sn", &["T"])
+                .with("userPassword", &["test-password-1"])
+        };
+        let mut last = Err("no attempt".to_string());
+        for _ in 0..100 {
+            let _ = dir.add(&admin, ou());
+            match dir.add(&admin, user()) {
+                Ok(_) => return Ok(()),
+                Err(e) => last = Err(format!("{e:?}")),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        last
+    })
+    .await
+    .unwrap()
+}
+
+/// Whether `dn` is readable through `dir` within about 5 s.
+async fn wait_for_user(dir: Arc<talaan_core::Directory>, dn: &'static str) -> bool {
+    for _ in 0..50 {
+        let d = dir.clone();
+        let found = tokio::task::spawn_blocking(move || {
+            let admin = talaan_core::Principal::Admin("cn=test".into());
+            let filter = talaan_core::domain::filter::parse("(objectClass=*)").unwrap();
+            d.search(&admin, dn, talaan_core::Scope::Base, &filter, &[], None)
+                .map(|v| v.len())
+        })
+        .await
+        .unwrap();
+        if found == Ok(1) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A member on its own thread and runtime. `stop` drops the runtime and every handle, so the same data
+/// directory can be opened again: a restart.
+struct Live {
+    addr: SocketAddr,
+    directory: Option<Arc<talaan_core::Directory>>,
+    cluster: Option<Arc<talaan_raft::Cluster>>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn boot(cfg: Config) -> Live {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async move {
+            let run = server::start(&cfg).await.expect("start");
+            let addr = run.raft_addr.expect("raft listener");
+            let cluster = run.cluster.clone().expect("clustered");
+            ready_tx
+                .send((addr, run.directory.clone(), cluster))
+                .unwrap();
+            drop(run);
+            // The wait runs on a blocking thread, so the runtime keeps serving until stop.
+            tokio::task::spawn_blocking(move || {
+                let _ = stop_rx.recv();
+            })
+            .await
+            .unwrap();
+        });
+    });
+    let (addr, directory, cluster) = ready_rx.recv().expect("member started");
+    Live {
+        addr,
+        directory: Some(directory),
+        cluster: Some(cluster),
+        stop: Some(stop_tx),
+        thread: Some(thread),
+    }
+}
+
+impl Live {
+    fn raft(&self) -> &talaan_raft::TalaanRaft {
+        self.cluster
+            .as_ref()
+            .expect("running")
+            .raft()
+            .expect("started")
+    }
+
+    fn directory(&self) -> Arc<talaan_core::Directory> {
+        self.directory.clone().expect("running")
+    }
+
+    fn access(&self) -> Arc<talaan_raft::Access> {
+        self.cluster.as_ref().expect("running").access()
+    }
+
+    fn stop(&mut self) {
+        self.cluster = None;
+        self.directory = None;
+        if let Some(s) = self.stop.take() {
+            let _ = s.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            t.join().unwrap();
+        }
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// A client with the cluster secret and no member certificate, for the secret-mode routes.
+fn secret_client(addr: SocketAddr) -> reqwest::Client {
+    reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(
+            &std::fs::read(fixture("ca.pem")).unwrap(),
+        )
+        .unwrap()])
+        .resolve("localhost", addr)
+        .build()
+        .unwrap()
+}
+
+/// `PUT /raft/members/{id}/spki`, the request `talaan cluster rebind <id> --spki <pin>` sends. Returns the
+/// HTTP status.
+async fn rebind(addr: SocketAddr, id: u64, pin: &str) -> reqwest::StatusCode {
+    secret_client(addr)
+        .put(url(addr.port(), &format!("/raft/members/{id}/spki")))
+        .bearer_auth(SECRET)
+        .json(&serde_json::json!({ "spki": pin }))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// Waits until `raft`'s record for every `(id, pin)` carries that pin.
+async fn wait_for_pins(raft: &talaan_raft::TalaanRaft, want: &[(u64, &str)]) -> bool {
+    for _ in 0..50 {
+        let st = talaan_raft::status(raft);
+        if want
+            .iter()
+            .all(|(id, pin)| st.members.get(id).and_then(|m| m.spki.as_deref()) == Some(*pin))
+        {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
 /// Two founding members in `mode`. Member 1 leads; a write on the leader replicates to member 2 over TLS,
 /// and a write on member 2 is forwarded to the leader. Returns what each member saw on the Raft routes.
 #[cfg(feature = "test-hooks")]
@@ -648,39 +837,8 @@ async fn two_members(mode: &str) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
     )
     .await;
 
-    // Directory calls block on the Raft runtime, so they run on blocking threads. The base entries
-    // appear once the cluster has bootstrapped, so a write is retried until it is taken.
-    let write =
-        |dir: std::sync::Arc<talaan_core::Directory>, dn: &'static str, uid: &'static str| {
-            tokio::task::spawn_blocking(move || {
-                let admin = talaan_core::Principal::Admin("cn=test".into());
-                let ou = || {
-                    talaan_core::Entry::new("ou=people,dc=example,dc=org")
-                        .with("objectClass", &["organizationalUnit"])
-                        .with("ou", &["people"])
-                };
-                let user = || {
-                    talaan_core::Entry::new(dn)
-                        .with("objectClass", &["inetOrgPerson"])
-                        .with("uid", &[uid])
-                        .with("cn", &["Test"])
-                        .with("sn", &["T"])
-                        .with("userPassword", &["test-password-1"])
-                };
-                let mut last = Err("no attempt".to_string());
-                for _ in 0..100 {
-                    let _ = dir.add(&admin, ou());
-                    match dir.add(&admin, user()) {
-                        Ok(_) => return Ok(()),
-                        Err(e) => last = Err(format!("{e:?}")),
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                last
-            })
-        };
     let ann = "uid=ann,ou=people,dc=example,dc=org";
-    let wrote = write(one.directory.clone(), ann, "ann").await.unwrap();
+    let wrote = add_user(one.directory.clone(), ann, "ann").await;
     assert!(wrote.is_ok(), "the leader accepts the write: {wrote:?}");
 
     // Member 2 sees the entry through the log.
@@ -738,13 +896,12 @@ async fn two_members(mode: &str) -> (Vec<(String, bool)>, Vec<(String, bool)>) {
     }
 
     // A write on the follower goes to the leader (/raft/forward on member 1).
-    let bob = write(
+    let bob = add_user(
         two.directory.clone(),
         "uid=bob,ou=people,dc=example,dc=org",
         "bob",
     )
-    .await
-    .unwrap();
+    .await;
     assert!(bob.is_ok(), "the follower forwards the write: {bob:?}");
 
     let heads1 = seen1.lock().unwrap().clone();
@@ -817,4 +974,235 @@ async fn two_members_replicate_in_both_mode_with_the_secret() {
     {
         assert!(auth, "both mode sent no Authorization header on {path}");
     }
+}
+
+const ANN: &str = "uid=ann,ou=people,dc=example,dc=org";
+
+/// Rebind round trip: bind each member's key pin through the rebind route while both run in secret mode,
+/// stop both, restart them on the same data directories in certificate mode. Replication still works, no
+/// admission used a missing pin, and a different key for member 2's id is refused on the Raft routes.
+#[tokio::test]
+async fn rebind_round_trip_then_certificate_only() {
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    let port1 = members[0].1;
+    let mut two = boot(config_as(d2.path(), 2, &members, "secret"));
+    let mut one = boot(config_as(d1.path(), 1, &members, "secret"));
+    wait_for_leader_timed(
+        &[(1, one.raft()), (2, two.raft())],
+        std::time::Instant::now(),
+    )
+    .await;
+
+    let (m1, p2) = (pki().m1_pin.as_str(), pki().p2_pin.as_str());
+    assert_eq!(rebind(one.addr, 1, m1).await, 200, "rebind member 1");
+    assert_eq!(rebind(one.addr, 2, p2).await, 200, "rebind member 2");
+    for raft in [one.raft(), two.raft()] {
+        assert!(
+            wait_for_pins(raft, &[(1, m1), (2, p2)]).await,
+            "the pins did not reach every member's record"
+        );
+    }
+
+    // Stop everything, then switch both members to certificate mode on the same data.
+    two.stop();
+    one.stop();
+    let one = boot(config_as(d1.path(), 1, &members, "certs"));
+    let two = boot(config_as(d2.path(), 2, &members, "certs"));
+    wait_for_leader_timed(
+        &[(1, one.raft()), (2, two.raft())],
+        std::time::Instant::now(),
+    )
+    .await;
+
+    assert!(add_user(one.directory(), ANN, "ann").await.is_ok());
+    assert!(
+        wait_for_user(two.directory(), ANN).await,
+        "member 2 never received the write after the switch"
+    );
+
+    // Member 2's own certificate (its bound key) is admitted; a different key for member 2's id is refused.
+    let ok = client(one.addr, "p2-chain.pem", "p2.key")
+        .get(url(port1, "/raft/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200, "the bound key was refused");
+    let other = client(one.addr, "m2b-chain.pem", "m2b.key")
+        .get(url(port1, "/raft/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        other.status(),
+        403,
+        "a different key for member 2's id was admitted"
+    );
+
+    assert_eq!(
+        one.access().unbound_admissions(),
+        0,
+        "member 1 admitted an unbound key"
+    );
+    assert_eq!(
+        two.access().unbound_admissions(),
+        0,
+        "member 2 admitted an unbound key"
+    );
+}
+
+/// Certificate mode before any membership is committed: a valid member certificate for an id that
+/// `[cluster.members]` does not list is refused on a Raft route, while a listed id is answered.
+#[tokio::test]
+async fn certificate_mode_refuses_an_unlisted_id_before_membership_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let members = [(1, free_port()), (2, free_port())];
+    let port2 = members[1].1;
+    // Member 2 is not the founder, and member 1 is not running: no membership reaches this member's log.
+    let node = boot(config_as(dir.path(), 2, &members, "certs"));
+    let listed = client(node.addr, "m1-chain.pem", "m1.key")
+        .get(url(port2, "/raft/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.status(),
+        200,
+        "a listed member was refused before commit"
+    );
+    let unlisted = client(node.addr, "m3-chain.pem", "m3.key")
+        .get(url(port2, "/raft/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unlisted.status(),
+        403,
+        "an unlisted id was admitted before commit"
+    );
+    let st = talaan_raft::status(node.raft());
+    assert!(
+        st.members.is_empty(),
+        "a membership was committed: {:?}",
+        st.members
+    );
+}
+
+/// Mixed modes, recorded as observed: member `switched` is restarted in certificate mode while the other
+/// keeps running in secret mode. Returns the leader seen and one line per write attempt (each way), with
+/// the error text when the write is refused.
+async fn mixed_switch(switched: u64) -> (Option<u64>, Vec<String>) {
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    let mut two = boot(config_as(d2.path(), 2, &members, "secret"));
+    let mut one = boot(config_as(d1.path(), 1, &members, "secret"));
+    wait_for_leader_timed(
+        &[(1, one.raft()), (2, two.raft())],
+        std::time::Instant::now(),
+    )
+    .await;
+    let (m1, p2) = (pki().m1_pin.as_str(), pki().p2_pin.as_str());
+    assert_eq!(rebind(one.addr, 1, m1).await, 200);
+    assert_eq!(rebind(one.addr, 2, p2).await, 200);
+    assert!(wait_for_pins(two.raft(), &[(1, m1), (2, p2)]).await);
+
+    // Restart the switched member in certificate mode; the other stays in secret mode.
+    if switched == 1 {
+        one.stop();
+        one = boot(config_as(d1.path(), 1, &members, "certs"));
+    } else {
+        two.stop();
+        two = boot(config_as(d2.path(), 2, &members, "certs"));
+    }
+    // Who leads, after up to 10 s.
+    let mut leader = None;
+    for _ in 0..100 {
+        leader = talaan_raft::status(one.raft())
+            .leader
+            .or(talaan_raft::status(two.raft()).leader);
+        if leader.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // One write through each side, and whether the other side reads it.
+    let mut lines = Vec::new();
+    let (secret_dir, switched_dir) = if switched == 1 {
+        (two.directory(), one.directory())
+    } else {
+        (one.directory(), two.directory())
+    };
+    let secret_write = add_user(secret_dir.clone(), ANN, "ann").await;
+    lines.push(format!("write via the secret member: {secret_write:?}"));
+    if secret_write.is_ok() {
+        lines.push(format!(
+            "  read on the certs member: {}",
+            wait_for_user(switched_dir.clone(), ANN).await
+        ));
+    }
+    let certs_write = add_user(switched_dir, "uid=bob,ou=people,dc=example,dc=org", "bob").await;
+    lines.push(format!("write via the certs member: {certs_write:?}"));
+    if certs_write.is_ok() {
+        lines.push(format!(
+            "  read on the secret member: {}",
+            wait_for_user(secret_dir, "uid=bob,ou=people,dc=example,dc=org").await
+        ));
+    }
+    (leader, lines)
+}
+
+/// Member 2 switched first (rolling): member 1 still in secret mode. Records what happens, then asserts it.
+#[tokio::test]
+async fn mixed_modes_member_two_switched_first() {
+    let (leader, lines) = mixed_switch(2).await;
+    eprintln!(
+        "mixed (member 2 certs, member 1 secret): leader {leader:?}\n  {}",
+        lines.join("\n  ")
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("Ok(")),
+        "the mixed pair now accepts a write; update the upgrade notes: {lines:?}"
+    );
+}
+
+/// Member 1 switched first (rolling): member 2 still in secret mode. Records what happens, then asserts it.
+#[tokio::test]
+async fn mixed_modes_member_one_switched_first() {
+    let (leader, lines) = mixed_switch(1).await;
+    eprintln!(
+        "mixed (member 1 certs, member 2 secret): leader {leader:?}\n  {}",
+        lines.join("\n  ")
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("Ok(")),
+        "the mixed pair now accepts a write; update the upgrade notes: {lines:?}"
+    );
+}
+
+/// `talaan cluster add --spki` with a malformed pin is refused by the client before any request is sent.
+#[test]
+fn cluster_add_refuses_a_malformed_pin_before_sending() {
+    let dir = tempfile::tempdir().unwrap();
+    let _ = config_as(dir.path(), 1, &[(1, free_port())], "certs");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_talaan"))
+        .arg("--config")
+        .arg(dir.path().join("talaan.toml"))
+        .args([
+            "cluster",
+            "add",
+            "3",
+            "--raft-url",
+            "https://localhost:1",
+            "--ldap-url",
+            "ldap://localhost:1",
+            "--api-url",
+            "http://localhost:1",
+            "--spki",
+            "sha256/short",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "a malformed pin was accepted");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("not a sha256/<base64> pin"), "{err}");
 }

@@ -156,6 +156,8 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             let id = c.id.expect("checked by Config::read");
             let mut cl = talaan_raft::Cluster::new(id)
                 .with_release(env!("CARGO_PKG_VERSION"), RAFT_MIN_RELEASE);
+            // 0.7.0 admits no certificate before a membership unless its ids are given: the founder probe needs these.
+            cl = cl.admit_before_membership(c.members.keys().filter_map(|k| k.parse::<u64>().ok()));
             if let Some(n) = c.snapshot_every {
                 cl = cl.with_snapshot_every(n);
             }
@@ -475,6 +477,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             raft_url: me.raft_url.clone(),
             ldap_url: me.ldap_url.clone(),
             api_url: me.api_url.clone(),
+            spki: None,
         };
         // Before any client listener opens: a client write now would take a change number.
         let n = talaan_raft::seed(cl, me, &source).await?;
@@ -1386,6 +1389,7 @@ fn cluster_members(
                     raft_url: m.raft_url.clone(),
                     ldap_url: m.ldap_url.clone(),
                     api_url: m.api_url.clone(),
+                    spki: None,
                 },
             )
         })
@@ -1877,6 +1881,7 @@ mod founder_tests {
             raft_url: format!("http://127.0.0.1:{port}"),
             ldap_url: "ldap://x:389".into(),
             api_url: format!("http://127.0.0.1:{port}"),
+            spki: None,
         };
         // Ports nothing listens on: connection refused at once.
         let members = std::collections::BTreeMap::from([(1, m(1)), (2, m(9)), (3, m(19))]);
@@ -2811,6 +2816,7 @@ mod peer_refusal_tests {
                 raft_url: raft_url.into(),
                 ldap_url: String::new(),
                 api_url: String::new(),
+                spki: None,
             };
             let members = std::collections::BTreeMap::from([
                 (1, member("http://127.0.0.1:1")),

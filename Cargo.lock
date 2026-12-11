@@ -2497,9 +2497,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.21"
+version = "0.4.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "143111cffd13c32b15c39be867d9746fcb993e5f31e7b85fc408ae5adb860510"
+checksum = "cec10ef643a88718c42da31f8c23de45b566c8cee5e9a527720a05113be02c61"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2594,10 +2594,12 @@ dependencies = [
 
 [[package]]
 name = "talaan-raft"
-version = "0.6.0"
-source = "git+https://github.com/talaan-dev/talaan-raft?rev=fa3d73451c37e672fb7b36281afc1bf2416cd5f6#fa3d73451c37e672fb7b36281afc1bf2416cd5f6"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e368d6ad1dc31d294e70f1fde1d4faaf9ed38539319aeb7dd4c72d819b02ac5e"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "futures-util",
  "openraft",
  "redb",
@@ -2605,6 +2607,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "talaan-core",
  "tokio",
  "tracing",
@@ -2639,9 +2642,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-store-redb"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a617e78e0bd8ff1acc0fc7305e6fad3b44844ef093c67bd15e08c6d24e44f58"
+checksum = "5c148079c38c4d03aa1d37bbc10579fbe10462038499ea4e9761313765c3a2ac"
 dependencies = [
  "redb",
  "serde",
