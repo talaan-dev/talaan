@@ -38,8 +38,8 @@ legacy-hashes = ["talaan-core/legacy-hashes"]
 test-hooks = []
 
 [dependencies]
-talaan-core = { version = "0.4.21" }
-talaan-store-redb = { version = "0.4.3" }
+talaan-core = { version = "0.4.23" }
+talaan-store-redb = { version = "0.4.4" }
 talaan-ldap = { version = "0.5.0", default-features = false }
 talaan-api = { version = "0.4.2", optional = true }
 talaan-scim = { version = "0.4.1", optional = true }

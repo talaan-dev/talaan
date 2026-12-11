@@ -22,6 +22,11 @@ All notable changes to this project are documented here. The format follows
 - The package version is 0.8.0 (the version gate needs it to pass for this build).
 - The CLI's cluster commands send no cluster secret in `certs` mode and refuse a leader redirect from https to plain HTTP.
 
+### Upgrade
+- talaan-store-redb 0.4.4 (LAYOUT 4) rebuilds the index on the first start. For 50k entries that is about 34 s and
+  204 MB peak RSS. A rollback to an earlier layout rebuilds again, peaking at about 305 MB, so the first start
+  after a rollback needs a 384Mi memory limit.
+
 ### Limits
 - Certificate mode with several founding members replicates a write between two members in a test over
   certificates (talaan-raft fa3d734). Mutual member authentication is not complete (tracked release gates),
