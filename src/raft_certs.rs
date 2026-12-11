@@ -136,9 +136,9 @@ pub fn serve(app: axum::Router, l: RaftListener) {
 }
 
 /// Membership changes (add, remove, set addresses) need the cluster secret mode for now: operator
-/// certificates, which would authorise them here, are not in this build (review decision M1). Until
+/// certificates, which would authorise them here, are not in this build. Until
 /// then they are refused on the certificate listener. Plain `https://` raft URLs are required for a
-/// joining or re-addressed member (review item H1), and that check runs first.
+/// joining or re-addressed member, and that check runs first.
 async fn membership_guard(req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -290,6 +290,9 @@ pub fn acceptor(
 const RELEASE_POLL: Duration = Duration::from_secs(10);
 const _: () = assert!(RELEASE_POLL.as_secs() < talaan_raft::RELEASE_MAX_AGE.as_secs());
 
+/// How often the unpinned-admission warning may repeat while the count grows.
+const UNBOUND_LOG_EVERY: Duration = Duration::from_secs(3600);
+
 /// Ask the other members for their release every [`RELEASE_POLL`], in the background (design 2.11).
 /// `client` comes from [`release_client`].
 pub fn spawn_release_poll(
@@ -300,16 +303,20 @@ pub fn spawn_release_poll(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RELEASE_POLL);
         let mut logged = 0;
+        let mut last: Option<tokio::time::Instant> = None;
         loop {
             tick.tick().await;
             talaan_raft::poll_releases(&raft, &access, &client).await;
-            // Admissions with no bound key (a record without a pin): the rebind to run, logged as they grow.
+            // Admissions with no bound key (a record without a pin). Every heartbeat of such a member
+            // counts, so log when the count grows, at most once per UNBOUND_LOG_EVERY.
             let unbound = access.unbound_admissions();
-            if unbound > logged {
+            if unbound > logged && last.is_none_or(|t| t.elapsed() >= UNBOUND_LOG_EVERY) {
                 logged = unbound;
+                last = Some(tokio::time::Instant::now());
                 tracing::warn!(
                     unbound,
-                    "certificate admissions without a bound key so far; rebind those members"
+                    "certificate admissions of members without a pinned key so far; set each member's pin \
+                     with `talaan cluster rebind` while cluster.auth = \"secret\""
                 );
             }
         }

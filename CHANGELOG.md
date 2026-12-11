@@ -18,19 +18,26 @@ All notable changes to this project are documented here. The format follows
 - A `cluster.raft_ca_file` that is the committed test root (`testdata/raft-e2e/ca.pem`) is refused at start.
 - `talaan cluster add --spki <pin>` sets the joiner's certificate pin on its member record (`sha256/<base64>`).
 - `talaan cluster rebind <id> --spki <pin>` sets the pin a member's record is bound to (talaan-raft
-  `rebind_member`), to renew a member's key. Both work only with `cluster.auth = "secret"`: in `certs` mode the
-  membership guard refuses membership changes (403), so neither can run there yet.
+  `rebind_member`), to renew a member's key. Both work only with `cluster.auth = "secret"`: in `both` and `certs` the
+  certificate listener refuses membership changes (403).
 - The release poll logs a warning when a certificate admission is made without a bound key (a record with no
   pin). The count is `Access::unbound_admissions()`; it is in the log only, not in `/metrics`.
 
 ### Changed
 - The cluster build depends on talaan-raft 0.7.0 from crates.io (no git revision).
-- Founding members start unbound: a `[cluster.members]` record has no certificate pin, so its admissions count as
-  unbound until it is rebound. Rebind every member after the upgrade.
+- Founding members start unbound: a `[cluster.members]` or `--seed-from` record has no certificate pin, so its
+  admissions are by id alone (any certificate from the member intermediates that names the id) and count as
+  unbound until it is rebound.
 - The package version is 0.8.0 (the version gate needs it to pass for this build).
 - The CLI's cluster commands send no cluster secret in `certs` mode and refuse a leader redirect from https to plain HTTP.
 
 ### Upgrade
+- Order for certificate mode: upgrade every member with `cluster.auth = "secret"`; once all run 0.8.0, set each
+  member's pin with `talaan cluster rebind <id> --spki <pin>`; then switch to `"both"` or `"certs"`. Membership
+  changes, rebind included, are refused on the certificate listener, so a cluster already in `both` or `certs`
+  goes back to `"secret"` to rebind. The unpinned-admission warning stops growing once every member is pinned.
+- A downgrade drops the pins (an earlier release does not keep the field when it rewrites a record): rebind after
+  upgrading again.
 - talaan-store-redb 0.4.4 (LAYOUT 4) rebuilds the index on the first start. For 50k entries that is about 34 s and
   204 MB peak RSS. A rollback to an earlier layout rebuilds again, peaking at about 305 MB, so the first start
   after a rollback needs a 384Mi memory limit.
