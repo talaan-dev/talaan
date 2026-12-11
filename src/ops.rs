@@ -468,10 +468,10 @@ mod tests {
     }
 }
 
-const COMPACT_IN_CLUSTER: &str = "compact is not available on a cluster member: members must keep \
-    identical logs, and a compacted store can't seed a new cluster. To roll a cluster back, restore \
-    a backup into a single server and start a new cluster from it with --seed-from (see \
-    \"Replication\" in the docs); cluster compaction is planned for 0.8.0";
+/// The local path is for a standalone server. A cluster member compacts through its leader
+/// (`POST /raft/compact`, see `talaan compact`), which the CLI sends there.
+const COMPACT_IN_CLUSTER: &str = "a cluster member compacts through its leader: run talaan compact \
+    --before <seq|time> --yes, which sends each window to the leader (see the docs)";
 
 /// Remove history before a point (`talaan compact`). Irreversible: take a backup first.
 /// `before` is a sequence number, or an RFC 3339 time (history at or before it goes).
@@ -497,6 +497,79 @@ pub fn compact(cfg: &Config, before: &str) -> Result<(u64, u64, bool), String> {
     let cutoff = cutoff.min(limit);
     let removed = store.compact(cutoff).map_err(|e| e.0)?;
     Ok((removed, cutoff, clamped))
+}
+
+/// What one `POST /raft/compact` answered (`scanned`, `done`, and the cut as the leader resolved it).
+#[cfg(feature = "raft")]
+#[derive(Debug, serde::Deserialize)]
+pub struct CompactReply {
+    pub scanned: u64,
+    pub done: bool,
+    pub before: u64,
+}
+
+/// One compaction window, sent to the member at `base` with the cluster secret. A 409 follows the
+/// leader once. `Err((true, _))` is worth retrying with the same `before`: a deferral (503), a
+/// transport error or a leader change. `Err((false, _))` is not.
+#[cfg(feature = "raft")]
+pub async fn compact_window(
+    base: &str,
+    secret: &str,
+    ca: Option<&[u8]>,
+    before: &serde_json::Value,
+) -> Result<CompactReply, (bool, String)> {
+    use reqwest::StatusCode;
+    use talaan_raft::MemberError;
+    let client = talaan_raft::http::client_builder(ca)
+        .and_then(|b| {
+            b.timeout(std::time::Duration::from_secs(60))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|e| (false, e))?;
+    let mut base = base.trim_end_matches('/').to_string();
+    for first in [true, false] {
+        let mut req = client
+            .post(format!("{base}/raft/compact"))
+            .json(&serde_json::json!({ "before": before }));
+        if !secret.is_empty() {
+            req = req.bearer_auth(secret);
+        }
+        let r = req
+            .send()
+            .await
+            .map_err(|e| (true, format!("{base}: {e}")))?;
+        let status = r.status();
+        if status.is_success() {
+            return r.json().await.map_err(|e| (false, format!("{base}: {e}")));
+        }
+        let text = r.text().await.unwrap_or_default();
+        match serde_json::from_str::<MemberError>(&text) {
+            Ok(MemberError::NotLeader(Some(m))) if first && status == StatusCode::CONFLICT => {
+                base = leader_base(&base, &m.raft_url).map_err(|e| (false, e))?;
+            }
+            Ok(MemberError::NotLeader(_)) => {
+                return Err((
+                    true,
+                    format!("{base}: not the leader and no leader to follow yet"),
+                ));
+            }
+            Ok(MemberError::Refused(m)) => {
+                return Err((
+                    status == StatusCode::SERVICE_UNAVAILABLE,
+                    format!("{status}: {m}"),
+                ));
+            }
+            Err(_) if status == StatusCode::UNAUTHORIZED => {
+                return Err((false, format!("{base}: the cluster secret was refused")));
+            }
+            Err(_) if status == StatusCode::SERVICE_UNAVAILABLE => {
+                return Err((true, format!("{base}: {status} {text}")));
+            }
+            _ => return Err((false, format!("{base}: {status} {text}"))),
+        }
+    }
+    Err((true, "the leader changed again; retrying".into()))
 }
 
 /// Saved login for `talaan login` (file mode 0600).
@@ -619,10 +692,7 @@ mod login_tests {
             ..Default::default()
         };
         let e = super::compact(&c, "1").unwrap_err();
-        assert!(
-            e.contains("cluster member") && e.contains("--seed-from"),
-            "{e}"
-        );
+        assert!(e.contains("through its leader"), "{e}");
         let e = super::restore(&c, std::path::Path::new("/nonexistent"), None).unwrap_err();
         assert!(
             e.contains("single server") && e.contains("--seed-from"),
