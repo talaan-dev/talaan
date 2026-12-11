@@ -46,6 +46,10 @@ All notable changes to this project are documented here. The format follows
 - talaan-store-redb 0.4.4 (LAYOUT 4) rebuilds the index on the first start. For 50k entries that is about 34 s and
   204 MB peak RSS. A rollback to an earlier layout rebuilds again, peaking at about 305 MB, so the first start
   after a rollback needs a 384Mi memory limit.
+- A `[cluster.members]` key must be the plain decimal member id. A key with a sign or leading zeros (`08`, `+8`),
+  or two keys for the same id (`8` and `+8`), is now refused at start; earlier releases accepted them. Before
+  upgrading, change each such key to its plain id (`8`) in the config of every member: a member that still has one
+  does not start.
 
 ### Limits
 - Mutual member authentication is not complete (tracked release gates),
