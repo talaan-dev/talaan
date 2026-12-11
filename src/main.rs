@@ -472,7 +472,7 @@ fn compact_member(path: Option<&Path>, before: &str) -> ExitCode {
         Some(s) => serde_json::json!(s),
         None => serde_json::json!(before),
     };
-    let members: Vec<String> = cl.members.values().map(|m| m.raft_url.clone()).collect();
+    let members = allowed_members(cl, &base);
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let made = rt.block_on(ops::run_windows(
         cut,
@@ -483,6 +483,7 @@ fn compact_member(path: Option<&Path>, before: &str) -> ExitCode {
             async move { ops::compact_window(base, secret, ca, &c, members).await }
         },
         |line| println!("{line}"),
+        |line| eprintln!("{line}"),
     ));
     match made {
         Ok(_) => ExitCode::SUCCESS,
@@ -494,6 +495,16 @@ fn compact_member(path: Option<&Path>, before: &str) -> ExitCode {
 #[cfg(not(feature = "raft"))]
 fn compact_member(_path: Option<&Path>, _before: &str) -> ExitCode {
     fail("compacting a cluster member needs a build with the raft feature")
+}
+
+#[cfg(feature = "raft")]
+/// The raft URLs a leader hint may name without a status read: the configured members and this member.
+fn allowed_members(cl: &config::ClusterConfig, own: &str) -> Vec<String> {
+    cl.members
+        .values()
+        .map(|m| m.raft_url.clone())
+        .chain(std::iter::once(own.to_string()))
+        .collect()
 }
 
 /// This member's own Raft URL: its raft_url from the config (the name its certificate carries),
@@ -536,7 +547,7 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
         _ => cl.secret.clone().unwrap_or_default(),
     };
     let own = own_raft_url(&cfg, cl);
-    let members: Vec<String> = cl.members.values().map(|m| m.raft_url.clone()).collect();
+    let members = allowed_members(cl, &own);
     let ca = match &cl.raft_ca_file {
         Some(f) => match std::fs::read(f) {
             Ok(b) => Some(b),

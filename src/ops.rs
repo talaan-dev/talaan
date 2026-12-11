@@ -546,7 +546,8 @@ pub async fn compact_window(
                 .map_err(|e| e.to_string())
         })
         .map_err(WindowError::Fatal)?;
-    let mut base = base.trim_end_matches('/').to_string();
+    let start = base.trim_end_matches('/').to_string();
+    let mut base = start.clone();
     for first in [true, false] {
         let mut req = client
             .post(format!("{base}/raft/compact"))
@@ -568,7 +569,9 @@ pub async fn compact_window(
         let text = r.text().await.unwrap_or_default();
         match serde_json::from_str::<MemberError>(&text) {
             Ok(MemberError::NotLeader(Some(m))) if first && status == StatusCode::CONFLICT => {
-                base = leader_base(&base, &m.raft_url, members).map_err(WindowError::Fatal)?;
+                base = follow_hint(&client, &base, &start, secret, &m.raft_url, members)
+                    .await
+                    .map_err(WindowError::Fatal)?;
             }
             Ok(MemberError::NotLeader(_)) => {
                 return Err(WindowError::Retry(format!(
@@ -634,6 +637,7 @@ pub async fn run_windows<F, Fut>(
     pace: &Pace,
     mut window: F,
     mut progress: impl FnMut(String),
+    mut retry_note: impl FnMut(String),
 ) -> Result<u64, String>
 where
     F: FnMut(serde_json::Value) -> Fut,
@@ -679,7 +683,7 @@ where
             }
             Err(WindowError::Retry(e)) if tries < pace.tries => {
                 tries += 1;
-                progress(format!(
+                retry_note(format!(
                     "talaan: {e}; retrying in {}s ({tries}/{})",
                     wait.as_secs(),
                     pace.tries
@@ -689,7 +693,7 @@ where
             }
             Err(WindowError::Gate(e)) if gate_spent < pace.gate_budget => {
                 let w = gate_wait.min(pace.gate_budget - gate_spent);
-                progress(format!(
+                retry_note(format!(
                     "talaan: {e}; retrying in {:.0}s (the version gate or a compactor clears after the first release poll)",
                     w.as_secs_f64()
                 ));
@@ -735,6 +739,7 @@ mod window_loop_tests {
                 async { Err::<CompactReply, _>(WindowError::Gate("422: version gate".into())) }
             },
             |_| {},
+            |_| {},
         )
         .await
         .unwrap_err();
@@ -774,6 +779,7 @@ mod window_loop_tests {
                     }
                 }
             },
+            |_| {},
             |_| {},
         )
         .await
@@ -935,12 +941,11 @@ mod login_tests {
     }
 }
 
-/// The base URL of a leader named by a NotLeader redirect. The cluster secret goes to it next, so a
-/// redirect from an https member to a plain-HTTP one is refused (a cluster configured on http:// keeps working).
+/// The base URL of a leader named by a NotLeader redirect, checked for scheme and normalized. The cluster
+/// secret goes to it next, so a redirect from an https member to a plain-HTTP one is refused (a cluster
+/// configured on http:// keeps working). Whether it is a cluster member is decided by `follow_hint`.
 #[cfg(feature = "raft")]
-/// The leader URL a follower named, followed only when it is one of the configured members' raft URLs
-/// (`members`, as configured). A hint to any other address is refused before anything is sent to it.
-fn leader_base(from: &str, raft_url: &str, members: &[String]) -> Result<String, String> {
+fn leader_base(from: &str, raft_url: &str) -> Result<String, String> {
     let url = reqwest::Url::parse(raft_url)
         .map_err(|e| format!("the leader redirect {raft_url:?} is not a URL: {e}"))?;
     // Url::parse lowercases the scheme, so `HTTPS://` counts as https.
@@ -955,16 +960,59 @@ fn leader_base(from: &str, raft_url: &str, members: &[String]) -> Result<String,
             "refusing to follow the leader redirect to {raft_url}: it drops https, and the cluster secret would be sent to it"
         ));
     }
-    let normalized = url.as_str().trim_end_matches('/').to_string();
-    let listed = members.iter().any(|m| {
-        reqwest::Url::parse(m).is_ok_and(|u| u.as_str().trim_end_matches('/') == normalized)
-    });
-    if !listed {
-        return Err(format!(
-            "refusing to follow the leader hint {raft_url}: it is not a configured cluster member's raft_url"
-        ));
+    Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+/// The raft URLs in the membership a member reports on `/raft/status`, normalized. `None` when it
+/// cannot be read.
+#[cfg(feature = "raft")]
+async fn committed_raft_urls(
+    client: &reqwest::Client,
+    base: &str,
+    secret: &str,
+) -> Option<Vec<String>> {
+    let mut req = client.get(format!("{}/raft/status", base.trim_end_matches('/')));
+    if !secret.is_empty() {
+        req = req.bearer_auth(secret);
     }
-    Ok(normalized)
+    let st: talaan_raft::Status = req.send().await.ok()?.json().await.ok()?;
+    Some(
+        st.members
+            .values()
+            .filter_map(|m| leader_base(base, &m.raft_url).ok())
+            .collect(),
+    )
+}
+
+/// The base to follow a 409 hint to, one hop only. The hint is followed when it is one of `members`
+/// (the configured raft URLs plus this member's own), or else when the committed membership reported
+/// by the member we started from lists it. Anything else is refused before it is contacted.
+#[cfg(feature = "raft")]
+async fn follow_hint(
+    client: &reqwest::Client,
+    current: &str,
+    start: &str,
+    secret: &str,
+    hint: &str,
+    members: &[String],
+) -> Result<String, String> {
+    let url = leader_base(current, hint)?;
+    let listed = |set: &[String]| {
+        set.iter()
+            .any(|m| leader_base(current, m).is_ok_and(|n| n == url))
+    };
+    if listed(members) {
+        return Ok(url);
+    }
+    let committed = committed_raft_urls(client, start, secret)
+        .await
+        .unwrap_or_default();
+    if listed(&committed) {
+        return Ok(url);
+    }
+    Err(format!(
+        "refusing to follow the leader hint {hint}: it is neither a configured nor a committed cluster member's raft_url"
+    ))
 }
 
 /// Call a member's `/raft/*` route with the cluster secret (none when `secret` is empty). A membership
@@ -985,7 +1033,8 @@ pub async fn cluster_call(
         .timeout(std::time::Duration::from_secs(600))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut base = base.trim_end_matches('/').to_string();
+    let start = base.trim_end_matches('/').to_string();
+    let mut base = start.clone();
     for first in [true, false] {
         let mut req = client.request(method.clone(), format!("{base}{path}"));
         if !secret.is_empty() {
@@ -1004,7 +1053,7 @@ pub async fn cluster_call(
             Ok(MemberError::NotLeader(Some(m)))
                 if first && status == reqwest::StatusCode::CONFLICT =>
             {
-                base = leader_base(&base, &m.raft_url, members)?;
+                base = follow_hint(&client, &base, &start, secret, &m.raft_url, members).await?;
             }
             Ok(e) => return Err(format!("{status}: {e}")),
             Err(_) if status == reqwest::StatusCode::UNAUTHORIZED => {
@@ -1020,46 +1069,24 @@ pub async fn cluster_call(
 mod leader_redirect_tests {
     use super::leader_base;
 
-    fn listed() -> Vec<String> {
-        ["https://m2.example:7946", "http://t2:8080", "ftp://t2:8080"]
-            .map(String::from)
-            .to_vec()
-    }
-
     #[test]
     fn a_leader_redirect_never_drops_https() {
         let from = "https://m1.example:7946";
-        let l = listed();
         assert_eq!(
-            leader_base(from, "https://m2.example:7946/", &l).unwrap(),
+            leader_base(from, "https://m2.example:7946/").unwrap(),
             "https://m2.example:7946"
         );
-        let plain = leader_base(from, "http://m2.example:7946", &l).unwrap_err();
+        let plain = leader_base(from, "http://m2.example:7946").unwrap_err();
         assert!(plain.contains("drops https"), "{plain}");
         // A cluster configured on http:// keeps following its leader.
         assert_eq!(
-            leader_base("http://t1:8080", "http://t2:8080", &l).unwrap(),
+            leader_base("http://t1:8080", "http://t2:8080").unwrap(),
             "http://t2:8080"
         );
-        let upper =
-            leader_base("HTTPS://m1.example:7946", "http://m2.example:7946", &l).unwrap_err();
+        let upper = leader_base("HTTPS://m1.example:7946", "http://m2.example:7946").unwrap_err();
         assert!(upper.contains("drops https"), "{upper}");
-        assert!(leader_base(from, "not a url", &l).is_err());
-        assert!(leader_base("http://t1:8080", "ftp://t2:8080", &l).is_err());
-    }
-
-    #[test]
-    fn a_hint_to_an_unlisted_address_is_refused() {
-        let e = leader_base(
-            "https://m1.example:7946",
-            "https://evil.example:7946",
-            &listed(),
-        )
-        .unwrap_err();
-        assert!(
-            e.contains("not a configured cluster member") && e.contains("evil.example"),
-            "{e}"
-        );
+        assert!(leader_base(from, "not a url").is_err());
+        assert!(leader_base("http://t1:8080", "ftp://t2:8080").is_err());
     }
 }
 

@@ -166,7 +166,9 @@ On a cluster member, the command runs against the member's own cluster secret an
 work: it cuts the history in windows, the same cut on every member, and the command prints progress until
 the cut is done. A time is resolved once, on the leader. It is admin only: the cluster secret is the only
 credential, and the certificate listener (`cluster.auth = "certs"` or `"both"`) refuses it. A member that
-is not the leader answers 409 with the leader's address, and the command retries there.
+is not the leader answers 409 with the leader's address, and the command retries there. It follows that
+address only when it is a configured member's raft URL or a member in the membership that the member it
+asked reports; any other address is refused and never contacted.
 
 ```sh
 talaan backup -o backup.jsonl                                   # first

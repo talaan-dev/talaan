@@ -1109,10 +1109,20 @@ fn refusal_is_permanent(msg: &str) -> bool {
 #[cfg(feature = "raft")]
 fn refusal_response(msg: String) -> axum::response::Response {
     use axum::response::IntoResponse;
-    const TRANSIENT: [&str; 3] = [
-        "a membership change is not committed",
-        "no majority confirmed",
-        "no linearizable read",
+    // The library's text for each transient kind, and the fixed body sent in its place.
+    const TRANSIENT: [(&str, &str); 3] = [
+        (
+            "a membership change is not committed",
+            "a membership change is in progress: retry the same cut",
+        ),
+        (
+            "no majority confirmed",
+            "no majority confirmed the window in time: retry the same cut",
+        ),
+        (
+            "no linearizable read",
+            "the member could not confirm its leadership: retry the same cut",
+        ),
     ];
     if refusal_is_permanent(&msg) {
         return (
@@ -1121,10 +1131,11 @@ fn refusal_response(msg: String) -> axum::response::Response {
         )
             .into_response();
     }
-    if TRANSIENT.iter().any(|k| msg.starts_with(k)) {
+    if let Some((_, fixed)) = TRANSIENT.iter().find(|(k, _)| msg.starts_with(k)) {
+        tracing::info!(detail = %msg, "compaction window deferred");
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            axum::Json(talaan_raft::MemberError::Refused(msg)),
+            axum::Json(talaan_raft::MemberError::Refused((*fixed).into())),
         )
             .into_response();
     }
@@ -1180,6 +1191,20 @@ mod compact_refusal_tests {
         ))
         .await;
         assert_eq!(s, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn transient_bodies_are_fixed_text() {
+        let (s, body) = body_of(refusal_response(
+            "no majority confirmed the compaction window in time; retry with the same cut; node 7 at 10.1.2.3".into(),
+        ))
+        .await;
+        assert_eq!(s, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("retry the same cut"), "{body}");
+        assert!(
+            !body.contains("10.1.2.3") && !body.contains("node 7"),
+            "{body}"
+        );
     }
 
     #[tokio::test]

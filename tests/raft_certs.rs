@@ -1618,11 +1618,15 @@ async fn multi_window_run_clamps_once_and_keeps_later_writes() {
     let mut cut = serde_json::json!(head1 + 1_000_000);
     let (mut windows, mut first) = (0u32, None);
     let mut survivors = Vec::new();
+    let mut survivor_dns = Vec::new();
+    let mut waits = 0u32;
     let final_cut = loop {
         let r = match talaan::ops::compact_window(&base, SECRET, Some(&ca), &cut, &configured).await
         {
             Ok(r) => r,
             Err(e) if !matches!(e, talaan::ops::WindowError::Fatal(_)) => {
+                waits += 1;
+                assert!(waits < 60, "still refused after 60 s: {}", e.message());
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -1637,6 +1641,9 @@ async fn multi_window_run_clamps_once_and_keeps_later_writes() {
             write_ous(dir.clone(), 9000, 5).await;
             let h = dir.store().head().unwrap();
             survivors = (h - 4..=h).collect();
+            survivor_dns = (9000..9005)
+                .map(|i| format!("ou=bulk{i},dc=example,dc=org"))
+                .collect();
         }
         if r.done {
             break r.before;
@@ -1653,11 +1660,17 @@ async fn multi_window_run_clamps_once_and_keeps_later_writes() {
         "{windows} window(s) for more than 1000 events"
     );
     let store = dir.store();
+    let present = store.entries_at(store.head().unwrap()).unwrap();
+    for dn in &survivor_dns {
+        assert!(
+            present.iter().any(|e| &e.dn == dn),
+            "{dn}, written after the first window, is gone"
+        );
+    }
     for seq in survivors {
-        let at = store
+        store
             .entries_at(seq)
             .expect("a later write reads, not refused");
-        assert!(!at.is_empty(), "seq {seq} survives the cut");
     }
     m1.stop();
     m2.stop();
@@ -1762,7 +1775,8 @@ async fn an_unlisted_leader_hint_is_refused_and_never_contacted() {
         "not retried: {err:?}"
     );
     assert!(
-        err.message().contains("not a configured cluster member")
+        err.message()
+            .contains("neither a configured nor a committed cluster member")
             && err.message().contains(&decoy_port.to_string()),
         "{}",
         err.message()
@@ -1772,4 +1786,37 @@ async fn an_unlisted_leader_hint_is_refused_and_never_contacted() {
         matches!(decoy.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "the unlisted hint was contacted"
     );
+}
+
+/// A joiner has no configured members to follow from: pointed at a follower with an empty allow-list,
+/// the 409 hint to the leader is followed because the leader is in the committed membership the
+/// follower reports.
+#[tokio::test]
+async fn a_joiner_with_no_configured_members_follows_the_hint_from_committed_membership() {
+    let _serial = SERIAL.lock().await;
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    let mut m2 = boot(config_as(d2.path(), 2, &members, "secret"));
+    let mut m1 = boot(config_as(d1.path(), 1, &members, "secret"));
+    let leader = leader_of([&m1, &m2]).await;
+    let follower = if leader == 0 { &m2 } else { &m1 };
+    let ca = std::fs::read(fixture("ca.pem")).unwrap();
+    let base = format!("https://localhost:{}", follower.addr.port());
+    let mut waits = 0u32;
+    let reply = loop {
+        match talaan::ops::compact_window(&base, SECRET, Some(&ca), &serde_json::json!(1), &[])
+            .await
+        {
+            Ok(r) => break r,
+            Err(e) if !matches!(e, talaan::ops::WindowError::Fatal(_)) => {
+                waits += 1;
+                assert!(waits < 60, "still refused after 60 s: {}", e.message());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(e) => panic!("the hint was not followed: {}", e.message()),
+        }
+    };
+    assert!(reply.done);
+    m1.stop();
+    m2.stop();
 }
