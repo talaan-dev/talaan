@@ -117,7 +117,8 @@ struct ServeArgs {
 
 #[derive(Args)]
 struct CompactArgs {
-    /// Remove history before this sequence number, or at and before this RFC 3339 time.
+    /// Remove history before this sequence number, or at and before this RFC 3339 time. On a cluster
+    /// member the leader resolves a time once.
     #[arg(long)]
     before: String,
     /// Confirm: removed history cannot be searched or restored afterwards.
@@ -197,23 +198,25 @@ fn main() -> ExitCode {
         Cmd::Compact(c) => {
             if !c.yes {
                 return fail(
-                    "compacting removes history for good: take a backup, stop the server, then add --yes",
+                    "compacting removes history for good: take a backup first, then add --yes",
                 );
             }
-            match config::Config::read(path.as_deref())
-                .and_then(|cfg| ops::compact(&cfg, &c.before))
-            {
-                Ok((n, cutoff, clamped)) => {
-                    if clamped {
+            match config::Config::read(path.as_deref()) {
+                Ok(cfg) if cfg.cluster.is_some() => compact_member(path.as_deref(), &c.before),
+                Ok(cfg) => match ops::compact(&cfg, &c.before) {
+                    Ok((n, cutoff, clamped)) => {
+                        if clamped {
+                            println!(
+                                "--before is beyond the last event: cut at seq {cutoff} (one past the last event) instead"
+                            );
+                        }
                         println!(
-                            "--before is beyond the last event: cut at seq {cutoff} (one past the last event) instead"
+                            "removed {n} events before seq {cutoff}; the current directory is unchanged"
                         );
+                        ExitCode::SUCCESS
                     }
-                    println!(
-                        "removed {n} events before seq {cutoff}; the current directory is unchanged"
-                    );
-                    ExitCode::SUCCESS
-                }
+                    Err(e) => fail(e),
+                },
                 Err(e) => fail(e),
             }
         }
@@ -437,8 +440,11 @@ async fn shutdown_signal() {
 }
 
 #[cfg(feature = "raft")]
-fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
-    // load(), as `serve` does: it reads secret_file and takes the id from the host name.
+/// `talaan compact` on a cluster member: the leader runs the windows (`POST /raft/compact`), this
+/// sends one at a time until the leader reports done. A time is resolved by the leader once, and its
+/// sequence is sent on every later window, so the cut does not drift.
+#[cfg(feature = "raft")]
+fn compact_member(path: Option<&Path>, before: &str) -> ExitCode {
     let cfg = match config::Config::load(path) {
         Ok(cfg) => cfg,
         Err(e) => return fail(e),
@@ -446,15 +452,66 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
     let Some(cl) = &cfg.cluster else {
         return fail("this config has no [cluster] section");
     };
-    // certs mode: the member certificate is the only credential, so the secret is not sent.
-    let secret = match cl.auth {
-        config::ClusterAuth::Certs => String::new(),
-        _ => cl.secret.clone().unwrap_or_default(),
+    if !matches!(cl.auth, config::ClusterAuth::Secret) {
+        return fail(
+            "cluster compaction needs cluster.auth = \"secret\": the certificate listener refuses it",
+        );
+    }
+    let secret = cl.secret.clone().unwrap_or_default();
+    let base = own_raft_url(&cfg, cl);
+    let ca = match &cl.raft_ca_file {
+        Some(f) => match std::fs::read(f) {
+            Ok(b) => Some(b),
+            Err(e) => return fail(format!("cluster.raft_ca_file {}: {e}", f.display())),
+        },
+        None => None,
     };
-    // This member's own Raft: its raft_url from the config (the name its certificate carries),
-    // else this host's raft_listen, else the HTTP listener (which then serves /raft/*).
-    let own = cl
-        .id
+    let before = before.trim();
+    let requested = before.parse::<u64>().ok();
+    let cut = match requested {
+        Some(s) => serde_json::json!(s),
+        None => serde_json::json!(before),
+    };
+    let members = allowed_members(cl, &base);
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let made = rt.block_on(ops::run_windows(
+        cut,
+        requested,
+        &ops::Pace::cli(),
+        |c| {
+            let (base, secret, ca, members) = (&base, &secret, ca.as_deref(), &members);
+            async move { ops::compact_window(base, secret, ca, &c, members).await }
+        },
+        |line| println!("{line}"),
+        |line| eprintln!("{line}"),
+    ));
+    match made {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(e) => fail(e),
+    }
+}
+
+/// Without the raft feature there is no cluster to talk to.
+#[cfg(not(feature = "raft"))]
+fn compact_member(_path: Option<&Path>, _before: &str) -> ExitCode {
+    fail("compacting a cluster member needs a build with the raft feature")
+}
+
+#[cfg(feature = "raft")]
+/// The raft URLs a leader hint may name without a status read: the configured members and this member.
+fn allowed_members(cl: &config::ClusterConfig, own: &str) -> Vec<String> {
+    cl.members
+        .values()
+        .map(|m| m.raft_url.clone())
+        .chain(std::iter::once(own.to_string()))
+        .collect()
+}
+
+/// This member's own Raft URL: its raft_url from the config (the name its certificate carries),
+/// else this host's raft_listen, else the HTTP listener (which then serves /raft/*).
+#[cfg(feature = "raft")]
+fn own_raft_url(cfg: &config::Config, cl: &config::ClusterConfig) -> String {
+    cl.id
         .and_then(|id| cl.members.get(&id.to_string()))
         .map(|m| m.raft_url.clone())
         .unwrap_or_else(|| {
@@ -471,7 +528,26 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
                     .replace("0.0.0.0", "127.0.0.1")
                     .replace("[::]", "[::1]")
             )
-        });
+        })
+}
+
+#[cfg(feature = "raft")]
+fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
+    // load(), as `serve` does: it reads secret_file and takes the id from the host name.
+    let cfg = match config::Config::load(path) {
+        Ok(cfg) => cfg,
+        Err(e) => return fail(e),
+    };
+    let Some(cl) = &cfg.cluster else {
+        return fail("this config has no [cluster] section");
+    };
+    // certs mode: the member certificate is the only credential, so the secret is not sent.
+    let secret = match cl.auth {
+        config::ClusterAuth::Certs => String::new(),
+        _ => cl.secret.clone().unwrap_or_default(),
+    };
+    let own = own_raft_url(&cfg, cl);
+    let members = allowed_members(cl, &own);
     let ca = match &cl.raft_ca_file {
         Some(f) => match std::fs::read(f) {
             Ok(b) => Some(b),
@@ -537,6 +613,7 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
                 reqwest::Method::GET,
                 "/raft/status",
                 None,
+                &members,
             )) {
                 Ok(st) => st,
                 Err(e) => return fail(e),
@@ -572,6 +649,7 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
         call.1,
         &call.2,
         call.3,
+        &members,
     )) {
         Ok(st) => {
             println!(

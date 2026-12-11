@@ -9,6 +9,14 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - `[ldap] paging_key_file`: a random key (at least 32 bytes) that signs LDAP paged-results cookies. Required in cluster mode, the same file on every member. On a single server, unset means a random key per process, so paged searches end at restart. On Unix the file must be owner-only (mode 0400 or 0600: no group or other access), and is at most 4 KiB; startup reads it once and refuses a key under 32 bytes. The key is not derived from the cluster secret: cookies are readable by every LDAP reader, so a key derived from a shared secret would be checkable offline. The key is never printed.
 - `/metrics` exports `talaan_ldap_paged_history_pages_total`: paged LDAP search pages read from history instead of the live index (a page after a write, or from a member that lags).
+- Cluster compaction, admin only and one-way (take a backup first). `talaan compact --before <seq|time> --yes` on a
+  cluster member sends one window at a time to the leader, retries a refusal or a timeout with backoff and the same
+  cut, and prints progress until done. A time is resolved once, on the leader. A standalone server keeps the local
+  path. `POST /raft/compact` (`{"before": <seq or time>}`) runs one window; it takes the cluster secret as the only
+  credential, as the membership routes do, and the certificate listener (`cluster.auth = "certs"` or `"both"`)
+  refuses it. A follower answers 409 with the leader; a transient refusal (for example a pending membership change) is
+  503, retry with the same cut; the version gate or a member without a compactor is 422: the CLI retries it for up to 30 s
+  (it clears after the first release poll of a start or join), then fails; a bad time is 400. A client follows a leader hint only to a configured member's `raft_url`.
 - Certificate mode for Raft (`cluster.auth = "both"` or `"certs"`, talaan-raft 0.7.0): the Raft listener
   accepts TLS only and requires a member certificate chained to a pinned intermediate
   (`cluster.member_intermediates`, `cluster.cluster_id`). Raft is refused on plain HTTP in this mode, and

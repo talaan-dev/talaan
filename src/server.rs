@@ -174,9 +174,30 @@ fn raft_ready(raft: &talaan_raft::TalaanRaft) -> Result<(), &'static str> {
     }
 }
 
+/// The directory's store as the Raft state machine's compactor (`Cluster::with_compactor`). A newtype
+/// because both the trait and the store are foreign to this crate.
+#[cfg(feature = "raft")]
+struct StoreCompactor(Arc<RedbStore>);
+
+#[cfg(feature = "raft")]
+impl talaan_raft::Compactor for StoreCompactor {
+    fn compact(&self, before: u64) -> std::io::Result<u64> {
+        self.0
+            .compact(before)
+            .map_err(|e| std::io::Error::other(e.0))
+    }
+
+    fn compacted_scanned(&self) -> std::io::Result<u64> {
+        self.0
+            .compacted_scanned()
+            .map_err(|e| std::io::Error::other(e.0))
+    }
+}
+
 /// Like [`start`], with `talaan serve` options.
 pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, String> {
-    let store: Arc<dyn EntryStore> = Arc::new(open_store(cfg)?);
+    let redb = Arc::new(open_store(cfg)?);
+    let store: Arc<dyn EntryStore> = redb.clone();
     #[cfg(feature = "raft")]
     let cluster = match &cfg.cluster {
         Some(c) => {
@@ -193,6 +214,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 .with_release(env!("CARGO_PKG_VERSION"), RAFT_MIN_RELEASE);
             // 0.7.0 admits no certificate before a membership unless its ids are given: the founder probe needs these.
             cl = cl.admit_before_membership(c.members.keys().filter_map(|k| k.parse::<u64>().ok()));
+            cl = cl.with_compactor(Arc::new(StoreCompactor(redb.clone())));
             if let Some(n) = c.snapshot_every {
                 cl = cl.with_snapshot_every(n);
             }
@@ -917,7 +939,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
 fn raft_routes(
     cfg: &Config,
     r: &talaan_raft::TalaanRaft,
-    cl: &talaan_raft::Cluster,
+    cl: &Arc<talaan_raft::Cluster>,
     secret: &str,
     dir: Arc<talaan_core::Directory>,
     c: &crate::config::ClusterConfig,
@@ -939,13 +961,280 @@ fn raft_routes(
         talaan_raft::forward::FORWARD_BODY_LIMIT,
         cl.access(),
         auth,
-    ));
+    ))
+    .merge(compact_router(cl.clone(), secret.to_string()));
     let fields = raft_certs::StatusFields {
         mode: c.auth.as_str(),
         accepted_member_spki: c.member_intermediates.clone(),
         cert_issuer_spki: raft_cert(cfg, c).and_then(|(cert, _)| raft_certs::cert_issuer_pin(cert)),
     };
     Ok(raft_certs::status_layer(routes, fields))
+}
+
+/// `POST /raft/compact`: one compaction window (`Cluster::compact`), admin only. The cluster secret is
+/// the only credential, as for the membership routes; the certificate listener refuses it in
+/// `membership_guard`. Body: `{"before": <sequence number or RFC 3339 time>}`.
+#[cfg(feature = "raft")]
+fn compact_router(cl: Arc<talaan_raft::Cluster>, secret: String) -> axum::Router {
+    axum::Router::new()
+        .route("/raft/compact", axum::routing::post(compact_route))
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::new(secret),
+            require_secret,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(1024))
+        .with_state(cl)
+}
+
+/// Refuses a request without the cluster secret as its bearer, before the body is read (constant time).
+#[cfg(feature = "raft")]
+async fn require_secret(
+    axum::extract::State(secret): axum::extract::State<Arc<String>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let given = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let ok = given.is_some_and(|g| {
+        let (g, s) = (g.as_bytes(), secret.as_bytes());
+        g.len() == s.len() && g.iter().zip(s).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    });
+    if ok {
+        next.run(req).await
+    } else {
+        axum::http::StatusCode::UNAUTHORIZED.into_response()
+    }
+}
+
+#[cfg(feature = "raft")]
+#[derive(serde::Deserialize)]
+struct CompactBody {
+    before: Before,
+}
+
+/// `before` as a sequence number, or a time string in the formats `talaan compact` takes.
+#[cfg(feature = "raft")]
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Before {
+    Seq(u64),
+    Text(String),
+}
+
+/// The cut a request names: a sequence number, or a time (resolved on the leader).
+#[cfg(feature = "raft")]
+enum Target {
+    Seq(u64),
+    Time(u64),
+}
+
+/// The cut as a sequence number, clamped to head + 1 once, after the leadership check and a
+/// linearizable read, so the cut a reply names is the one every later window runs toward. A time is
+/// `seq_at_time + 1`, the same as `talaan compact` on a single server. `Err` is the response to send.
+#[cfg(feature = "raft")]
+// The error is the response we send anyway.
+#[allow(clippy::result_large_err)]
+async fn resolve_before(
+    cl: &talaan_raft::Cluster,
+    before: Before,
+) -> Result<u64, axum::response::Response> {
+    use axum::response::IntoResponse;
+    let bad = |m: &str| (axum::http::StatusCode::BAD_REQUEST, m.to_string()).into_response();
+    let target = match before {
+        Before::Seq(s) => Target::Seq(s),
+        Before::Text(t) => match talaan_core::AsOf::parse(t.trim()) {
+            Some(talaan_core::AsOf::Seq(s)) => Target::Seq(s),
+            Some(talaan_core::AsOf::TimeMs(ms)) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                if ms > now {
+                    return Err(bad("before must be a time in the past"));
+                }
+                Target::Time(ms)
+            }
+            None => return Err(bad("before must be a sequence number or RFC 3339 time")),
+        },
+    };
+    let not_leader = || {
+        (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(talaan_raft::MemberError::NotLeader(cl.leader())),
+        )
+            .into_response()
+    };
+    let Some(raft) = cl.raft() else {
+        return Err(bad("cluster not started"));
+    };
+    if talaan_raft::status(raft).leader != Some(cl.id()) {
+        return Err(not_leader());
+    }
+    if raft
+        .ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex)
+        .await
+        .is_err()
+    {
+        return Err(not_leader());
+    }
+    let Some(dir) = cl.directory() else {
+        return Err(bad("cluster not started"));
+    };
+    let store_error = |detail: &str| {
+        tracing::warn!(error = %detail, "compaction: the store failed");
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(talaan_raft::MemberError::Refused(
+                "the store is unavailable: see the server log".into(),
+            )),
+        )
+            .into_response()
+    };
+    let head = dir.store().head().map_err(|e| store_error(&e.0))?;
+    let cut = match target {
+        Target::Seq(s) => s,
+        Target::Time(ms) => dir.store().seq_at_time(ms).map_err(|e| store_error(&e.0))? + 1,
+    };
+    Ok(cut.min(head + 1))
+}
+
+/// `{"scanned", "done", "before"}`: one window, and the cut it was run toward as a sequence number.
+/// The CLI sends that sequence on later calls, so the cut does not drift.
+#[cfg(feature = "raft")]
+#[derive(serde::Serialize)]
+struct CompactReply {
+    #[serde(flatten)]
+    step: talaan_raft::CompactStep,
+    before: u64,
+}
+
+/// Whether a refusal from `Cluster::compact` needs an operator (the version gate, a member without a
+/// compactor). Matches talaan-raft 0.7.0's texts; the library is pinned.
+#[cfg(feature = "raft")]
+fn refusal_is_permanent(msg: &str) -> bool {
+    msg.starts_with("the version gate does not pass")
+        || msg.starts_with("this member has no compactor")
+}
+
+/// A refusal as a response. Permanent: 422, not retried. Transient (a membership change in flight, no
+/// majority in time, no linearizable read): 503, retry with the same cut. Anything else is a store or
+/// I/O failure: 503 with a fixed message, the detail only in the server log.
+#[cfg(feature = "raft")]
+fn refusal_response(msg: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    // The library's text for each transient kind, and the fixed body sent in its place.
+    const TRANSIENT: [(&str, &str); 3] = [
+        (
+            "a membership change is not committed",
+            "a membership change is in progress: retry the same cut",
+        ),
+        (
+            "no majority confirmed",
+            "no majority confirmed the window in time: retry the same cut",
+        ),
+        (
+            "no linearizable read",
+            "the member could not confirm its leadership: retry the same cut",
+        ),
+    ];
+    if refusal_is_permanent(&msg) {
+        return (
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(talaan_raft::MemberError::Refused(msg)),
+        )
+            .into_response();
+    }
+    if let Some((_, fixed)) = TRANSIENT.iter().find(|(k, _)| msg.starts_with(k)) {
+        tracing::info!(detail = %msg, "compaction window deferred");
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(talaan_raft::MemberError::Refused((*fixed).into())),
+        )
+            .into_response();
+    }
+    tracing::warn!(detail = %msg, "compaction refused");
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(talaan_raft::MemberError::Refused(
+            "compaction is unavailable: see the server log".into(),
+        )),
+    )
+        .into_response()
+}
+
+/// One window of `POST /raft/compact`. Not the leader: 409 with the leader, as the membership routes.
+/// A refusal is 422 (permanent) or 503 (transient, retry with the same cut); a bad time is 400.
+#[cfg(feature = "raft")]
+async fn compact_route(
+    axum::extract::State(cl): axum::extract::State<Arc<talaan_raft::Cluster>>,
+    axum::Json(b): axum::Json<CompactBody>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let cut = match resolve_before(&cl, b.before).await {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    match cl.compact(cut).await {
+        Ok(step) => axum::Json(CompactReply { step, before: cut }).into_response(),
+        Err(e @ talaan_raft::MemberError::NotLeader(_)) => {
+            (axum::http::StatusCode::CONFLICT, axum::Json(e)).into_response()
+        }
+        Err(talaan_raft::MemberError::Refused(msg)) => refusal_response(msg),
+    }
+}
+
+#[cfg(all(test, feature = "raft"))]
+mod compact_refusal_tests {
+    use super::{refusal_is_permanent, refusal_response};
+
+    async fn body_of(r: axum::response::Response) -> (axum::http::StatusCode, String) {
+        let s = r.status();
+        let b = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        (s, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    #[tokio::test]
+    async fn permanent_refusals_are_422_and_transient_ones_503() {
+        let gate = "the version gate does not pass: a member's release is unknown";
+        assert!(refusal_is_permanent(gate));
+        let (s, _) = body_of(refusal_response(gate.into())).await;
+        assert_eq!(s, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        let (s, _) = body_of(refusal_response(
+            "a membership change is not committed yet; the window waits".into(),
+        ))
+        .await;
+        assert_eq!(s, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn transient_bodies_are_fixed_text() {
+        let (s, body) = body_of(refusal_response(
+            "no majority confirmed the compaction window in time; retry with the same cut; node 7 at 10.1.2.3".into(),
+        ))
+        .await;
+        assert_eq!(s, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("retry the same cut"), "{body}");
+        assert!(
+            !body.contains("10.1.2.3") && !body.contains("node 7"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn store_detail_stays_in_the_log_not_the_body() {
+        let (s, body) = body_of(refusal_response(
+            "io error: disk on fire /var/lib/talaan".into(),
+        ))
+        .await;
+        assert_eq!(s, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !body.contains("disk on fire") && !body.contains("/var/lib"),
+            "{body}"
+        );
+    }
 }
 
 /// The library's admission for the Raft routes: the secret, a member certificate, or either.
