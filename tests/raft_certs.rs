@@ -1272,3 +1272,38 @@ async fn readyz_waits_for_a_leader_then_for_replication() {
     }
     panic!("the members never both became ready: {last}");
 }
+
+/// Every member of a two-member cluster runs a compactor (`Cluster::with_compactor`), and its
+/// `GET /raft/compaction` says so on the Raft listener.
+#[tokio::test]
+async fn every_member_runs_a_compactor() {
+    let _serial = SERIAL.lock().await;
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    let two = server::start_with(
+        &config_as(d2.path(), 2, &members, "secret"),
+        &server::StartOptions::default(),
+    )
+    .await
+    .expect("member 2");
+    let one = server::start_with(
+        &config_as(d1.path(), 1, &members, "secret"),
+        &server::StartOptions::default(),
+    )
+    .await
+    .expect("member 1");
+    for (run, port) in [(&one, members[0].1), (&two, members[1].1)] {
+        let cl = run.cluster.as_ref().expect("clustered");
+        assert!(cl.access().compacts(), "member {port} has no compactor");
+        let addr = run.raft_addr.expect("raft listener");
+        let on: bool = secret_client(addr)
+            .get(url(port, "/raft/compaction"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(on, "GET /raft/compaction on member {port} is false");
+    }
+}

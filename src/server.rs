@@ -174,9 +174,30 @@ fn raft_ready(raft: &talaan_raft::TalaanRaft) -> Result<(), &'static str> {
     }
 }
 
+/// The directory's store as the Raft state machine's compactor (`Cluster::with_compactor`). A newtype
+/// because both the trait and the store are foreign to this crate.
+#[cfg(feature = "raft")]
+struct StoreCompactor(Arc<RedbStore>);
+
+#[cfg(feature = "raft")]
+impl talaan_raft::Compactor for StoreCompactor {
+    fn compact(&self, before: u64) -> std::io::Result<u64> {
+        self.0
+            .compact(before)
+            .map_err(|e| std::io::Error::other(e.0))
+    }
+
+    fn compacted_scanned(&self) -> std::io::Result<u64> {
+        self.0
+            .compacted_scanned()
+            .map_err(|e| std::io::Error::other(e.0))
+    }
+}
+
 /// Like [`start`], with `talaan serve` options.
 pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, String> {
-    let store: Arc<dyn EntryStore> = Arc::new(open_store(cfg)?);
+    let redb = Arc::new(open_store(cfg)?);
+    let store: Arc<dyn EntryStore> = redb.clone();
     #[cfg(feature = "raft")]
     let cluster = match &cfg.cluster {
         Some(c) => {
@@ -193,6 +214,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 .with_release(env!("CARGO_PKG_VERSION"), RAFT_MIN_RELEASE);
             // 0.7.0 admits no certificate before a membership unless its ids are given: the founder probe needs these.
             cl = cl.admit_before_membership(c.members.keys().filter_map(|k| k.parse::<u64>().ok()));
+            cl = cl.with_compactor(Arc::new(StoreCompactor(redb.clone())));
             if let Some(n) = c.snapshot_every {
                 cl = cl.with_snapshot_every(n);
             }
