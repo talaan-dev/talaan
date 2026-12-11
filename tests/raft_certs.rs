@@ -1446,7 +1446,7 @@ async fn compaction_cuts_every_member_and_refuses_history_below_it() {
     // By time: the leader resolves it to the seq at that time plus one, once. The version gate waits for
     // the first release poll (10 s) to see the peer's compactor, so retry while it is refused.
     let t_text = humantime::format_rfc3339_millis(t_mid).to_string();
-    let (mut s, mut text) = (reqwest::StatusCode::SERVICE_UNAVAILABLE, String::new());
+    let (mut s, mut text) = (reqwest::StatusCode::UNPROCESSABLE_ENTITY, String::new());
     for _ in 0..60 {
         (s, text) = compact_post(
             lead.addr,
@@ -1454,7 +1454,7 @@ async fn compaction_cuts_every_member_and_refuses_history_below_it() {
             serde_json::json!({ "before": t_text }),
         )
         .await;
-        if s != reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        if s != reqwest::StatusCode::UNPROCESSABLE_ENTITY {
             break;
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -1529,10 +1529,19 @@ async fn compact_window_follows_the_leader() {
     let base = format!("https://localhost:{follow_port}");
     // Retried while the version gate waits for the first release poll, as the CLI does.
     let mut attempt = 0;
+    let configured = [members[0].1, members[1].1].map(|p| format!("https://localhost:{p}"));
     let reply = loop {
-        match talaan::ops::compact_window(&base, SECRET, Some(&ca), &serde_json::json!(1)).await {
+        match talaan::ops::compact_window(
+            &base,
+            SECRET,
+            Some(&ca),
+            &serde_json::json!(1),
+            &configured,
+        )
+        .await
+        {
             Ok(r) => break r,
-            Err((true, _)) if attempt < 60 => {
+            Err((retry, e)) if attempt < 60 && (retry || e.contains("version gate")) => {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
@@ -1541,11 +1550,219 @@ async fn compact_window_follows_the_leader() {
     };
     assert!(reply.done, "a cut of seq 1 is one window");
     assert_eq!(reply.before, 1);
-    let (retry, e) =
-        talaan::ops::compact_window(&base, "wrong-secret", Some(&ca), &serde_json::json!(1))
-            .await
-            .expect_err("a wrong secret is refused");
+    let (retry, e) = talaan::ops::compact_window(
+        &base,
+        "wrong-secret",
+        Some(&ca),
+        &serde_json::json!(1),
+        &configured,
+    )
+    .await
+    .expect_err("a wrong secret is refused");
     assert!(!retry, "a refused secret is not retried: {e}");
     m1.stop();
     m2.stop();
+}
+
+/// Writes `n` organizational units from `from`: one event each, and no password to hash.
+async fn write_ous(dir: Arc<talaan_core::Directory>, from: usize, n: usize) {
+    tokio::task::spawn_blocking(move || {
+        let admin = talaan_core::Principal::Admin("cn=test".into());
+        for i in from..from + n {
+            let dn = format!("ou=bulk{i},dc=example,dc=org");
+            // The leader may still be catching up after its election: retry a refused write.
+            let mut last = String::new();
+            let ok = (0..200).any(|_| {
+                let e = talaan_core::Entry::new(&dn)
+                    .with("objectClass", &["organizationalUnit"])
+                    .with("ou", &[&format!("bulk{i}")]);
+                match dir.add(&admin, e) {
+                    Ok(_) => true,
+                    Err(err) => {
+                        last = format!("{err:?}");
+                        std::thread::sleep(Duration::from_millis(100));
+                        false
+                    }
+                }
+            });
+            assert!(ok, "write {i}: {last}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// The CLI's window loop against the leader, from a cut above head (F1): the reply names head + 1 at
+/// the first call, the run takes at least two windows (more than 1000 events), and events written
+/// between windows survive the cut.
+#[tokio::test]
+async fn multi_window_run_clamps_once_and_keeps_later_writes() {
+    let _serial = SERIAL.lock().await;
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    let mut m2 = boot(config_as(d2.path(), 2, &members, "secret"));
+    let mut m1 = boot(config_as(d1.path(), 1, &members, "secret"));
+    let leader = leader_of([&m1, &m2]).await;
+    let lead = if leader == 0 { &m1 } else { &m2 };
+    let dir = lead.directory();
+    write_ous(dir.clone(), 0, 1100).await;
+    let head1 = dir.store().head().unwrap();
+    let ca = std::fs::read(fixture("ca.pem")).unwrap();
+    let configured = [members[0].1, members[1].1].map(|p| format!("https://localhost:{p}"));
+    let base = format!("https://localhost:{}", lead.addr.port());
+
+    let mut cut = serde_json::json!(head1 + 1_000_000);
+    let (mut windows, mut first) = (0u32, None);
+    let mut survivors = Vec::new();
+    let final_cut = loop {
+        let r = match talaan::ops::compact_window(&base, SECRET, Some(&ca), &cut, &configured).await
+        {
+            Ok(r) => r,
+            Err((retry, e)) if retry || e.contains("version gate") => {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            Err((_, e)) => panic!("{e}"),
+        };
+        first.get_or_insert(r.before);
+        cut = serde_json::json!(r.before);
+        windows += 1;
+        assert!(windows < 20, "the run did not finish");
+        if windows == 1 {
+            // Written after the first window, above the cut: they must survive it.
+            write_ous(dir.clone(), 9000, 5).await;
+            let h = dir.store().head().unwrap();
+            survivors = (h - 4..=h).collect();
+        }
+        if r.done {
+            break r.before;
+        }
+    };
+    assert_eq!(
+        first,
+        Some(head1 + 1),
+        "the first reply names head + 1, not the requested cut"
+    );
+    assert_eq!(final_cut, head1 + 1);
+    assert!(
+        windows >= 2,
+        "{windows} window(s) for more than 1000 events"
+    );
+    let store = dir.store();
+    for seq in survivors {
+        let at = store
+            .entries_at(seq)
+            .expect("a later write reads, not refused");
+        assert!(!at.is_empty(), "seq {seq} survives the cut");
+    }
+    m1.stop();
+    m2.stop();
+}
+
+/// The certificate listener refuses the route in `both` mode too (a member certificate, then no
+/// route runs).
+#[tokio::test]
+async fn compaction_route_refused_on_the_certificate_listener_in_both_mode() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let members = [(1, free_port()), (2, free_port())];
+    let port2 = members[1].1;
+    let node = server::start_with(
+        &config_as(dir.path(), 2, &members, "both"),
+        &server::StartOptions::default(),
+    )
+    .await
+    .expect("member 2");
+    let addr = node.raft_addr.expect("raft listener");
+    let r = client(addr, "m1-chain.pem", "m1.key")
+        .post(url(port2, "/raft/compact"))
+        .bearer_auth(SECRET)
+        .json(&serde_json::json!({ "before": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+/// A wrong bearer with an oversized body is refused 401 before the body is read (not 413).
+#[tokio::test]
+async fn wrong_bearer_with_an_oversized_body_is_401() {
+    let _serial = SERIAL.lock().await;
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    let mut m2 = boot(config_as(d2.path(), 2, &members, "secret"));
+    let mut m1 = boot(config_as(d1.path(), 1, &members, "secret"));
+    let leader = leader_of([&m1, &m2]).await;
+    let lead = if leader == 0 { &m1 } else { &m2 };
+    let big = serde_json::json!({ "before": "x".repeat(100_000) });
+    let (s, _) = compact_post(lead.addr, Some("wrong-secret"), big).await;
+    assert_eq!(s, reqwest::StatusCode::UNAUTHORIZED);
+    m1.stop();
+    m2.stop();
+}
+
+/// An unlisted leader hint is refused and never contacted: a follower that names an address outside
+/// `[cluster.members]` (here a bound listener that counts connections) gets no request.
+#[tokio::test]
+async fn an_unlisted_leader_hint_is_refused_and_never_contacted() {
+    let _serial = SERIAL.lock().await;
+    let decoy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    decoy.set_nonblocking(true).unwrap();
+    let decoy_port = decoy.local_addr().unwrap().port();
+    let fake = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fake_port = fake.local_addr().unwrap().port();
+    let hint = format!(
+        r#"{{"NotLeader":{{"raft_url":"https://localhost:{decoy_port}","ldap_url":"ldap://x","api_url":"http://x","spki":null}}}}"#
+    );
+    // A plain-HTTP follower that answers every request with 409 and the hint.
+    std::thread::spawn(move || {
+        for stream in fake.incoming().flatten() {
+            let mut s = stream;
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = std::io::Read::read(&mut s, &mut tmp).unwrap_or(0);
+                buf.extend_from_slice(&tmp[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length: ")
+                                .or_else(|| l.strip_prefix("Content-Length: "))
+                        })
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 409 Conflict\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{hint}",
+                hint.len()
+            );
+            let _ = std::io::Write::write_all(&mut s, resp.as_bytes());
+        }
+    });
+    let base = format!("http://127.0.0.1:{fake_port}");
+    let configured = vec![format!("http://127.0.0.1:{fake_port}")];
+    let err = talaan::ops::compact_window(&base, SECRET, None, &serde_json::json!(1), &configured)
+        .await
+        .expect_err("an unlisted hint is refused");
+    assert!(!err.0, "not retried");
+    assert!(
+        err.1.contains("not a configured cluster member")
+            && err.1.contains(&decoy_port.to_string()),
+        "{}",
+        err.1
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        matches!(decoy.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "the unlisted hint was contacted"
+    );
 }

@@ -12,8 +12,9 @@ All notable changes to this project are documented here. The format follows
   cut, and prints progress until done. A time is resolved once, on the leader. A standalone server keeps the local
   path. `POST /raft/compact` (`{"before": <seq or time>}`) runs one window; it takes the cluster secret as the only
   credential, as the membership routes do, and the certificate listener (`cluster.auth = "certs"` or `"both"`)
-  refuses it. A follower answers 409 with the leader; a refusal (for example a pending membership change) is 503,
-  retry with the same cut; a bad time is 400.
+  refuses it. A follower answers 409 with the leader; a transient refusal (for example a pending membership change) is
+  503, retry with the same cut; a permanent one (the version gate, a member without a compactor) is 422 and is not
+  retried; a bad time is 400. A client follows a leader hint only to a configured member's `raft_url`.
 - Certificate mode for Raft (`cluster.auth = "both"` or `"certs"`, talaan-raft 0.7.0): the Raft listener
   accepts TLS only and requires a member certificate chained to a pinned intermediate
   (`cluster.member_intermediates`, `cluster.cluster_id`). Raft is refused on plain HTTP in this mode, and

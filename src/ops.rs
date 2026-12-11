@@ -489,9 +489,8 @@ pub fn compact(cfg: &Config, before: &str) -> Result<(u64, u64, bool), String> {
         Some(AsOf::TimeMs(t)) => store.seq_at_time(t).map_err(|e| e.0)? + 1,
         None => return Err("--before must be a sequence number or RFC 3339 time".into()),
     };
-    // A boundary above head + 1 would hide events written later from time travel (the store
-    // doesn't clamp it), so cap it at the next sequence number. The time path is already at most
-    // head + 1 (seq_at_time is <= head), so the cap only matters for a sequence number.
+    // The store clamps a cut above head + 1 to head + 1 itself. The cap here makes the reported cut the
+    // one made, so `clamped` can say so. The time path is already at most head + 1 (seq_at_time <= head).
     let limit = store.head().map_err(|e| e.0)? + 1;
     let clamped = cutoff > limit;
     let cutoff = cutoff.min(limit);
@@ -517,6 +516,7 @@ pub async fn compact_window(
     secret: &str,
     ca: Option<&[u8]>,
     before: &serde_json::Value,
+    members: &[String],
 ) -> Result<CompactReply, (bool, String)> {
     use reqwest::StatusCode;
     use talaan_raft::MemberError;
@@ -546,7 +546,7 @@ pub async fn compact_window(
         let text = r.text().await.unwrap_or_default();
         match serde_json::from_str::<MemberError>(&text) {
             Ok(MemberError::NotLeader(Some(m))) if first && status == StatusCode::CONFLICT => {
-                base = leader_base(&base, &m.raft_url).map_err(|e| (false, e))?;
+                base = leader_base(&base, &m.raft_url, members).map_err(|e| (false, e))?;
             }
             Ok(MemberError::NotLeader(_)) => {
                 return Err((
@@ -728,7 +728,9 @@ mod login_tests {
 /// The base URL of a leader named by a NotLeader redirect. The cluster secret goes to it next, so a
 /// redirect from an https member to a plain-HTTP one is refused (a cluster configured on http:// keeps working).
 #[cfg(feature = "raft")]
-fn leader_base(from: &str, raft_url: &str) -> Result<String, String> {
+/// The leader URL a follower named, followed only when it is one of the configured members' raft URLs
+/// (`members`, as configured). A hint to any other address is refused before anything is sent to it.
+fn leader_base(from: &str, raft_url: &str, members: &[String]) -> Result<String, String> {
     let url = reqwest::Url::parse(raft_url)
         .map_err(|e| format!("the leader redirect {raft_url:?} is not a URL: {e}"))?;
     // Url::parse lowercases the scheme, so `HTTPS://` counts as https.
@@ -743,7 +745,16 @@ fn leader_base(from: &str, raft_url: &str) -> Result<String, String> {
             "refusing to follow the leader redirect to {raft_url}: it drops https, and the cluster secret would be sent to it"
         ));
     }
-    Ok(url.as_str().trim_end_matches('/').to_string())
+    let normalized = url.as_str().trim_end_matches('/').to_string();
+    let listed = members.iter().any(|m| {
+        reqwest::Url::parse(m).is_ok_and(|u| u.as_str().trim_end_matches('/') == normalized)
+    });
+    if !listed {
+        return Err(format!(
+            "refusing to follow the leader hint {raft_url}: it is not a configured cluster member's raft_url"
+        ));
+    }
+    Ok(normalized)
 }
 
 /// Call a member's `/raft/*` route with the cluster secret (none when `secret` is empty). A membership
@@ -756,6 +767,7 @@ pub async fn cluster_call(
     method: reqwest::Method,
     path: &str,
     body: Option<serde_json::Value>,
+    members: &[String],
 ) -> Result<talaan_raft::Status, String> {
     use talaan_raft::MemberError;
     // Adding a member waits while it copies the directory.
@@ -782,7 +794,7 @@ pub async fn cluster_call(
             Ok(MemberError::NotLeader(Some(m)))
                 if first && status == reqwest::StatusCode::CONFLICT =>
             {
-                base = leader_base(&base, &m.raft_url)?;
+                base = leader_base(&base, &m.raft_url, members)?;
             }
             Ok(e) => return Err(format!("{status}: {e}")),
             Err(_) if status == reqwest::StatusCode::UNAUTHORIZED => {
@@ -798,24 +810,46 @@ pub async fn cluster_call(
 mod leader_redirect_tests {
     use super::leader_base;
 
+    fn listed() -> Vec<String> {
+        ["https://m2.example:7946", "http://t2:8080", "ftp://t2:8080"]
+            .map(String::from)
+            .to_vec()
+    }
+
     #[test]
     fn a_leader_redirect_never_drops_https() {
         let from = "https://m1.example:7946";
+        let l = listed();
         assert_eq!(
-            leader_base(from, "https://m2.example:7946/").unwrap(),
+            leader_base(from, "https://m2.example:7946/", &l).unwrap(),
             "https://m2.example:7946"
         );
-        let plain = leader_base(from, "http://m2.example:7946").unwrap_err();
+        let plain = leader_base(from, "http://m2.example:7946", &l).unwrap_err();
         assert!(plain.contains("drops https"), "{plain}");
         // A cluster configured on http:// keeps following its leader.
         assert_eq!(
-            leader_base("http://t1:8080", "http://t2:8080").unwrap(),
+            leader_base("http://t1:8080", "http://t2:8080", &l).unwrap(),
             "http://t2:8080"
         );
-        let upper = leader_base("HTTPS://m1.example:7946", "http://m2.example:7946").unwrap_err();
+        let upper =
+            leader_base("HTTPS://m1.example:7946", "http://m2.example:7946", &l).unwrap_err();
         assert!(upper.contains("drops https"), "{upper}");
-        assert!(leader_base(from, "not a url").is_err());
-        assert!(leader_base("http://t1:8080", "ftp://t2:8080").is_err());
+        assert!(leader_base(from, "not a url", &l).is_err());
+        assert!(leader_base("http://t1:8080", "ftp://t2:8080", &l).is_err());
+    }
+
+    #[test]
+    fn a_hint_to_an_unlisted_address_is_refused() {
+        let e = leader_base(
+            "https://m1.example:7946",
+            "https://evil.example:7946",
+            &listed(),
+        )
+        .unwrap_err();
+        assert!(
+            e.contains("not a configured cluster member") && e.contains("evil.example"),
+            "{e}"
+        );
     }
 }
 

@@ -957,7 +957,7 @@ fn raft_routes(
 
 /// `POST /raft/compact`: one compaction window (`Cluster::compact`), admin only. The cluster secret is
 /// the only credential, as for the membership routes; the certificate listener refuses it in
-/// `membership_guard`. Body: `{"before": <seq>}`.
+/// `membership_guard`. Body: `{"before": <sequence number or RFC 3339 time>}`.
 #[cfg(feature = "raft")]
 fn compact_router(cl: Arc<talaan_raft::Cluster>, secret: String) -> axum::Router {
     axum::Router::new()
@@ -1009,9 +1009,16 @@ enum Before {
     Text(String),
 }
 
-/// The cut as a sequence number. A time is resolved on the leader, after its leadership check and a
-/// linearizable read, the same `seq_at_time + 1` as `talaan compact` on a single server. `Err` is the
-/// response to send instead.
+/// The cut a request names: a sequence number, or a time (resolved on the leader).
+#[cfg(feature = "raft")]
+enum Target {
+    Seq(u64),
+    Time(u64),
+}
+
+/// The cut as a sequence number, clamped to head + 1 once, after the leadership check and a
+/// linearizable read, so the cut a reply names is the one every later window runs toward. A time is
+/// `seq_at_time + 1`, the same as `talaan compact` on a single server. `Err` is the response to send.
 #[cfg(feature = "raft")]
 // The error is the response we send anyway.
 #[allow(clippy::result_large_err)]
@@ -1020,22 +1027,23 @@ async fn resolve_before(
     before: Before,
 ) -> Result<u64, axum::response::Response> {
     use axum::response::IntoResponse;
-    let text = match before {
-        Before::Seq(s) => return Ok(s),
-        Before::Text(t) => t,
-    };
     let bad = |m: &str| (axum::http::StatusCode::BAD_REQUEST, m.to_string()).into_response();
-    let at = match talaan_core::AsOf::parse(&text) {
-        Some(talaan_core::AsOf::Seq(s)) => return Ok(s),
-        Some(talaan_core::AsOf::TimeMs(t)) => t,
-        None => return Err(bad("before must be a sequence number or RFC 3339 time")),
+    let target = match before {
+        Before::Seq(s) => Target::Seq(s),
+        Before::Text(t) => match talaan_core::AsOf::parse(t.trim()) {
+            Some(talaan_core::AsOf::Seq(s)) => Target::Seq(s),
+            Some(talaan_core::AsOf::TimeMs(ms)) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64);
+                if ms > now {
+                    return Err(bad("before must be a time in the past"));
+                }
+                Target::Time(ms)
+            }
+            None => return Err(bad("before must be a sequence number or RFC 3339 time")),
+        },
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    if at > now {
-        return Err(bad("before must be a time in the past"));
-    }
     let not_leader = || {
         (
             axum::http::StatusCode::CONFLICT,
@@ -1059,10 +1067,22 @@ async fn resolve_before(
     let Some(dir) = cl.directory() else {
         return Err(bad("cluster not started"));
     };
-    dir.store()
-        .seq_at_time(at)
-        .map(|s| s + 1)
-        .map_err(|e| (axum::http::StatusCode::SERVICE_UNAVAILABLE, e.0).into_response())
+    let store_error = |detail: &str| {
+        tracing::warn!(error = %detail, "compaction: the store failed");
+        (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(talaan_raft::MemberError::Refused(
+                "the store is unavailable: see the server log".into(),
+            )),
+        )
+            .into_response()
+    };
+    let head = dir.store().head().map_err(|e| store_error(&e.0))?;
+    let cut = match target {
+        Target::Seq(s) => s,
+        Target::Time(ms) => dir.store().seq_at_time(ms).map_err(|e| store_error(&e.0))? + 1,
+    };
+    Ok(cut.min(head + 1))
 }
 
 /// `{"scanned", "done", "before"}`: one window, and the cut it was run toward as a sequence number.
@@ -1075,25 +1095,104 @@ struct CompactReply {
     before: u64,
 }
 
+/// Whether a refusal from `Cluster::compact` needs an operator (the version gate, a member without a
+/// compactor). Matches talaan-raft 0.7.0's texts; the library is pinned.
+#[cfg(feature = "raft")]
+fn refusal_is_permanent(msg: &str) -> bool {
+    msg.starts_with("the version gate does not pass")
+        || msg.starts_with("this member has no compactor")
+}
+
+/// A refusal as a response. Permanent: 422, not retried. Transient (a membership change in flight, no
+/// majority in time, no linearizable read): 503, retry with the same cut. Anything else is a store or
+/// I/O failure: 503 with a fixed message, the detail only in the server log.
+#[cfg(feature = "raft")]
+fn refusal_response(msg: String) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    const TRANSIENT: [&str; 3] = [
+        "a membership change is not committed",
+        "no majority confirmed",
+        "no linearizable read",
+    ];
+    if refusal_is_permanent(&msg) {
+        return (
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(talaan_raft::MemberError::Refused(msg)),
+        )
+            .into_response();
+    }
+    if TRANSIENT.iter().any(|k| msg.starts_with(k)) {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(talaan_raft::MemberError::Refused(msg)),
+        )
+            .into_response();
+    }
+    tracing::warn!(detail = %msg, "compaction refused");
+    (
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(talaan_raft::MemberError::Refused(
+            "compaction is unavailable: see the server log".into(),
+        )),
+    )
+        .into_response()
+}
+
 /// One window of `POST /raft/compact`. Not the leader: 409 with the leader, as the membership routes.
-/// A refusal (a pending membership change, the version gate, a window that got no majority in time)
-/// is 503: retry with the same cut. A bad time is 400.
+/// A refusal is 422 (permanent) or 503 (transient, retry with the same cut); a bad time is 400.
 #[cfg(feature = "raft")]
 async fn compact_route(
     axum::extract::State(cl): axum::extract::State<Arc<talaan_raft::Cluster>>,
     axum::Json(b): axum::Json<CompactBody>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let before = match resolve_before(&cl, b.before).await {
+    let cut = match resolve_before(&cl, b.before).await {
         Ok(s) => s,
         Err(r) => return r,
     };
-    match cl.compact(before).await {
-        Ok(step) => axum::Json(CompactReply { step, before }).into_response(),
+    match cl.compact(cut).await {
+        Ok(step) => axum::Json(CompactReply { step, before: cut }).into_response(),
         Err(e @ talaan_raft::MemberError::NotLeader(_)) => {
             (axum::http::StatusCode::CONFLICT, axum::Json(e)).into_response()
         }
-        Err(e) => (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(e)).into_response(),
+        Err(talaan_raft::MemberError::Refused(msg)) => refusal_response(msg),
+    }
+}
+
+#[cfg(all(test, feature = "raft"))]
+mod compact_refusal_tests {
+    use super::{refusal_is_permanent, refusal_response};
+
+    async fn body_of(r: axum::response::Response) -> (axum::http::StatusCode, String) {
+        let s = r.status();
+        let b = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+        (s, String::from_utf8_lossy(&b).into_owned())
+    }
+
+    #[tokio::test]
+    async fn permanent_refusals_are_422_and_transient_ones_503() {
+        let gate = "the version gate does not pass: a member's release is unknown";
+        assert!(refusal_is_permanent(gate));
+        let (s, _) = body_of(refusal_response(gate.into())).await;
+        assert_eq!(s, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        let (s, _) = body_of(refusal_response(
+            "a membership change is not committed yet; the window waits".into(),
+        ))
+        .await;
+        assert_eq!(s, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn store_detail_stays_in_the_log_not_the_body() {
+        let (s, body) = body_of(refusal_response(
+            "io error: disk on fire /var/lib/talaan".into(),
+        ))
+        .await;
+        assert_eq!(s, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            !body.contains("disk on fire") && !body.contains("/var/lib"),
+            "{body}"
+        );
     }
 }
 
