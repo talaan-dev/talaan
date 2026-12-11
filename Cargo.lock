@@ -2594,10 +2594,12 @@ dependencies = [
 
 [[package]]
 name = "talaan-raft"
-version = "0.6.0"
-source = "git+https://github.com/talaan-dev/talaan-raft?rev=fa3d73451c37e672fb7b36281afc1bf2416cd5f6#fa3d73451c37e672fb7b36281afc1bf2416cd5f6"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e368d6ad1dc31d294e70f1fde1d4faaf9ed38539319aeb7dd4c72d819b02ac5e"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "futures-util",
  "openraft",
  "redb",
@@ -2605,6 +2607,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "talaan-core",
  "tokio",
  "tracing",

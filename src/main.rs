@@ -519,6 +519,7 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
                 raft_url: raft_url.clone().unwrap_or_else(|| now.raft_url.clone()),
                 ldap_url: ldap_url.clone().unwrap_or_else(|| now.ldap_url.clone()),
                 api_url: api_url.clone().unwrap_or_else(|| now.api_url.clone()),
+                spki: now.spki.clone(),
             };
             (
                 base(target),
