@@ -923,7 +923,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
 fn raft_routes(
     cfg: &Config,
     r: &talaan_raft::TalaanRaft,
-    cl: &talaan_raft::Cluster,
+    cl: &Arc<talaan_raft::Cluster>,
     secret: &str,
     dir: Arc<talaan_core::Directory>,
     c: &crate::config::ClusterConfig,
@@ -945,13 +945,77 @@ fn raft_routes(
         talaan_raft::forward::FORWARD_BODY_LIMIT,
         cl.access(),
         auth,
-    ));
+    ))
+    .merge(compact_router(cl.clone(), secret.to_string()));
     let fields = raft_certs::StatusFields {
         mode: c.auth.as_str(),
         accepted_member_spki: c.member_intermediates.clone(),
         cert_issuer_spki: raft_cert(cfg, c).and_then(|(cert, _)| raft_certs::cert_issuer_pin(cert)),
     };
     Ok(raft_certs::status_layer(routes, fields))
+}
+
+/// `POST /raft/compact`: one compaction window (`Cluster::compact`), admin only. The cluster secret is
+/// the only credential, as for the membership routes; the certificate listener refuses it in
+/// `membership_guard`. Body: `{"before": <seq>}`.
+#[cfg(feature = "raft")]
+fn compact_router(cl: Arc<talaan_raft::Cluster>, secret: String) -> axum::Router {
+    axum::Router::new()
+        .route("/raft/compact", axum::routing::post(compact_route))
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::new(secret),
+            require_secret,
+        ))
+        .layer(axum::extract::DefaultBodyLimit::max(1024))
+        .with_state(cl)
+}
+
+/// Refuses a request without the cluster secret as its bearer, before the body is read (constant time).
+#[cfg(feature = "raft")]
+async fn require_secret(
+    axum::extract::State(secret): axum::extract::State<Arc<String>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let given = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "));
+    let ok = given.is_some_and(|g| {
+        let (g, s) = (g.as_bytes(), secret.as_bytes());
+        g.len() == s.len() && g.iter().zip(s).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    });
+    if ok {
+        next.run(req).await
+    } else {
+        axum::http::StatusCode::UNAUTHORIZED.into_response()
+    }
+}
+
+#[cfg(feature = "raft")]
+#[derive(serde::Deserialize)]
+struct CompactBody {
+    before: u64,
+}
+
+/// One window of `POST /raft/compact`. Not the leader: 409 with the leader, as the membership routes.
+/// A refusal (a pending membership change, the version gate, a window that got no majority in time)
+/// is 503: retry with the same cut.
+#[cfg(feature = "raft")]
+async fn compact_route(
+    axum::extract::State(cl): axum::extract::State<Arc<talaan_raft::Cluster>>,
+    axum::Json(b): axum::Json<CompactBody>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    match cl.compact(b.before).await {
+        Ok(step) => axum::Json(step).into_response(),
+        Err(e @ talaan_raft::MemberError::NotLeader(_)) => {
+            (axum::http::StatusCode::CONFLICT, axum::Json(e)).into_response()
+        }
+        Err(e) => (axum::http::StatusCode::SERVICE_UNAVAILABLE, axum::Json(e)).into_response(),
+    }
 }
 
 /// The library's admission for the Raft routes: the secret, a member certificate, or either.
