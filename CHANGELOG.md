@@ -29,6 +29,8 @@ All notable changes to this project are documented here. The format follows
   admissions are by id alone (any certificate from the member intermediates that names the id) and count as
   unbound until it is rebound.
 - The package version is 0.8.0 (the version gate needs it to pass for this build).
+- `[cluster.members]` keys must be canonical member ids: a config is refused at load if two keys name the same id
+  (e.g. `7` and `+7`) or a key is not a canonical u64 (e.g. `07`, `+7` alone, `x8`).
 - The CLI's cluster commands send no cluster secret in `certs` mode and refuse a leader redirect from https to plain HTTP.
 - `/readyz` on a clustered member returns 503 until it knows a leader and has applied up to the commit index it last
   learned from the leader (within 16 entries); the leader is ready once it has applied an entry of its own term.

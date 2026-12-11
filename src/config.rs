@@ -1112,9 +1112,23 @@ impl Config {
             }
             let id =
                 c.id.ok_or("cluster.id is required (or a host name ending in -<ordinal>)")?;
+            // Keys must be the canonical id ("7", not "+7" or "07"): the lookups by `id.to_string()` need it.
+            // Two keys can't parse to one id, so the duplicate check names both.
+            let mut member_ids = std::collections::BTreeMap::new();
             for k in c.members.keys() {
-                k.parse::<u64>()
+                let n: u64 = k
+                    .parse()
                     .map_err(|_| format!("cluster.members: `{k}` is not a member id"))?;
+                if let Some(other) = member_ids.insert(n, k) {
+                    return Err(format!(
+                        "cluster.members: keys `{other}` and `{k}` both name member id {n}; keep one"
+                    ));
+                }
+                if n.to_string() != *k {
+                    return Err(format!(
+                        "cluster.members: `{k}` is not a canonical member id; write `{n}`"
+                    ));
+                }
             }
             // Two pods must never take the same id (two members voting as one).
             let mut ids = std::collections::BTreeMap::new();
@@ -1575,6 +1589,64 @@ mod tests {
         let mut c = base(&[]);
         c.cluster.as_mut().unwrap().ordinal_ids_file = Some(f);
         assert!(c.resolve().is_ok(), "an empty file: no mappings");
+    }
+
+    #[test]
+    fn member_keys_are_unique_canonical_ids() {
+        let base = |keys: &[&str]| {
+            let mut c = Config {
+                admin_password: Some("long-enough-pass".into()),
+                api_token: Some("x".repeat(32)),
+                ..Config::default()
+            };
+            let m = |n: &str| ClusterMember {
+                raft_url: format!("http://t-{n}:8080"),
+                ldap_url: format!("ldap://t-{n}:3389"),
+                api_url: format!("http://t-{n}:8080"),
+            };
+            c.cluster = Some(ClusterConfig {
+                id: Some(7),
+                secret: Some("s".repeat(32)),
+                secret_file: None,
+                snapshot_every: None,
+                max_message_mib: None,
+                join: false,
+                ordinal_ids: Default::default(),
+                ordinal_ids_file: None,
+                replacement: false,
+                raft_listen: None,
+                raft_tls_cert: None,
+                raft_tls_key: None,
+                raft_ca_file: None,
+                insecure_raft: false,
+                forward_writes: true,
+                raft_on_http_port: false,
+                legacy_raft_on_http_port: true,
+                members: keys.iter().map(|k| (k.to_string(), m(k))).collect(),
+                auth: ClusterAuth::Secret,
+                cluster_id: None,
+                member_intermediates: Vec::new(),
+            });
+            c
+        };
+        if !cfg!(feature = "raft") {
+            return;
+        }
+        assert!(base(&["7", "8"]).resolve().is_ok(), "valid ids load");
+        for dup in [["7", "+7"], ["07", "7"]] {
+            let e = base(&dup).resolve().unwrap_err();
+            assert!(
+                e.contains(&format!("`{}`", dup[0])) && e.contains(&format!("`{}`", dup[1])),
+                "names both keys: {e}"
+            );
+        }
+        let e = base(&["7", "x8"]).resolve().unwrap_err();
+        assert!(e.contains("`x8` is not a member id"), "{e}");
+        let e = base(&["+8"]).resolve().unwrap_err();
+        assert!(
+            e.contains("`+8` is not a canonical member id; write `8`"),
+            "{e}"
+        );
     }
 
     #[test]
