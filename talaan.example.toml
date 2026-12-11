@@ -13,6 +13,7 @@ listen = "0.0.0.0:3389"
 # ldaps_listen = "0.0.0.0:3636"
 # tls_cert = "/etc/talaan/tls.crt"
 # tls_key = "/etc/talaan/tls.key"
+# paging_key_file = "/etc/talaan/paging.key"       # 32+ bytes, mode 0600; the same file on every cluster member
 
 [http]
 listen = "0.0.0.0:8080"                           # /livez /readyz /metrics /api/v1 /scim/v2

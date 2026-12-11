@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- `[ldap] paging_key_file`: a random key (at least 32 bytes) that signs LDAP paged-results cookies. Required in cluster mode, the same file on every member. On a single server, unset means a random key per process, so paged searches end at restart. On Unix the file must not be readable by other users or writable by its group (0400, 0600, or 0440 as a Kubernetes `fsGroup` mount gives), and is at most 4 KiB; startup reads it once and refuses a key under 32 bytes. The key is not derived from the cluster secret: cookies are readable by every LDAP reader, so a key derived from a shared secret would be checkable offline. The key is never printed.
+- `/metrics` exports `talaan_ldap_paged_history_pages_total`: paged LDAP search pages read from history instead of the live index (a page after a write, or from a member that lags).
 - Cluster compaction, admin only and one-way (take a backup first). `talaan compact --before <seq|time> --yes` on a
   cluster member sends one window at a time to the leader, retries a refusal or a timeout with backoff and the same
   cut, and prints progress until done. A time is resolved once, on the leader. A standalone server keeps the local
@@ -32,6 +34,11 @@ All notable changes to this project are documented here. The format follows
   pin). The count is `Access::unbound_admissions()`; it is in the log only, not in `/metrics`.
 
 ### Changed
+- LDAP paged results pin the search to one directory snapshot (talaan-ldap). Cookies from earlier versions are refused with unwillingToPerform (53), so a client that was paging when the server was upgraded starts the search again. Across a rolling upgrade, a paged search that moves between old and new members also restarts.
+- Cluster deployments need `paging_key_file` (startup fails without it). The Helm chart mounts it from chart version 0.10.0 (talaan-dev/helm-charts#35); a cluster deployed with an older chart must add the file before upgrading.
+- `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: not readable by other users and not writable by its group (0400, 0600 or 0440), at most 4 KiB, at least 32 bytes once trimmed. A session key file readable by other users or writable by its group now stops the start.
+- The search time limit (`[limits] search_time_limit_ms`) also bounds the history replay of an as-of search (talaan-core 0.4.24, talaan-store-redb 0.4.5): past it, the search ends with timeLimitExceeded.
+- `[web] session_secret_file` and `[ldap] paging_key_file` must hold different keys; startup refuses identical keys. Both files are read through one open handle, so the mode and size checks apply to the bytes that are read.
 - The cluster build depends on talaan-raft 0.7.0 from crates.io (no git revision).
 - Founding members start unbound: a `[cluster.members]` or `--seed-from` record has no certificate pin, so its
   admissions are by id alone (any certificate from the member intermediates that names the id) and count as

@@ -204,6 +204,17 @@ A TOML file ([example](deploy/talaan.toml)), with environment variables on top:
 HTTP clients authenticate with `Authorization: Bearer <api token>` or HTTP Basic with a
 directory login (`admin`, a `uid`, or a full DN).
 
+Paged LDAP searches carry a signed cookie. In a cluster, set `[ldap] paging_key_file` to the same key file on
+every member, so a cookie from one member works on any other. Create it once and copy it to each member:
+
+```sh
+openssl rand -base64 48 > /etc/talaan/paging.key
+chmod 600 /etc/talaan/paging.key
+```
+
+On Unix Talaan refuses a file readable by other users or writable by its group (0400, 0600 and a Kubernetes `fsGroup` mount's 0440 are fine), and a key under 32 bytes. Unset, a
+single server uses a random key per process, so paged searches end at restart. The key is never logged.
+
 ## Security and access
 
 Access rules per subtree, subject and attribute; login lockout per account and per address;

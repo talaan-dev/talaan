@@ -2449,7 +2449,9 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "clap",
+ "futures",
  "humantime",
+ "ldap3_proto",
  "mimalloc",
  "openraft",
  "rcgen",
@@ -2477,6 +2479,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "toml",
  "toml_edit",
  "tracing",
@@ -2499,9 +2502,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.4.23"
+version = "0.4.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cec10ef643a88718c42da31f8c23de45b566c8cee5e9a527720a05113be02c61"
+checksum = "6a5cc0e29bd1b10682c37398d59c71d54d78b27526574f58271270e20bc2ea9f"
 dependencies = [
  "argon2",
  "base64 0.23.1",
@@ -2531,13 +2534,16 @@ dependencies = [
 
 [[package]]
 name = "talaan-ldap"
-version = "0.5.0"
+version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b04354e21e9b166e733406ca08e899996d5d947f822346942ca49ffe986c4f7"
+checksum = "dca8954809a6ef4e40a567f15571ba9b1dbb21b34d53fd5b1e5dee8b2712ef33"
 dependencies = [
  "base64 0.23.1",
  "futures",
+ "getrandom 0.4.3",
+ "hmac",
  "ldap3_proto",
+ "sha2 0.11.2",
  "talaan-core",
  "talaan-proxy",
  "tokio",
@@ -2644,9 +2650,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-store-redb"
-version = "0.4.4"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c148079c38c4d03aa1d37bbc10579fbe10462038499ea4e9761313765c3a2ac"
+checksum = "2970bbc12c742c8a248de437c53e12210329cb5de596b607501bf0de1fd5382a"
 dependencies = [
  "redb",
  "serde",

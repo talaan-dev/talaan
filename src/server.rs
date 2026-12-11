@@ -23,6 +23,8 @@ pub struct Running {
     /// `[cluster] raft_listen`, when set.
     pub raft_addr: Option<SocketAddr>,
     pub directory: Arc<Directory>,
+    /// The LDAP paging state: its key, and `fallbacks()` (pages read from history).
+    pub paging: Arc<talaan_ldap::Paging>,
     /// This member's Raft cluster (tests revoke through it), when clustered.
     #[cfg(feature = "raft")]
     pub cluster: Option<Arc<talaan_raft::Cluster>>,
@@ -196,6 +198,12 @@ impl talaan_raft::Compactor for StoreCompactor {
 
 /// Like [`start`], with `talaan serve` options.
 pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, String> {
+    // resolve() checks this too; a caller that skips it must not run a cluster with per-process keys.
+    if cfg.cluster.is_some() && cfg.ldap.paging_key.is_none() {
+        return Err("cluster mode needs [ldap] paging_key_file: a file of at least 32 random \
+                    bytes, the same on every member, or paged LDAP searches cannot work across members"
+            .into());
+    }
     let redb = Arc::new(open_store(cfg)?);
     let store: Arc<dyn EntryStore> = redb.clone();
     #[cfg(feature = "raft")]
@@ -574,6 +582,20 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         dir.bootstrap(&all).map_err(|e| format!("bootstrap: {e}"))?;
     }
 
+    // Cluster mode requires the key file (config.rs), so every member signs with the same key.
+    let paging = Arc::new(match &cfg.ldap.paging_key {
+        Some(key) => talaan_ldap::Paging::with_key(key.bytes()),
+        None => {
+            let p = talaan_ldap::Paging::default();
+            let f = p.fingerprint();
+            tracing::info!(
+                key = %format!("{:02x}{:02x}{:02x}{:02x}", f[0], f[1], f[2], f[3]),
+                "LDAP paged results: random key for this process; cookies end at restart \
+                 (set ldap.paging_key_file to keep them)"
+            );
+            p
+        }
+    });
     let opts = talaan_ldap::Options {
         require_tls_for_bind: sec.require_tls_for_bind,
         max_connections: cfg.limits.max_connections,
@@ -581,6 +603,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         #[cfg(feature = "ldaps")]
         starttls: tls.clone(),
         proxy: proxy_trust(cfg, "ldap")?,
+        paging: paging.clone(),
     };
     let l = bind(&cfg.ldap.listen).await?;
     let ldap_addr = l.local_addr().map_err(|e| e.to_string())?;
@@ -636,17 +659,18 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         );
         #[cfg(feature = "metrics")]
         if let Some(m) = metrics {
+            let paging = paging.clone();
             app = app.route(
                 "/metrics",
                 get(move || {
-                    let m = m.clone();
+                    let (m, paging) = (m.clone(), paging.clone());
                     async move {
                         (
                             [(
                                 axum::http::header::CONTENT_TYPE,
                                 "application/openmetrics-text; version=1.0.0; charset=utf-8",
                             )],
-                            m.encode(),
+                            with_paging_metrics(m.encode(), &paging),
                         )
                     }
                 }),
@@ -692,7 +716,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         if cfg.active("web") {
             // Read, trimmed and checked (at least 16 bytes) by Config::resolve.
             let session_secret = match &cfg.web.session_secret {
-                Some(k) => Some(k.clone()),
+                Some(k) => Some(k.bytes().to_vec()),
                 None => {
                     tracing::warn!(
                         "web: no session_secret_file; sessions end when this server restarts"
@@ -912,6 +936,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
         http_addr,
         raft_addr,
         directory: dir,
+        paging,
         #[cfg(feature = "raft")]
         cluster: cluster_handle,
     })
@@ -1382,6 +1407,23 @@ fn check_raft_security(
     }
     let _ = cert;
     Ok(())
+}
+
+/// Adds the LDAP paged-history counter to the metrics text. `talaan-metrics` does not own it, so
+/// it is appended before the OpenMetrics `# EOF` marker.
+#[cfg(feature = "metrics")]
+fn with_paging_metrics(mut body: String, paging: &talaan_ldap::Paging) -> String {
+    let line = format!(
+        "# HELP talaan_ldap_paged_history_pages Paged LDAP search pages read from history instead of the live index.\n\
+         # TYPE talaan_ldap_paged_history_pages counter\n\
+         talaan_ldap_paged_history_pages_total {}\n",
+        paging.fallbacks()
+    );
+    match body.rfind("# EOF") {
+        Some(i) => body.insert_str(i, &line),
+        None => body.push_str(&line),
+    }
+    body
 }
 
 /// The host of an http(s) URL, without brackets around an IPv6 address.
@@ -2563,6 +2605,34 @@ mod tests {
         assert_eq!(dse.first("vendorName"), Some("Talaan"));
     }
 
+    #[tokio::test]
+    async fn a_cluster_member_without_a_paging_key_does_not_start() {
+        let dir = tempfile::tempdir().unwrap();
+        // No resolve(): the refusal must hold for a caller that skips it.
+        let mut cfg: crate::config::Config = toml::from_str("[cluster]\nsecret = \"s\"\n").unwrap();
+        cfg.data_dir = dir.path().into();
+        match start_with(&cfg, &StartOptions::default()).await {
+            Err(e) => assert!(e.contains("paging_key_file"), "{e}"),
+            Ok(_) => panic!("a cluster member started without a paging key"),
+        }
+    }
+
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn the_paged_history_counter_is_added_before_the_eof_marker() {
+        let p = talaan_ldap::Paging::random();
+        let body = "# TYPE talaan_entries gauge\ntalaan_entries 1\n# EOF\n".to_string();
+        let out = with_paging_metrics(body, &p);
+        assert!(
+            out.ends_with("talaan_ldap_paged_history_pages_total 0\n# EOF\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("# TYPE talaan_ldap_paged_history_pages counter\n"),
+            "{out}"
+        );
+    }
+
     #[cfg(feature = "http")]
     #[tokio::test]
     async fn hsts_is_on_every_response_only_when_set() {
@@ -2672,6 +2742,7 @@ mod tests {
         );
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().into();
+        cfg.ldap.paging_key = Some(crate::config::SecretKey::for_tests());
         cfg.resolve().unwrap();
         (cfg, tmp)
     }
@@ -2812,6 +2883,7 @@ mod tests {
         );
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().join("data");
+        cfg.ldap.paging_key = Some(crate::config::SecretKey::for_tests());
         cfg.resolve().unwrap();
         let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
         let a = r.http_addr.expect("http");
@@ -2959,6 +3031,7 @@ mod tests {
         );
         let mut cfg: Config = toml::from_str(&text).unwrap();
         cfg.data_dir = tmp.path().join("data");
+        cfg.ldap.paging_key = Some(crate::config::SecretKey::for_tests());
         cfg.resolve().unwrap();
         let r = start_with(&cfg, &StartOptions::default()).await.unwrap();
         let a = r.http_addr.expect("http");

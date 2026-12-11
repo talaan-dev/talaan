@@ -38,9 +38,9 @@ legacy-hashes = ["talaan-core/legacy-hashes"]
 test-hooks = []
 
 [dependencies]
-talaan-core = { version = "0.4.23" }
-talaan-store-redb = { version = "0.4.4" }
-talaan-ldap = { version = "0.5.0", default-features = false }
+talaan-core = { version = "0.4.24" }
+talaan-store-redb = { version = "0.4.5" }
+talaan-ldap = { version = "0.6.0", default-features = false }
 talaan-api = { version = "0.4.2", optional = true }
 talaan-scim = { version = "0.4.1", optional = true }
 talaan-metrics = { version = "0.4.5", optional = true }
@@ -78,8 +78,11 @@ mimalloc = { version = "0.1.52", default-features = false }
 humantime = "2.4.0"
 
 [dev-dependencies]
+futures = "0.3.34"
+ldap3_proto = "0.9.0"
 rcgen = "0.14"
 tempfile = "3.27.0"
+tokio-util = { version = "0.7.20", features = ["codec"] }
 
 [profile.release]
 lto = "thin"
