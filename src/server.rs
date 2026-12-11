@@ -3,6 +3,8 @@
 use crate::config::Config;
 #[cfg(feature = "raft")]
 use crate::raft_certs;
+#[cfg(feature = "raft")]
+use openraft::rt::WatchReceiver;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use talaan_core::{BindPolicy, Directory, EntryStore, EventSink, NoObserver, Observer};
@@ -137,6 +139,39 @@ fn proxy_trust(cfg: &Config, listener: &str) -> Result<talaan_proxy::Trust, Stri
         timeout: humantime::parse_duration(&cfg.proxy.header_timeout)
             .map_err(|e| format!("proxy.header_timeout: {e}"))?,
     })
+}
+
+/// Entries a follower may lag its cluster-committed index and still be ready.
+#[cfg(feature = "raft")]
+const READY_LAG: u64 = 16;
+
+/// Why a clustered member is not ready, or `Ok` once it can serve. The leader is ready once an entry of
+/// its own term is applied (as `writable` requires); a follower once it is within `READY_LAG` of the
+/// `cluster_committed` index the leader last reported (`RaftMetrics`).
+#[cfg(feature = "raft")]
+fn raft_ready(raft: &talaan_raft::TalaanRaft) -> Result<(), &'static str> {
+    let m = raft.metrics();
+    let m = m.borrow_watched();
+    if m.current_leader.is_none() {
+        return Err("no cluster leader known yet");
+    }
+    let applied = m.last_applied.as_ref();
+    if m.current_leader == Some(m.id) {
+        let own_term = applied.is_some_and(|a| a.committed_leader_id().term == m.current_term);
+        return if own_term {
+            Ok(())
+        } else {
+            Err("new leader is catching up")
+        };
+    }
+    let Some(target) = m.cluster_committed.as_ref().map(|c| c.index) else {
+        return Err("waiting for the leader's commit index");
+    };
+    if applied.map_or(0, |a| a.index) + READY_LAG >= target {
+        Ok(())
+    } else {
+        Err("catching up to the leader's commit index")
+    }
 }
 
 /// Like [`start`], with `talaan serve` options.
@@ -556,16 +591,24 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     let http_addr = {
         use axum::{Router, extract::ConnectInfo, http::StatusCode, routing::get};
         let d = dir.clone();
+        #[cfg(feature = "raft")]
+        let ready_raft = raft.clone();
         #[allow(unused_mut)] // only the optional modules below add routes
         let mut app = Router::new().route("/livez", get(|| async { "ok" })).route(
             "/readyz",
             get(move || {
                 let d = d.clone();
+                #[cfg(feature = "raft")]
+                let raft = ready_raft.clone();
                 async move {
-                    match d.store().head() {
-                        Ok(_) => (StatusCode::OK, "ready".to_string()),
-                        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+                    if let Err(e) = d.store().head() {
+                        return (StatusCode::SERVICE_UNAVAILABLE, e.to_string());
                     }
+                    #[cfg(feature = "raft")]
+                    if let Some(Err(why)) = raft.as_ref().map(raft_ready) {
+                        return (StatusCode::SERVICE_UNAVAILABLE, why.to_string());
+                    }
+                    (StatusCode::OK, "ready".to_string())
                 }
             }),
         );

@@ -30,6 +30,9 @@ All notable changes to this project are documented here. The format follows
   unbound until it is rebound.
 - The package version is 0.8.0 (the version gate needs it to pass for this build).
 - The CLI's cluster commands send no cluster secret in `certs` mode and refuse a leader redirect from https to plain HTTP.
+- `/readyz` on a clustered member returns 503 until it knows a leader and has applied up to the commit index it last
+  learned from the leader (within 16 entries); the leader is ready once it has applied an entry of its own term.
+  A non-clustered server answers as before.
 
 ### Upgrade
 - Order for certificate mode: upgrade every member with `cluster.auth = "secret"`; once all run 0.8.0, set each

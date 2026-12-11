@@ -27,7 +27,7 @@ replica = ["dep:talaan-replica"]
 # Forward-auth endpoint for API gateways (Traefik, nginx, Envoy, Kong, ...).
 gateway = ["http", "dep:talaan-gateway"]
 # Raft cluster with automatic failover; inert until a [cluster] section is present.
-raft = ["api", "replica", "dep:talaan-raft", "dep:base64", "dep:rustls", "dep:sha2", "dep:x509-parser", "dep:tokio-rustls"]
+raft = ["api", "replica", "dep:talaan-raft", "dep:openraft", "dep:base64", "dep:rustls", "dep:sha2", "dep:x509-parser", "dep:tokio-rustls"]
 # Web UI at /ui (browse, search, history, time travel, edit, unlock).
 web = ["http", "dep:talaan-web"]
 # MCP server for AI assistants at /mcp (read-only unless [mcp] allow_writes).
@@ -48,6 +48,7 @@ talaan-webhook = { version = "0.5.0", optional = true }
 talaan-replica = { version = "0.4.1", optional = true }
 talaan-gateway = { version = "0.7.1", optional = true }
 talaan-raft = { version = "0.7.0", optional = true }
+openraft = { version = "0.10.1", optional = true }
 # Certificate mode for Raft (cluster.auth = both or certs): the client verifier and identity.
 base64 = { version = "0.23.1", optional = true }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"], optional = true }

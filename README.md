@@ -121,7 +121,8 @@ talaan config show
 | `mcp` | `talaan-mcp` | `/mcp`: an MCP server for AI assistants (off by default) |
 | `legacy-hashes` | `talaan-core` | password hashes migrated from OpenLDAP, 389-DS, FreeIPA |
 
-Any HTTP module also adds `/livez` and `/readyz`.
+Any HTTP module also adds `/livez` and `/readyz`. `/readyz` returns 503 on a clustered member until it knows a
+leader and has caught up to the leader's commit index.
 
 ## Monitoring
 

@@ -1206,3 +1206,51 @@ fn cluster_add_refuses_a_malformed_pin_before_sending() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("not a sha256/<base64> pin"), "{err}");
 }
+
+async fn readyz(addr: SocketAddr) -> (reqwest::StatusCode, String) {
+    let r = reqwest::Client::new()
+        .get(format!("http://{addr}/readyz"))
+        .send()
+        .await
+        .unwrap();
+    (r.status(), r.text().await.unwrap())
+}
+
+/// `/readyz` on a clustered member: 503 while no leader is known (member 2 alone, two voters), then 200
+/// once member 1 joins and the pair replicates. Forcing a member "behind" is not cheap here, so that
+/// branch is not asserted.
+#[tokio::test]
+async fn readyz_waits_for_a_leader_then_for_replication() {
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    let two = server::start_with(
+        &config_as(d2.path(), 2, &members, "certs"),
+        &server::StartOptions::default(),
+    )
+    .await
+    .expect("member 2");
+    let http2 = two.http_addr.expect("http");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (status, reason) = readyz(http2).await;
+    assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE, "{reason}");
+
+    let one = server::start_with(
+        &config_as(d1.path(), 1, &members, "certs"),
+        &server::StartOptions::default(),
+    )
+    .await
+    .expect("member 1");
+    let http1 = one.http_addr.expect("http");
+    let mut last = String::new();
+    for _ in 0..200 {
+        let (status, reason) = readyz(http2).await;
+        if status == reqwest::StatusCode::OK {
+            let (s1, _) = readyz(http1).await;
+            assert_eq!(s1, reqwest::StatusCode::OK, "member 1 ready after member 2");
+            return;
+        }
+        last = reason;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("member 2 never became ready: {last}");
+}
