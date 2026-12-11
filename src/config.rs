@@ -1647,6 +1647,17 @@ mod tests {
             e.contains("`+8` is not a canonical member id; write `8`"),
             "{e}"
         );
+        // a lone non-canonical key next to valid ones, and this member's own id as `07`
+        let e = base(&["07", "8"]).resolve().unwrap_err();
+        assert!(
+            e.contains("`07` is not a canonical member id; write `7`"),
+            "{e}"
+        );
+        let e = base(&["7", "08"]).resolve().unwrap_err();
+        assert!(
+            e.contains("`08` is not a canonical member id; write `8`"),
+            "{e}"
+        );
     }
 
     #[test]
