@@ -1596,7 +1596,7 @@ async fn write_ous(dir: Arc<talaan_core::Directory>, from: usize, n: usize) {
     .unwrap();
 }
 
-/// The CLI's window loop against the leader, from a cut above head (F1): the reply names head + 1 at
+/// The CLI's window loop against the leader, from a cut above head: the reply names head + 1 at
 /// the first call, the run takes at least two windows (more than 1000 events), and events written
 /// between windows survive the cut.
 #[tokio::test]
