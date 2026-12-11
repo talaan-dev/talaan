@@ -35,7 +35,7 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 - LDAP paged results pin the search to one directory snapshot (talaan-ldap). Cookies from earlier versions are refused with unwillingToPerform (53), so a client that was paging when the server was upgraded starts the search again. Across a rolling upgrade, a paged search that moves between old and new members also restarts.
-- Cluster deployments need `paging_key_file` (startup fails without it). The Helm chart provides it.
+- Cluster deployments need `paging_key_file` (startup fails without it). The Helm chart mounts it from chart version 0.10.0 (talaan-dev/helm-charts#35); a cluster deployed with an older chart must add the file before upgrading.
 - `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: not readable by other users and not writable by its group (0400, 0600 or 0440), at most 4 KiB, at least 32 bytes once trimmed. A session key file readable by other users or writable by its group now stops the start.
 - The search time limit (`[limits] search_time_limit_ms`) also bounds the history replay of an as-of search (talaan-core 0.4.24, talaan-store-redb 0.4.5): past it, the search ends with timeLimitExceeded.
 - `[web] session_secret_file` and `[ldap] paging_key_file` must hold different keys; startup refuses identical keys. Both files are read through one open handle, so the mode and size checks apply to the bytes that are read.
