@@ -217,7 +217,7 @@ member_intermediates = ["{pin}"]
         pin = pin(),
         raft_listen = SocketAddr::new(loopback(), port),
     );
-    // Cluster mode needs the paging key file: owner-only, at least 32 bytes.
+    // Cluster mode needs the paging key file: not readable by others, at least 32 bytes.
     let paging = dir.join("paging.key");
     std::fs::write(&paging, "k".repeat(40)).unwrap();
     #[cfg(unix)]

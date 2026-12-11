@@ -821,11 +821,11 @@ fn read_key_file(p: &Path, setting: &str, purpose: &str) -> Result<Vec<u8>, Stri
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        // Any group or other permission bit is refused: a key readable by another account is no
-        // longer secret. Owner-only (0400 or 0600) is required.
-        if meta.permissions().mode() & 0o077 != 0 {
+        // Other users get nothing and the group may only read: Kubernetes mounts a secret
+        // with fsGroup as 0440 even when defaultMode is 0400, so group read is allowed.
+        if meta.permissions().mode() & 0o027 != 0 {
             return Err(format!(
-                "{setting} {} is readable or writable by its group or other users: \
+                "{setting} {} is writable by its group or readable by other users: \
                  make it mode 0400 (`chmod 0400 {}`)",
                 p.display(),
                 p.display()
@@ -1903,10 +1903,11 @@ mod tests {
             c.web.session_secret_file = Some(f.clone());
             c.resolve().map(|_| ())
         };
-        // Owner-only: accepted. Group read (0440) is refused.
+        // Owner-only, or group read only (a Kubernetes fsGroup mount): accepted.
         assert!(check(0o400).is_ok());
+        assert!(check(0o440).is_ok());
         // World-readable, group-writable: refused before the key is used.
-        assert!(check(0o644).unwrap_err().contains("group or other users"));
+        assert!(check(0o644).unwrap_err().contains("other users"));
         assert!(check(0o660).is_err());
         // Too big for a key: refused before it is read.
         std::fs::write(&f, vec![b'k'; 5000]).unwrap();
@@ -1929,12 +1930,13 @@ mod tests {
             c.ldap.paging_key_file = Some(f.clone());
             c.resolve().map(|_| ())
         };
-        // Owner-only: accepted. Group read (0440) is refused.
+        // Owner-only, or group read only (a Kubernetes fsGroup mount): accepted.
         assert!(check(0o400).is_ok());
         assert!(check(0o600).is_ok());
-        // Readable by the group or others, or group-writable: refused.
-        assert!(check(0o440).unwrap_err().contains("group or other users"));
-        assert!(check(0o644).unwrap_err().contains("group or other users"));
+        assert!(check(0o440).is_ok());
+        // Readable by others, or group-writable: refused.
+        assert!(check(0o644).unwrap_err().contains("other users"));
+        assert!(check(0o604).unwrap_err().contains("other users"));
         assert!(check(0o660).is_err());
         // Too big for a key: refused before it is read.
         std::fs::write(&f, vec![b'k'; 5000]).unwrap();

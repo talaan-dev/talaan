@@ -212,7 +212,7 @@ openssl rand -base64 48 > /etc/talaan/paging.key
 chmod 600 /etc/talaan/paging.key
 ```
 
-On Unix Talaan refuses a file readable or writable by its group or other users, and a key under 32 bytes. Unset, a
+On Unix Talaan refuses a file readable by other users or writable by its group (0400, 0600 and a Kubernetes `fsGroup` mount's 0440 are fine), and a key under 32 bytes. Unset, a
 single server uses a random key per process, so paged searches end at restart. The key is never logged.
 
 ## Security and access
