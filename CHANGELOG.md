@@ -33,7 +33,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Upgrade
 - Order for certificate mode: upgrade every member with `cluster.auth = "secret"`; once all run 0.8.0, set each
-  member's pin with `talaan cluster rebind <id> --spki <pin>`; then switch to `"both"` or `"certs"`. Membership
+  member's pin with `talaan cluster rebind <id> --spki <pin>`; then switch to `"both"` or `"certs"`. The switch is
+  not rolling: members in `"secret"` and in certificate mode do not replicate with each other, so stop every member,
+  change `cluster.auth` on all of them, then start them again. Writes are unavailable while they are stopped. Membership
   changes, rebind included, are refused on the certificate listener, so a cluster already in `both` or `certs`
   goes back to `"secret"` to rebind. The unpinned-admission warning stops growing once every member is pinned.
 - A downgrade drops the pins (an earlier release does not keep the field when it rewrites a record): rebind after
