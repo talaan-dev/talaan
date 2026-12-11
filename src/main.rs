@@ -446,13 +446,11 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
     let Some(cl) = &cfg.cluster else {
         return fail("this config has no [cluster] section");
     };
-    // certs mode: the member certificate is the only credential on the Raft routes, so the secret is
-    // not sent with a status read. Membership changes (/raft/members*) take the cluster secret in every mode.
+    // certs mode: the member certificate is the only credential, so the secret is not sent.
     let secret = match cl.auth {
         config::ClusterAuth::Certs => String::new(),
         _ => cl.secret.clone().unwrap_or_default(),
     };
-    let member_secret = cl.secret.clone().unwrap_or_default();
     // This member's own Raft: its raft_url from the config (the name its certificate carries),
     // else this host's raft_listen, else the HTTP listener (which then serves /raft/*).
     let own = cl
@@ -567,14 +565,9 @@ fn cluster_cmd(c: ClusterCmd, path: Option<&Path>) -> ExitCode {
         ),
     };
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    let auth = if matches!(c, ClusterCmd::Status(_)) {
-        &secret
-    } else {
-        &member_secret
-    };
     match rt.block_on(ops::cluster_call(
         &call.0,
-        auth,
+        &secret,
         ca.as_deref(),
         call.1,
         &call.2,

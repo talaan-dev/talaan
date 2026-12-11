@@ -16,9 +16,17 @@ All notable changes to this project are documented here. The format follows
   member certificate as the admission) and presents the member certificate on outbound Raft traffic and
   forwarded writes.
 - A `cluster.raft_ca_file` that is the committed test root (`testdata/raft-e2e/ca.pem`) is refused at start.
+- `talaan cluster add --spki <pin>` sets the joiner's certificate pin on its member record (`sha256/<base64>`).
+- `talaan cluster rebind <id> --spki <pin>` sets the pin a member's record is bound to (talaan-raft
+  `rebind_member`), to renew a member's key. Both work only with `cluster.auth = "secret"`: in `certs` mode the
+  membership guard refuses membership changes (403), so neither can run there yet.
+- The release poll logs a warning when a certificate admission is made without a bound key (a record with no
+  pin). The count is `Access::unbound_admissions()`; it is in the log only, not in `/metrics`.
 
 ### Changed
-- The cluster build depends on talaan-raft at a git revision (fa3d734, talaan-raft#25) until talaan-raft 0.7.0 is published.
+- The cluster build depends on talaan-raft 0.7.0 from crates.io (no git revision).
+- Founding members start unbound: a `[cluster.members]` record has no certificate pin, so its admissions count as
+  unbound until it is rebound. Rebind every member after the upgrade.
 - The package version is 0.8.0 (the version gate needs it to pass for this build).
 - The CLI's cluster commands send no cluster secret in `certs` mode and refuse a leader redirect from https to plain HTTP.
 
@@ -28,8 +36,7 @@ All notable changes to this project are documented here. The format follows
   after a rollback needs a 384Mi memory limit.
 
 ### Limits
-- Certificate mode with several founding members replicates a write between two members in a test over
-  certificates (talaan-raft fa3d734). Mutual member authentication is not complete (tracked release gates),
+- Mutual member authentication is not complete (tracked release gates),
   including that the outbound client does not yet check that the peer's URI SAN matches the member it dials.
   Joins in this mode are refused at start.
 - In `certs` mode the cluster secret is not sent on Raft traffic and the Raft routes do not check it; the
