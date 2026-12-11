@@ -34,6 +34,10 @@ struct Pki {
 
 static PKI: OnceLock<Pki> = OnceLock::new();
 
+/// One cluster test at a time: `free_port` releases its port before the server binds it, so tests run
+/// side by side can be handed the same port (seen on Windows).
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn pki() -> &'static Pki {
     PKI.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
@@ -387,6 +391,7 @@ fn trace_log() -> String {
 
 #[tokio::test]
 async fn certificate_mode_refuses_plain_http_unnamed_and_revoked_members() {
+    let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
     let run = server::start(&config(dir.path(), port, "certs"))
@@ -466,6 +471,7 @@ async fn certificate_mode_refuses_plain_http_unnamed_and_revoked_members() {
 /// refused first. The member list does not change.
 #[tokio::test]
 async fn membership_changes_are_refused_on_the_certificate_listener() {
+    let _serial = SERIAL.lock().await;
     for mode in ["certs", "both"] {
         refuse_membership_changes(mode).await;
     }
@@ -567,6 +573,7 @@ fn the_test_pin_is_in_the_config_form() {
 /// certificate-only admission (not 401). No PeerIdentity is injected anywhere in this test.
 #[tokio::test]
 async fn certificate_mode_handshake_and_protocol_admission() {
+    let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let port = free_port();
     let run = server::start(&config(dir.path(), port, "certs"))
@@ -940,6 +947,7 @@ fn assert_election_traffic(heads1: &[(String, bool)], heads2: &[(String, bool)])
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn two_members_replicate_over_certificates() {
+    let _serial = SERIAL.lock().await;
     let (heads1, heads2) = two_members("certs").await;
     assert!(
         heads2.iter().any(|(p, _)| p == "/raft/append"),
@@ -962,6 +970,7 @@ async fn two_members_replicate_over_certificates() {
 #[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn two_members_replicate_in_both_mode_with_the_secret() {
+    let _serial = SERIAL.lock().await;
     let (heads1, heads2) = two_members("both").await;
     assert!(
         heads2.iter().any(|(p, _)| p == "/raft/append"),
@@ -983,6 +992,7 @@ const ANN: &str = "uid=ann,ou=people,dc=example,dc=org";
 /// admission used a missing pin, and a different key for member 2's id is refused on the Raft routes.
 #[tokio::test]
 async fn rebind_round_trip_then_certificate_only() {
+    let _serial = SERIAL.lock().await;
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let members = [(1, free_port()), (2, free_port())];
     let port1 = members[0].1;
@@ -1055,6 +1065,7 @@ async fn rebind_round_trip_then_certificate_only() {
 /// `[cluster.members]` does not list is refused on a Raft route, while a listed id is answered.
 #[tokio::test]
 async fn certificate_mode_refuses_an_unlisted_id_before_membership_commits() {
+    let _serial = SERIAL.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let members = [(1, free_port()), (2, free_port())];
     let port2 = members[1].1;
@@ -1154,6 +1165,7 @@ async fn mixed_switch(switched: u64) -> (Option<u64>, Vec<String>) {
 /// Member 2 switched first (rolling): member 1 still in secret mode. Records what happens, then asserts it.
 #[tokio::test]
 async fn mixed_modes_member_two_switched_first() {
+    let _serial = SERIAL.lock().await;
     let (leader, lines) = mixed_switch(2).await;
     eprintln!(
         "mixed (member 2 certs, member 1 secret): leader {leader:?}\n  {}",
@@ -1168,6 +1180,7 @@ async fn mixed_modes_member_two_switched_first() {
 /// Member 1 switched first (rolling): member 2 still in secret mode. Records what happens, then asserts it.
 #[tokio::test]
 async fn mixed_modes_member_one_switched_first() {
+    let _serial = SERIAL.lock().await;
     let (leader, lines) = mixed_switch(1).await;
     eprintln!(
         "mixed (member 1 certs, member 2 secret): leader {leader:?}\n  {}",
@@ -1221,6 +1234,7 @@ async fn readyz(addr: SocketAddr) -> (reqwest::StatusCode, String) {
 /// branch is not asserted.
 #[tokio::test]
 async fn readyz_waits_for_a_leader_then_for_replication() {
+    let _serial = SERIAL.lock().await;
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let members = [(1, free_port()), (2, free_port())];
     let two = server::start_with(
@@ -1245,12 +1259,16 @@ async fn readyz_waits_for_a_leader_then_for_replication() {
     for _ in 0..200 {
         let (status, reason) = readyz(http2).await;
         if status == reqwest::StatusCode::OK {
-            let (s1, _) = readyz(http1).await;
-            assert_eq!(s1, reqwest::StatusCode::OK, "member 1 ready after member 2");
-            return;
+            // Member 1 may still be applying its own term (as leader) or catching up: poll it too.
+            let (s1, r1) = readyz(http1).await;
+            if s1 == reqwest::StatusCode::OK {
+                return;
+            }
+            last = format!("member 1: {r1}");
+        } else {
+            last = reason;
         }
-        last = reason;
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    panic!("member 2 never became ready: {last}");
+    panic!("the members never both became ready: {last}");
 }
