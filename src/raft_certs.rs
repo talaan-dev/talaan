@@ -145,6 +145,14 @@ async fn membership_guard(req: Request, next: Next) -> Response {
     let add = method == axum::http::Method::POST && path == "/raft/members";
     let addressed = path.starts_with("/raft/members/")
         && (method == axum::http::Method::PUT || method == axum::http::Method::DELETE);
+    // Compaction is admin-only like membership: refused here before any body is read.
+    if method == axum::http::Method::POST && path == "/raft/compact" {
+        return (
+            StatusCode::FORBIDDEN,
+            "compaction needs cluster.auth = \"secret\" for now: operator certificates are not in this build",
+        )
+            .into_response();
+    }
     if !add && !addressed {
         return next.run(req).await;
     }
