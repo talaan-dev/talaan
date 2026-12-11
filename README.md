@@ -155,6 +155,24 @@ talaan restore --backup-file backup.jsonl                       # into an empty 
 talaan restore --backup-file backup.jsonl --until 2026-11-29T10:00:00Z     # point in time
 ```
 
+## Compaction
+
+`talaan compact --before <seq|time> --yes` removes history before a sequence number, or at and before an
+RFC 3339 time. It is one-way: take a backup first. Time travel below the cut is refused afterwards.
+
+On a standalone server, stop the server and run the command against its data directory.
+
+On a cluster member, the command runs against the member's own cluster secret and the leader does the
+work: it cuts the history in windows, the same cut on every member, and the command prints progress until
+the cut is done. A time is resolved once, on the leader. It is admin only: the cluster secret is the only
+credential, and the certificate listener (`cluster.auth = "certs"` or `"both"`) refuses it. A member that
+is not the leader answers 409 with the leader's address, and the command retries there.
+
+```sh
+talaan backup -o backup.jsonl                                   # first
+talaan compact --before 2026-11-29T10:00:00Z --yes              # on a cluster member
+```
+
 ## Configuration
 
 A TOML file ([example](deploy/talaan.toml)), with environment variables on top:

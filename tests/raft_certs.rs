@@ -1307,3 +1307,245 @@ async fn every_member_runs_a_compactor() {
         assert!(on, "GET /raft/compaction on member {port} is false");
     }
 }
+
+/// A `'static` string for the test helpers that take one.
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// POST `body` to `/raft/compact` on the raft listener at `addr`, with `bearer` if given.
+async fn compact_post(
+    addr: SocketAddr,
+    bearer: Option<&str>,
+    body: serde_json::Value,
+) -> (reqwest::StatusCode, String) {
+    let mut req = secret_client(addr)
+        .post(url(addr.port(), "/raft/compact"))
+        .json(&body);
+    if let Some(b) = bearer {
+        req = req.bearer_auth(b);
+    }
+    let r = req.send().await.unwrap();
+    (r.status(), r.text().await.unwrap())
+}
+
+/// The member of `nodes` that leads, once one is elected.
+async fn leader_of(nodes: [&Live; 2]) -> usize {
+    for _ in 0..200 {
+        for (i, n) in nodes.iter().enumerate() {
+            if talaan_raft::status(n.raft()).leader == Some(i as u64 + 1) {
+                return i;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("no leader was elected");
+}
+
+/// `POST /raft/compact` is secret-only and leader-only: no or a wrong bearer is 401, a follower
+/// answers 409 with the leader, and a bad or future time is 400.
+#[tokio::test]
+async fn compaction_route_is_secret_only_and_leader_only() {
+    let _serial = SERIAL.lock().await;
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    let mut m2 = boot(config_as(d2.path(), 2, &members, "secret"));
+    let mut m1 = boot(config_as(d1.path(), 1, &members, "secret"));
+    let leader = leader_of([&m1, &m2]).await;
+    let (lead, follow) = if leader == 0 { (&m1, &m2) } else { (&m2, &m1) };
+    let body = serde_json::json!({ "before": 1 });
+
+    let (s, _) = compact_post(lead.addr, None, body.clone()).await;
+    assert_eq!(s, reqwest::StatusCode::UNAUTHORIZED, "no bearer");
+    let (s, _) = compact_post(lead.addr, Some("wrong-secret"), body.clone()).await;
+    assert_eq!(s, reqwest::StatusCode::UNAUTHORIZED, "wrong bearer");
+
+    let (s, text) = compact_post(follow.addr, Some(SECRET), body.clone()).await;
+    assert_eq!(s, reqwest::StatusCode::CONFLICT, "follower: {text}");
+    assert!(text.contains("raft_url"), "409 names the leader: {text}");
+
+    let (s, _) = compact_post(
+        lead.addr,
+        Some(SECRET),
+        serde_json::json!({ "before": "not a time" }),
+    )
+    .await;
+    assert_eq!(s, reqwest::StatusCode::BAD_REQUEST, "a bad time");
+    let (s, _) = compact_post(
+        lead.addr,
+        Some(SECRET),
+        serde_json::json!({ "before": "2999-01-01T00:00:00Z" }),
+    )
+    .await;
+    assert_eq!(s, reqwest::StatusCode::BAD_REQUEST, "a future time");
+
+    m1.stop();
+    m2.stop();
+}
+
+/// On the certificate listener the route is refused (403) before the bearer is read, the same as
+/// membership changes.
+#[tokio::test]
+async fn compaction_route_refused_on_the_certificate_listener() {
+    let _serial = SERIAL.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let members = [(1, free_port()), (2, free_port())];
+    let port2 = members[1].1;
+    // Member 2 is not the founder, so it starts alone (member 1 is not running).
+    let node = server::start_with(
+        &config_as(dir.path(), 2, &members, "certs"),
+        &server::StartOptions::default(),
+    )
+    .await
+    .expect("member 2");
+    let addr = node.raft_addr.expect("raft listener");
+    let r = client(addr, "m1-chain.pem", "m1.key")
+        .post(url(port2, "/raft/compact"))
+        .bearer_auth(SECRET)
+        .json(&serde_json::json!({ "before": 1 }))
+        .send()
+        .await
+        .unwrap();
+    let (s, text) = (r.status(), r.text().await.unwrap());
+    assert_eq!(s, reqwest::StatusCode::FORBIDDEN, "{text}");
+}
+
+/// `n` users, numbered from `from`, written through the directory.
+async fn write_users(dir: Arc<talaan_core::Directory>, from: usize, n: usize) {
+    for i in from..from + n {
+        let dn = leak(format!("uid=w{i},ou=people,dc=example,dc=org"));
+        add_user(dir.clone(), dn, leak(format!("w{i}")))
+            .await
+            .expect("write");
+    }
+}
+
+/// A cluster of two in secret mode: N writes, then a cut by sequence and one by time, each run to done.
+/// Afterwards every member has scanned to the cut, and history below it is refused while the present
+/// reads whole.
+#[tokio::test]
+async fn compaction_cuts_every_member_and_refuses_history_below_it() {
+    use talaan_core::EntryStore;
+    let _serial = SERIAL.lock().await;
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    let mut m2 = boot(config_as(d2.path(), 2, &members, "secret"));
+    let mut m1 = boot(config_as(d1.path(), 1, &members, "secret"));
+    let leader = leader_of([&m1, &m2]).await;
+    let (lead, follow) = if leader == 0 { (&m1, &m2) } else { (&m2, &m1) };
+    let dir = lead.directory();
+    write_users(dir.clone(), 0, 10).await;
+    let h1 = dir.store().head().unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t_mid = std::time::SystemTime::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    write_users(dir.clone(), 10, 10).await;
+    let h2 = dir.store().head().unwrap();
+    assert!(h2 > h1, "the second batch wrote events");
+
+    // By time: the leader resolves it to the seq at that time plus one, once. The version gate waits for
+    // the first release poll (10 s) to see the peer's compactor, so retry while it is refused.
+    let t_text = humantime::format_rfc3339_millis(t_mid).to_string();
+    let (mut s, mut text) = (reqwest::StatusCode::SERVICE_UNAVAILABLE, String::new());
+    for _ in 0..60 {
+        (s, text) = compact_post(
+            lead.addr,
+            Some(SECRET),
+            serde_json::json!({ "before": t_text }),
+        )
+        .await;
+        if s != reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(s, reqwest::StatusCode::OK, "{text}");
+    let r: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let cut = r["before"].as_u64().expect("the resolved cut");
+    assert_eq!(
+        cut,
+        h1 + 1,
+        "time resolved to the seq before it, plus one: {text}"
+    );
+    assert_eq!(r["done"], true, "{text}");
+    assert_eq!(r["scanned"], cut, "{text}");
+
+    // A later call by seq does not move the cut once it is done.
+    let (s, text) = compact_post(
+        lead.addr,
+        Some(SECRET),
+        serde_json::json!({ "before": cut }),
+    )
+    .await;
+    assert_eq!(s, reqwest::StatusCode::OK, "{text}");
+
+    // The follower applies the same cut from the log.
+    let target = talaan_raft::status(lead.raft()).last_applied.unwrap();
+    for _ in 0..100 {
+        if talaan_raft::status(follow.raft()).last_applied >= Some(target) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(dir);
+    m1.stop();
+    m2.stop();
+
+    for (d, label) in [(d1.path(), "member 1"), (d2.path(), "member 2")] {
+        let store = talaan_store_redb::RedbStore::open(&d.join("talaan.redb")).unwrap();
+        assert_eq!(store.compacted_scanned().unwrap(), cut, "{label} scanned");
+        let below = store.entries_at(cut - 1);
+        assert!(
+            below.as_ref().is_err_and(|e| e.0.starts_with("compacted:")),
+            "{label}: history below the cut is refused: {below:?}"
+        );
+        assert!(
+            store.entries_at(cut).is_ok(),
+            "{label}: the cut itself reads"
+        );
+        assert!(
+            store.entries_at(h2).is_ok(),
+            "{label}: the present reads whole"
+        );
+    }
+}
+
+/// The CLI's window call against a follower follows the 409 to the leader once and returns the
+/// leader's answer, with the cut resolved.
+#[tokio::test]
+async fn compact_window_follows_the_leader() {
+    let _serial = SERIAL.lock().await;
+    let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let members = [(1, free_port()), (2, free_port())];
+    let mut m2 = boot(config_as(d2.path(), 2, &members, "secret"));
+    let mut m1 = boot(config_as(d1.path(), 1, &members, "secret"));
+    let leader = leader_of([&m1, &m2]).await;
+    let follow_port = if leader == 0 {
+        members[1].1
+    } else {
+        members[0].1
+    };
+    let ca = std::fs::read(fixture("ca.pem")).unwrap();
+    let base = format!("https://localhost:{follow_port}");
+    // Retried while the version gate waits for the first release poll, as the CLI does.
+    let mut attempt = 0;
+    let reply = loop {
+        match talaan::ops::compact_window(&base, SECRET, Some(&ca), &serde_json::json!(1)).await {
+            Ok(r) => break r,
+            Err((true, _)) if attempt < 60 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err((_, e)) => panic!("{e}"),
+        }
+    };
+    assert!(reply.done, "a cut of seq 1 is one window");
+    assert_eq!(reply.before, 1);
+    let (retry, e) =
+        talaan::ops::compact_window(&base, "wrong-secret", Some(&ca), &serde_json::json!(1))
+            .await
+            .expect_err("a wrong secret is refused");
+    assert!(!retry, "a refused secret is not retried: {e}");
+    m1.stop();
+    m2.stop();
+}

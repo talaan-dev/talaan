@@ -7,11 +7,13 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
-- `POST /raft/compact` (`{"before": <seq>}`) runs one cluster compaction window on the leader. Admin only: the
-  cluster secret is the only credential, as for the membership routes. It is refused on the certificate
-  listener in certificate mode (`cluster.auth = "certs"` or `"both"`), the same rule as membership changes.
-  A follower answers 409 with the leader; a refusal (for example a pending membership change) is 503, retry with the
-  same cut. Take a backup first: compaction is one-way.
+- Cluster compaction, admin only and one-way (take a backup first). `talaan compact --before <seq|time> --yes` on a
+  cluster member sends one window at a time to the leader, retries a refusal or a timeout with backoff and the same
+  cut, and prints progress until done. A time is resolved once, on the leader. A standalone server keeps the local
+  path. `POST /raft/compact` (`{"before": <seq or time>}`) runs one window; it takes the cluster secret as the only
+  credential, as the membership routes do, and the certificate listener (`cluster.auth = "certs"` or `"both"`)
+  refuses it. A follower answers 409 with the leader; a refusal (for example a pending membership change) is 503,
+  retry with the same cut; a bad time is 400.
 - Certificate mode for Raft (`cluster.auth = "both"` or `"certs"`, talaan-raft 0.7.0): the Raft listener
   accepts TLS only and requires a member certificate chained to a pinned intermediate
   (`cluster.member_intermediates`, `cluster.cluster_id`). Raft is refused on plain HTTP in this mode, and
