@@ -299,9 +299,19 @@ pub fn spawn_release_poll(
 ) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(RELEASE_POLL);
+        let mut logged = 0;
         loop {
             tick.tick().await;
             talaan_raft::poll_releases(&raft, &access, &client).await;
+            // Admissions with no bound key (a record without a pin): the rebind to run, logged as they grow.
+            let unbound = access.unbound_admissions();
+            if unbound > logged {
+                logged = unbound;
+                tracing::warn!(
+                    unbound,
+                    "certificate admissions without a bound key so far; rebind those members"
+                );
+            }
         }
     });
 }
