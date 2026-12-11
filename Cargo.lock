@@ -2602,9 +2602,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-raft"
-version = "0.7.0"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e368d6ad1dc31d294e70f1fde1d4faaf9ed38539319aeb7dd4c72d819b02ac5e"
+checksum = "f28e1e781f3ded86349aa20f8bd72dd75a440adf4086947791fcf02845d1ad94"
 dependencies = [
  "axum",
  "base64 0.23.1",

@@ -39,7 +39,7 @@ All notable changes to this project are documented here. The format follows
 - `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: not readable by other users and not writable by its group (0400, 0600 or 0440), at most 4 KiB, at least 32 bytes once trimmed. A session key file readable by other users or writable by its group now stops the start.
 - The search time limit (`[limits] search_time_limit_ms`) also bounds the history replay of an as-of search (talaan-core 0.4.24, talaan-store-redb 0.4.5): past it, the search ends with timeLimitExceeded.
 - `[web] session_secret_file` and `[ldap] paging_key_file` must hold different keys; startup refuses identical keys. Both files are read through one open handle, so the mode and size checks apply to the bytes that are read.
-- The cluster build depends on talaan-raft 0.7.0 from crates.io (no git revision).
+- Depends on talaan-raft 0.7.1 (crates.io, no git revision): `Cluster::compact` returns NotLeader when leadership is lost during its read barrier, so `POST /raft/compact` answers 409 with the leader, and that barrier is bounded at 10 s.
 - Founding members start unbound: a `[cluster.members]` or `--seed-from` record has no certificate pin, so its
   admissions are by id alone (any certificate from the member intermediates that names the id) and count as
   unbound until it is rebound.
