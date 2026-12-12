@@ -79,6 +79,9 @@ All notable changes to this project are documented here. The format follows
   through the binary until the listener allows it.
 - The `https://` rule applies once membership changes are enabled (a joining or re-addressed member's `raft_url`).
 
+### Fixed
+- LDAP (talaan-ldap 0.6.1): a negative paged-results pageSize is a protocolError (2); it was read as an unsigned value and could serve a page. A search with more than one paged-results control is a protocolError. A request frame that cannot be decoded exactly gets a Notice of Disconnection (protocolError) and the connection is closed.
+
 ## [0.7.2] - 2026-12-11
 
 ### Security
