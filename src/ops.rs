@@ -367,7 +367,7 @@ pub fn restore(cfg: &Config, file: &Path, until: Option<&str>) -> Result<(u64, u
             break;
         }
         // Values under a protected attribute's numeric OID, written by Talaan 0.5.3 or earlier
-        // (the server refuses them now): not stored again (security review N1).
+        // (the server refuses them now): not stored again.
         dropped += talaan_core::drop_protected_oids(&mut ev);
         store.import(&ev).map_err(|e| e.0)?;
         n += 1;
@@ -859,7 +859,7 @@ pub async fn check_login(url: &str, auth: &Auth) -> Result<(), String> {
 #[cfg(test)]
 mod login_tests {
 
-    /// Security review N1: a backup from 0.5.3 or earlier may carry a value under userPassword's
+    /// A backup from 0.5.3 or earlier may carry a value under userPassword's
     /// OID; restoring it doesn't store that value again (the rest of the entry is kept).
     #[test]
     fn restore_drops_values_under_protected_oids() {
@@ -1117,7 +1117,7 @@ mod output_tests {
         }
         assert!(!out2.exists() && !dir.path().join("c.jsonl.part").exists());
         // The target appears while the backup runs: the finished backup is kept as .part, the
-        // other file untouched (Franco's catch: Drop used to delete it).
+        // other file untouched (Drop used to delete it).
         let out3 = dir.path().join("e.jsonl");
         let part3 = dir.path().join("e.jsonl.part");
         let mut w = Output::open(&out3).unwrap();

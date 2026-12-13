@@ -12,7 +12,7 @@ use talaan_store_redb::{DEFAULT_INDEXED, RedbStore};
 use tokio::net::TcpListener;
 
 /// The first talaan release that carries talaan-raft 0.7.0 (certificates): the version gate's minimum
-/// (design 2.11, Kyle Q1). A member on an older release counts as old for Revokes and joins.
+/// A member on an older release counts as old for Revokes and joins.
 #[cfg(feature = "raft")]
 const RAFT_MIN_RELEASE: &str = "0.8.0";
 
@@ -217,7 +217,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                     cfg.data_dir.display()
                 ));
             }
-            let id = c.id.expect("checked by Config::read");
+            let id = c.id.expect("checked by Config::load");
             let mut cl = talaan_raft::Cluster::new(id)
                 .with_release(env!("CARGO_PKG_VERSION"), RAFT_MIN_RELEASE);
             // 0.7.0 admits no certificate before a membership unless its ids are given: the founder probe needs these.
@@ -229,7 +229,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             Some((
                 Arc::new(cl),
                 id,
-                c.secret.clone().expect("checked by Config::read"),
+                c.secret.clone().expect("checked by Config::load"),
             ))
         }
         None => None,
@@ -465,7 +465,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     };
     // The lost-founder check runs BEFORE Raft opens raft.redb: a refused start must leave no
     // raft.redb behind, or the restart would see "not new", skip the check and rejoin empty
-    // under the old id (found by Carl's cluster test).
+    // under the old id.
     #[cfg(feature = "raft")]
     if let (Some((_, id, _)), Some(c)) = (&cluster, &cfg.cluster) {
         let members = cluster_members(c);
@@ -692,7 +692,7 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 .iter()
                 .map(|s| s.parse())
                 .collect::<Result<_, String>>()?;
-            // Fields a later talaan-gateway adds take its defaults (HIGH-1: 0.5.1 had only one).
+            // Fields a later talaan-gateway adds take its defaults.
             #[allow(clippy::needless_update)]
             let gw = talaan_gateway::GatewayConfig {
                 trusted_proxies: trusted,
@@ -1808,7 +1808,7 @@ fn cluster_members(
         .iter()
         .map(|(k, m)| {
             (
-                k.parse::<u64>().expect("checked by Config::read"),
+                k.parse::<u64>().expect("checked by Config::load"),
                 talaan_raft::Member {
                     raft_url: m.raft_url.clone(),
                     ldap_url: m.ldap_url.clone(),
@@ -2487,7 +2487,7 @@ fn warnings_to_log() -> talaan_core::WarningSink {
 
 /// Password checks hold `m_kib` each, up to `max` at once. Refuse to start when that (plus room
 /// for the rest of the server) can't fit the container's memory limit: an out-of-memory kill
-/// loop is worse than a clear error (Patrick). Unlimited or unknown: a line in the log.
+/// loop is worse than a clear error. Unlimited or unknown: a line in the log.
 fn check_hash_memory(m_kib: u32, max: usize, limit: Option<u64>) -> Result<(), String> {
     const HEADROOM: u64 = 64 << 20;
     let need = u64::from(m_kib) * 1024 * max as u64;
@@ -2616,7 +2616,7 @@ mod tests {
             ("/sys/fs/cgroup/memory.max", "max\n"),
         ]);
         assert_eq!(memory_limit_with(unlimited), None);
-        // v1, no memory.max anywhere (Patrick: the v1 branch used to be unreachable).
+        // v1, no memory.max anywhere (the v1 branch used to be unreachable).
         let v1 = fs(&[
             ("/proc/self/cgroup", "12:memory:/kubepods/pod1/c1\n0::/\n"),
             ("/sys/fs/cgroup/memory/memory.limit_in_bytes", "134217728\n"),
@@ -2797,7 +2797,7 @@ mod tests {
         (cfg, tmp)
     }
 
-    /// HIGH-1 (0.6.0 review): with enforcement on (the default), an admin's /ui/api reset with
+    /// With enforcement on (the default), an admin's /ui/api reset with
     /// must_change marks the user, and forward-auth then refuses them with the reason header.
     #[cfg(all(feature = "web", feature = "gateway"))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3155,7 +3155,7 @@ mod tests {
         assert!(last.1.contains("\"voters\":[1]"), "{last:?}");
 
         // The UI's session cookie is never a credential for the other HTTP APIs, even sent by
-        // hand (browsers keep it to Path=/ui): no Authorization, so 401 (Patrick).
+        // hand (browsers keep it to Path=/ui): no Authorization, so 401.
         for path in ["/api/v1/search?filter=(uid=*)", "/scim/v2/Users"] {
             let (st, head, _) = http(a, &get(path, &format!("cookie: {cookie}\r\n"))).await;
             assert_eq!(st, 401, "{path} with the admin's UI cookie: {head}");
