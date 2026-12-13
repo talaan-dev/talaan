@@ -164,7 +164,9 @@ On a standalone server, stop the server and run the command against its data dir
 
 On a cluster member, the command runs against the member's own cluster secret and the leader does the
 work: it cuts the history in windows, the same cut on every member, and the command prints progress until
-the cut is done. A time is resolved once, on the leader. It is admin only: the cluster secret is the only
+the cut is done. When the last window is cut, the command waits for the cut's snapshot to be written (up to 30
+minutes; on slow storage this can take a while). If it is still not written by then, the cut itself is complete and
+running the same command again finishes it. A time is resolved once, on the leader. It is admin only: the cluster secret is the only
 credential, and the certificate listener (`cluster.auth = "certs"` or `"both"`) refuses it, so the command
 runs only while the cluster uses `cluster.auth = "secret"`. A cluster in certificate mode switches back to
 `"secret"` to compact (stop every member, change the setting, start them; then switch back the same way). A member that

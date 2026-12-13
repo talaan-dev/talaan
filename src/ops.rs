@@ -603,6 +603,8 @@ pub async fn compact_window(
 
 /// How `run_windows` retries: transient failures up to `tries` times (backoff to `transient_cap`), and
 /// gate refusals until `gate_budget` is spent in total (backoff `gate_first`, doubling to `gate_cap`).
+/// A reply that reached the cut but whose snapshot is not written yet (`done: false`, `scanned` at the
+/// cut) is not a window: it is waited for until `wait_budget` is spent in total, `wait_pause` apart.
 #[cfg(feature = "raft")]
 pub struct Pace {
     pub tries: u32,
@@ -610,11 +612,14 @@ pub struct Pace {
     pub gate_budget: std::time::Duration,
     pub gate_first: std::time::Duration,
     pub gate_cap: std::time::Duration,
+    pub wait_budget: std::time::Duration,
+    pub wait_pause: std::time::Duration,
 }
 
 #[cfg(feature = "raft")]
 impl Pace {
-    /// The CLI's pacing: 10 transient tries (1 s to 16 s), and 30 s of gate retries (2 s to 5 s).
+    /// The CLI's pacing: 10 transient tries (1 s to 16 s), 30 s of gate retries (2 s to 5 s), and 30 min
+    /// for a cut's snapshot to be written (1 s between calls; each call also waits up to 10 s server-side).
     pub fn cli() -> Pace {
         use std::time::Duration;
         Pace {
@@ -623,6 +628,8 @@ impl Pace {
             gate_budget: Duration::from_secs(30),
             gate_first: Duration::from_secs(2),
             gate_cap: Duration::from_secs(5),
+            wait_budget: Duration::from_secs(30 * 60),
+            wait_pause: Duration::from_secs(1),
         }
     }
 }
@@ -646,21 +653,23 @@ where
     use std::time::Duration;
     let (mut tries, mut wait) = (0u32, Duration::from_secs(1));
     let (mut gate_spent, mut gate_wait) = (Duration::ZERO, pace.gate_first);
+    let (mut waited, mut answered) = (Duration::ZERO, false);
     let mut windows = 0u64;
     loop {
+        let started = std::time::Instant::now();
         match window(cut.clone()).await {
             Ok(r) => {
                 // The first answer names the cut the leader made (clamped to head + 1); later windows
                 // run toward that same cut, so the cut does not drift.
-                if windows == 0 && requested.is_some_and(|q| q > r.before) {
+                if !answered && requested.is_some_and(|q| q > r.before) {
                     progress(format!(
                         "--before is beyond the last event: cut at seq {} (one past the last event) instead",
                         r.before
                     ));
                 }
+                answered = true;
                 cut = serde_json::json!(r.before);
                 (tries, wait) = (0, Duration::from_secs(1));
-                windows += 1;
                 if r.done {
                     progress(format!(
                         "compacted: history before seq {} is cut on the cluster (scanned to {})",
@@ -668,6 +677,26 @@ where
                     ));
                     return Ok(r.before);
                 }
+                // Reached the cut, snapshot not written yet: the cut itself is complete, so this is not
+                // a window and does not count against the cap.
+                if r.scanned >= r.before {
+                    progress(format!(
+                        "waiting for the cut's snapshot to be written (scanned {} of {})",
+                        r.scanned, r.before
+                    ));
+                    tokio::time::sleep(pace.wait_pause).await;
+                    waited += started.elapsed();
+                    if waited >= pace.wait_budget {
+                        return Err(format!(
+                            "the cut at seq {} is complete on the cluster, but its snapshot is still not written after {} s; \
+                             only the snapshot is pending. Run the same command again to finish it",
+                            r.before,
+                            pace.wait_budget.as_secs()
+                        ));
+                    }
+                    continue;
+                }
+                windows += 1;
                 // A cut of n sequences takes ceil(n / window) windows; allow some slack, then stop.
                 let cap = r.before.div_ceil(talaan_raft::COMPACT_WINDOW) + 10;
                 if windows >= cap {
@@ -723,7 +752,21 @@ mod window_loop_tests {
             gate_budget: Duration::from_millis(300),
             gate_first: Duration::from_millis(20),
             gate_cap: Duration::from_millis(60),
+            wait_budget: Duration::from_millis(300),
+            wait_pause: Duration::from_millis(2),
         }
+    }
+
+    fn done_at(
+        cut: &serde_json::Value,
+        scanned: u64,
+        done: bool,
+    ) -> Result<CompactReply, WindowError> {
+        Ok(CompactReply {
+            scanned,
+            done,
+            before: cut.as_u64().unwrap(),
+        })
     }
 
     #[tokio::test]
@@ -755,6 +798,94 @@ mod window_loop_tests {
             "{} calls",
             calls.get()
         );
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_cut_snapshot_is_not_counted_against_the_window_cap() {
+        // A cut of 5 allows 1 + 10 counted windows; 40 waiting replies at the cut must not stop the run.
+        let calls = std::cell::Cell::new(0u32);
+        let pace = Pace {
+            wait_budget: Duration::from_secs(10),
+            ..fast()
+        };
+        let made = run_windows(
+            serde_json::json!(5),
+            Some(5),
+            &pace,
+            |cut| {
+                let n = calls.get();
+                calls.set(n + 1);
+                async move {
+                    match n {
+                        0 => done_at(&cut, 3, false),
+                        1..=40 => done_at(&cut, 5, false),
+                        _ => done_at(&cut, 5, true),
+                    }
+                }
+            },
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(made, 5);
+        assert_eq!(calls.get(), 42);
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_wait_is_bounded_and_says_to_run_again() {
+        let calls = std::cell::Cell::new(0u32);
+        let lines = std::cell::RefCell::new(Vec::new());
+        let t0 = Instant::now();
+        let err = run_windows(
+            serde_json::json!(5),
+            Some(5),
+            &fast(),
+            |cut| {
+                calls.set(calls.get() + 1);
+                async move { done_at(&cut, 5, false) }
+            },
+            |l| lines.borrow_mut().push(l),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("complete on the cluster"), "{err}");
+        assert!(err.contains("only the snapshot is pending"), "{err}");
+        assert!(err.contains("Run the same command again"), "{err}");
+        assert!(
+            t0.elapsed() >= Duration::from_millis(300),
+            "{:?}",
+            t0.elapsed()
+        );
+        assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+        assert!(calls.get() > 10, "{} calls", calls.get());
+        assert!(
+            lines.borrow().iter().any(
+                |l| l.contains("waiting for the cut's snapshot to be written (scanned 5 of 5)")
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn counted_windows_still_stop_at_the_cap() {
+        // Cut 1: cap is 1 + 10 counted windows; scanned never moves, so none is a waiting reply.
+        let calls = std::cell::Cell::new(0u32);
+        let err = run_windows(
+            serde_json::json!(1),
+            Some(1),
+            &fast(),
+            |cut| {
+                calls.set(calls.get() + 1);
+                async move { done_at(&cut, 0, false) }
+            },
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("not done after 11 windows"), "{err}");
+        assert_eq!(calls.get(), 11);
     }
 
     #[tokio::test]
