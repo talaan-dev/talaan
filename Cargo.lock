@@ -2534,9 +2534,9 @@ dependencies = [
 
 [[package]]
 name = "talaan-ldap"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17c9241132aea3105ad8a3b324f4aece71c665b03efb4cb884bbdce00dee9e77"
+checksum = "fd45e9b5f43bd598b741c7f445683723ef1c05b8fd924ac8692fee53e17fa36a"
 dependencies = [
  "base64 0.23.1",
  "futures",

@@ -34,6 +34,7 @@ All notable changes to this project are documented here. The format follows
   pin). The count is `Access::unbound_admissions()`; it is in the log only, not in `/metrics`.
 
 ### Changed
+- LDAP (talaan-ldap 0.7.0): a critical request control that the operation does not act on is refused with unavailableCriticalExtension (12); ManageDsaIT and the password policy control are accepted on every operation, and non-critical controls are still ignored. A search limit that is empty or outside 32-bit range closes the connection after a Notice of Disconnection. Refused requests are counted under `op="refused"` in the LDAP operation metrics.
 - LDAP paged results pin the search to one directory snapshot (talaan-ldap). Cookies from earlier versions are refused with unwillingToPerform (53), so a client that was paging when the server was upgraded starts the search again. Across a rolling upgrade, a paged search that moves between old and new members also restarts.
 - Cluster deployments need `paging_key_file` (startup fails without it). The Helm chart mounts it from chart version 0.10.0 (talaan-dev/helm-charts#35); a cluster deployed with an older chart must add the file before upgrading.
 - `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: not readable by other users and not writable by its group (0400, 0600 or 0440), at most 4 KiB, at least 32 bytes once trimmed. A session key file readable by other users or writable by its group now stops the start.
@@ -80,6 +81,7 @@ All notable changes to this project are documented here. The format follows
 - The `https://` rule applies once membership changes are enabled (a joining or re-addressed member's `raft_url`).
 
 ### Fixed
+- LDAP (talaan-ldap 0.7.0): a negative search sizeLimit or timeLimit is a protocolError (2); it was read as a positive limit or as no limit. A bind that fails leaves the connection anonymous.
 - LDAP (talaan-ldap 0.6.1): a negative paged-results pageSize is a protocolError (2); it was read as an unsigned value and could serve a page. A search with more than one paged-results control is a protocolError. A request frame that cannot be decoded exactly gets a Notice of Disconnection (protocolError) and the connection is closed.
 
 ## [0.7.2] - 2026-12-11
