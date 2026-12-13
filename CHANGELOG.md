@@ -40,7 +40,8 @@ All notable changes to this project are documented here. The format follows
 - `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: not readable by other users and not writable by its group (0400, 0600 or 0440), at most 4 KiB, at least 32 bytes once trimmed. A session key file readable by other users or writable by its group now stops the start.
 - The search time limit (`[limits] search_time_limit_ms`) also bounds the history replay of an as-of search (talaan-core 0.4.24, talaan-store-redb 0.4.5): past it, the search ends with timeLimitExceeded.
 - `[web] session_secret_file` and `[ldap] paging_key_file` must hold different keys; startup refuses identical keys. Both files are read through one open handle, so the mode and size checks apply to the bytes that are read.
-- Depends on talaan-raft 0.7.1 (crates.io, no git revision): `Cluster::compact` returns NotLeader when leadership is lost during its read barrier, so `POST /raft/compact` answers 409 with the leader, and that barrier is bounded at 10 s.
+- Depends on talaan-raft 0.7.2 (crates.io, no git revision). Snapshot writes no longer stall applies: applies wait only for the short final step that records a snapshot. Snapshot bodies are stored in a new `snapshots.redb` next to `raft.redb` in the data directory; a file-level copy (backup or restore) must include both files together. The first start after the upgrade builds a snapshot at open, and while a new snapshot is staged the disk holds about two snapshot bodies at once. A downgrade to 0.7.1 is only safe before any compaction cut.
+- `Cluster::compact` returns NotLeader when leadership is lost during its read barrier (talaan-raft 0.7.1), so `POST /raft/compact` answers 409 with the leader, and that barrier is bounded at 10 s.
 - Founding members start unbound: a `[cluster.members]` or `--seed-from` record has no certificate pin, so its
   admissions are by id alone (any certificate from the member intermediates that names the id) and count as
   unbound until it is rebound.
@@ -81,6 +82,7 @@ All notable changes to this project are documented here. The format follows
 - The `https://` rule applies once membership changes are enabled (a joining or re-addressed member's `raft_url`).
 
 ### Fixed
+- `talaan compact` waits for the cut's snapshot to be written instead of stopping after its window cap. It waits up to 30 minutes; if the snapshot is still pending then, it exits nonzero, and running the same command again finishes it.
 - LDAP (talaan-ldap 0.7.0): a negative search sizeLimit or timeLimit is a protocolError (2); it was read as a positive limit or as no limit. A bind that fails leaves the connection anonymous.
 - LDAP (talaan-ldap 0.6.1): a negative paged-results pageSize is a protocolError (2); it was read as an unsigned value and could serve a page. A search with more than one paged-results control is a protocolError. A request frame that cannot be decoded exactly gets a Notice of Disconnection (protocolError) and the connection is closed.
 
