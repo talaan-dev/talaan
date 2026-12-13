@@ -1,4 +1,4 @@
-//! Certificate mode against a real server (design 2.4, 5.0): one founding member serving its Raft
+//! Certificate mode against a real server: one founding member serving its Raft
 //! listener over TLS, with a chain generated at test time (never committed keys). Covers: plain HTTP
 //! is refused, a member certificate is answered with the mode and the pins, a certificate that names
 //! no member or chains without a pinned intermediate is refused, and a revoked member is refused on

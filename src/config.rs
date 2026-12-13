@@ -115,7 +115,7 @@ pub struct ClusterConfig {
     /// id -> how to reach that member: the founding members (not needed with `join`).
     #[serde(default)]
     pub members: std::collections::BTreeMap<String, ClusterMember>,
-    /// Which credentials Raft accepts (design 3.3). `secret` (default): the cluster secret. `both`
+    /// Which credentials Raft accepts. `secret` (default): the cluster secret. `both`
     /// and `certs`: certificate mode, where the Raft listener requires a member certificate and
     /// plain HTTP is refused. In `certs` the cluster secret is neither sent on Raft traffic nor checked
     /// by the Raft routes; it is still required (32+ characters) for the other modes and for membership.
@@ -131,7 +131,7 @@ pub struct ClusterConfig {
     pub member_intermediates: Vec<String>,
 }
 
-/// `cluster.auth` (design 3.3).
+/// `cluster.auth`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ClusterAuth {
@@ -1478,7 +1478,7 @@ fn yes() -> bool {
 }
 
 /// (https?, port) of an http(s) URL; the port defaults to 80/443.
-/// Certificate mode (`cluster.auth` = both or certs, design 3.3): Raft only on `raft_listen`, over
+/// Certificate mode (`cluster.auth` = both or certs): Raft only on `raft_listen`, over
 /// TLS, with member certificates. Every layout that would serve Raft in plain HTTP, or without the
 /// certificate check, is refused here, so plain HTTP cannot carry Raft in this mode.
 fn check_cluster_certs(c: &ClusterConfig) -> Result<(), String> {

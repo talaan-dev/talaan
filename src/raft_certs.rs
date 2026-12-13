@@ -1,4 +1,4 @@
-//! Certificate mode for Raft (`cluster.auth` = both or certs; design 2.4, 2.9, 3.1, 3.3, 4.4).
+//! Certificate mode for Raft (`cluster.auth` = both or certs).
 //!
 //! The Raft listener accepts TLS only, and requires a member certificate chained to a pinned
 //! intermediate. Each connection's identity (from `talaan_raft::tls::peer_identity`) becomes a request
@@ -293,7 +293,7 @@ pub fn acceptor(
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(cfg)))
 }
 
-/// How often a member asks the others for their release (design 2.11). Shorter than the age after
+/// How often a member asks the others for their release. Shorter than the age after
 /// which a reading counts as unknown, so the gate never judges a stale one.
 const RELEASE_POLL: Duration = Duration::from_secs(10);
 const _: () = assert!(RELEASE_POLL.as_secs() < talaan_raft::RELEASE_MAX_AGE.as_secs());
@@ -301,7 +301,7 @@ const _: () = assert!(RELEASE_POLL.as_secs() < talaan_raft::RELEASE_MAX_AGE.as_s
 /// How often the unpinned-admission warning may repeat while the count grows.
 const UNBOUND_LOG_EVERY: Duration = Duration::from_secs(3600);
 
-/// Ask the other members for their release every [`RELEASE_POLL`], in the background (design 2.11).
+/// Ask the other members for their release every [`RELEASE_POLL`], in the background.
 /// `client` comes from [`release_client`].
 pub fn spawn_release_poll(
     raft: talaan_raft::TalaanRaft,
@@ -347,7 +347,7 @@ pub fn release_client(
     talaan_raft::release_client_with_identity(ca, identity)
 }
 
-/// The `/raft/status` fields for the certificate mode (design 2.9, 4.4).
+/// The `/raft/status` fields for the certificate mode.
 #[derive(Clone, Debug)]
 pub struct StatusFields {
     /// `secret`, `both` or `certs`.

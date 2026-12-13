@@ -6,7 +6,7 @@ groups:
     rules:
       - alert: TalaanSlowPasswordSpray
         # Summed over the whole release (every member): a spray spread across members behind a load balancer
-        # stays under the threshold on each one (Patrick). The job is the release's main Service.
+        # stays under the threshold on each one. The job is the release's main Service.
         expr: sum by (namespace, job) (rate(talaan_logins_total{result="invalid_credentials"}[30m])) > 0.1
         for: 30m
         labels:
