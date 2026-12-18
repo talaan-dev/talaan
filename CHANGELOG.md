@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-19
+
 ### Added
 - `[ldap] paging_key_file`: a random key (at least 32 bytes) that signs LDAP paged-results cookies. Required in cluster mode, the same file on every member. On a single server, unset means a random key per process, so paged searches end at restart. On Unix the file must not be readable by other users or writable by its group (0400, 0600, or 0440 as a Kubernetes `fsGroup` mount gives), and is at most 4 KiB; startup reads it once and refuses a key under 32 bytes. The key is not derived from the cluster secret: cookies are readable by every LDAP reader, so a key derived from a shared secret would be checkable offline. The key is never printed.
 - `/metrics` exports `talaan_ldap_paged_history_pages_total`: paged LDAP search pages read from history instead of the live index (a page after a write, or from a member that lags).
@@ -33,7 +35,7 @@ All notable changes to this project are documented here. The format follows
 - `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: not readable by other users and not writable by its group (0400, 0600 or 0440), at most 4 KiB, at least 32 bytes once trimmed. A session key file readable by other users or writable by its group now stops the start.
 - The search time limit (`[limits] search_time_limit_ms`) also bounds the history replay of an as-of search (talaan-core 0.4.24, talaan-store-redb 0.4.5): past it, the search ends with timeLimitExceeded.
 - `[web] session_secret_file` and `[ldap] paging_key_file` must hold different keys; startup refuses identical keys. Both files are read through one open handle, so the mode and size checks apply to the bytes that are read.
-- Depends on talaan-raft 0.7.3 (crates.io, no git revision). Snapshot writes no longer stall applies: applies wait only for the short final step that records a snapshot. Snapshot bodies are stored in a new `snapshots.redb` next to `raft.redb` in the data directory; a file-level copy (backup or restore) must include both files together. The first start after the upgrade builds a snapshot at open, and while a new snapshot is staged the disk holds about two snapshot bodies at once. After a compaction cut or a Revoke, routine snapshots continue while a member is down. To roll back a cluster member, restore the backup taken before the upgrade.
+- Depends on talaan-raft 0.7.3 (crates.io, no git revision). Snapshot writes no longer stall applies: applies wait only for the short final step that records a snapshot. Snapshot bodies are stored in a new `snapshots.redb` next to `raft.redb` in the data directory; a file-level copy (backup or restore) must include both files together. The first start after the upgrade builds a snapshot at open, and while a new snapshot is staged the disk holds about two snapshot bodies at once. After a compaction cut or a Revoke, routine snapshots continue while a member is down. To roll back a member to 0.7.x, stop it, remove the settings 0.7.x does not know (`[ldap] paging_key_file`, `cluster.auth`, `cluster.cluster_id`, `cluster.member_intermediates`; a cluster in certificate mode switches back to `"secret"` first), and start the earlier release on the same data directory (tested once, three members in `"secret"` mode).
 - Founding members start unbound: a `[cluster.members]` or `--seed-from` record has no certificate pin, so its
   admissions are by id alone (any certificate from the member intermediates that names the id) and count as
   unbound until it is rebound.
@@ -61,6 +63,7 @@ All notable changes to this project are documented here. The format follows
   does not start.
 
 ### Limits
+- A cluster member that comes back with an empty data directory under its old id stays a Learner: the leader resends from where the member used to be and does not send it a snapshot. Restart the leader (it then sends a snapshot), or remove the old id and add the member under a new id. A fix is planned.
 - Cluster compaction is not in 0.8.0. `talaan compact` on a cluster member and `POST /raft/compact` are refused with a
   message, and no member runs a compactor. Each removed event is a write, and on slow storage that write can take
   about 100 ms, which stalls a cluster; cluster compaction returns after a store change. Standalone offline
