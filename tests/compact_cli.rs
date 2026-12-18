@@ -11,7 +11,7 @@ fn compact_on_a_cluster_member_is_refused_before_any_network_call() {
     std::fs::write(
         &config,
         format!(
-            "data_dir = \"{}\"\n\n[cluster]\nid = 1\n",
+            "data_dir = '{}'\n\n[cluster]\nid = 1\n",
             dir.path().join("data").display()
         ),
     )
