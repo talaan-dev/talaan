@@ -33,7 +33,7 @@ All notable changes to this project are documented here. The format follows
 - `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: not readable by other users and not writable by its group (0400, 0600 or 0440), at most 4 KiB, at least 32 bytes once trimmed. A session key file readable by other users or writable by its group now stops the start.
 - The search time limit (`[limits] search_time_limit_ms`) also bounds the history replay of an as-of search (talaan-core 0.4.24, talaan-store-redb 0.4.5): past it, the search ends with timeLimitExceeded.
 - `[web] session_secret_file` and `[ldap] paging_key_file` must hold different keys; startup refuses identical keys. Both files are read through one open handle, so the mode and size checks apply to the bytes that are read.
-- Depends on talaan-raft 0.7.2 (crates.io, no git revision). Snapshot writes no longer stall applies: applies wait only for the short final step that records a snapshot. Snapshot bodies are stored in a new `snapshots.redb` next to `raft.redb` in the data directory; a file-level copy (backup or restore) must include both files together. The first start after the upgrade builds a snapshot at open, and while a new snapshot is staged the disk holds about two snapshot bodies at once. A downgrade to 0.7.1 is only safe before any compaction cut.
+- Depends on talaan-raft 0.7.3 (crates.io, no git revision). Snapshot writes no longer stall applies: applies wait only for the short final step that records a snapshot. Snapshot bodies are stored in a new `snapshots.redb` next to `raft.redb` in the data directory; a file-level copy (backup or restore) must include both files together. The first start after the upgrade builds a snapshot at open, and while a new snapshot is staged the disk holds about two snapshot bodies at once. Routine snapshots continue while a member is down. To roll back a cluster member, restore the backup taken before the upgrade.
 - Founding members start unbound: a `[cluster.members]` or `--seed-from` record has no certificate pin, so its
   admissions are by id alone (any certificate from the member intermediates that names the id) and count as
   unbound until it is rebound.
@@ -42,7 +42,6 @@ All notable changes to this project are documented here. The format follows
 - `/readyz` on a clustered member returns 503 until it knows a leader and has applied up to the commit index it last
   learned from the leader (within 16 entries); the leader is ready once it has applied an entry of its own term.
   A non-clustered server answers as before.
-- Depends on talaan-raft 0.7.3: routine snapshots continue while a member is down.
 
 ### Upgrade
 - Order for certificate mode: upgrade every member with `cluster.auth = "secret"`; once all run 0.8.0, set each
