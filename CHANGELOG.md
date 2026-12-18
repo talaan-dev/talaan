@@ -9,14 +9,6 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - `[ldap] paging_key_file`: a random key (at least 32 bytes) that signs LDAP paged-results cookies. Required in cluster mode, the same file on every member. On a single server, unset means a random key per process, so paged searches end at restart. On Unix the file must not be readable by other users or writable by its group (0400, 0600, or 0440 as a Kubernetes `fsGroup` mount gives), and is at most 4 KiB; startup reads it once and refuses a key under 32 bytes. The key is not derived from the cluster secret: cookies are readable by every LDAP reader, so a key derived from a shared secret would be checkable offline. The key is never printed.
 - `/metrics` exports `talaan_ldap_paged_history_pages_total`: paged LDAP search pages read from history instead of the live index (a page after a write, or from a member that lags).
-- Cluster compaction, admin only and one-way (take a backup first). `talaan compact --before <seq|time> --yes` on a
-  cluster member sends one window at a time to the leader, retries a refusal or a timeout with backoff and the same
-  cut, and prints progress until done. A time is resolved once, on the leader. A standalone server keeps the local
-  path. `POST /raft/compact` (`{"before": <seq or time>}`) runs one window; it takes the cluster secret as the only
-  credential, as the membership routes do, and the certificate listener (`cluster.auth = "certs"` or `"both"`)
-  refuses it. A follower answers 409 with the leader; a transient refusal (for example a pending membership change) is
-  503, retry with the same cut; the version gate or a member without a compactor is 422: the CLI retries it for up to 30 s
-  (it clears after the first release poll of a start or join), then fails; a bad time is 400. A client follows a leader hint only to a configured member's `raft_url`.
 - Certificate mode for Raft (`cluster.auth = "both"` or `"certs"`, talaan-raft 0.7.0): the Raft listener
   accepts TLS only and requires a member certificate chained to a pinned intermediate
   (`cluster.member_intermediates`, `cluster.cluster_id`). Raft is refused on plain HTTP in this mode, and
@@ -41,7 +33,6 @@ All notable changes to this project are documented here. The format follows
 - The search time limit (`[limits] search_time_limit_ms`) also bounds the history replay of an as-of search (talaan-core 0.4.24, talaan-store-redb 0.4.5): past it, the search ends with timeLimitExceeded.
 - `[web] session_secret_file` and `[ldap] paging_key_file` must hold different keys; startup refuses identical keys. Both files are read through one open handle, so the mode and size checks apply to the bytes that are read.
 - Depends on talaan-raft 0.7.2 (crates.io, no git revision). Snapshot writes no longer stall applies: applies wait only for the short final step that records a snapshot. Snapshot bodies are stored in a new `snapshots.redb` next to `raft.redb` in the data directory; a file-level copy (backup or restore) must include both files together. The first start after the upgrade builds a snapshot at open, and while a new snapshot is staged the disk holds about two snapshot bodies at once. A downgrade to 0.7.1 is only safe before any compaction cut.
-- `Cluster::compact` returns NotLeader when leadership is lost during its read barrier (talaan-raft 0.7.1), so `POST /raft/compact` answers 409 with the leader, and that barrier is bounded at 10 s.
 - Founding members start unbound: a `[cluster.members]` or `--seed-from` record has no certificate pin, so its
   admissions are by id alone (any certificate from the member intermediates that names the id) and count as
   unbound until it is rebound.
@@ -69,6 +60,10 @@ All notable changes to this project are documented here. The format follows
   does not start.
 
 ### Limits
+- Cluster compaction is not in 0.8.0. `talaan compact` on a cluster member and `POST /raft/compact` are refused with a
+  message, and no member runs a compactor. Each removed event is a write, and on slow storage that write can take
+  about 100 ms, which stalls a cluster; cluster compaction returns after a store change. Standalone offline
+  compaction (`talaan compact` on a stopped standalone server) is in this release.
 - Mutual member authentication is not complete (tracked release gates),
   including that the outbound client does not yet check that the peer's URI SAN matches the member it dials.
   Joins in this mode are refused at start.
@@ -82,7 +77,6 @@ All notable changes to this project are documented here. The format follows
 - The `https://` rule applies once membership changes are enabled (a joining or re-addressed member's `raft_url`).
 
 ### Fixed
-- `talaan compact` waits for the cut's snapshot to be written instead of stopping after its window cap. It waits up to 30 minutes; if the snapshot is still pending then, it exits nonzero, and running the same command again finishes it.
 - LDAP (talaan-ldap 0.7.0): a negative search sizeLimit or timeLimit is a protocolError (2); it was read as a positive limit or as no limit. A bind that fails leaves the connection anonymous.
 - LDAP (talaan-ldap 0.6.1): a negative paged-results pageSize is a protocolError (2); it was read as an unsigned value and could serve a page. A search with more than one paged-results control is a protocolError. A request frame that cannot be decoded exactly gets a Notice of Disconnection (protocolError) and the connection is closed.
 

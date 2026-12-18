@@ -160,23 +160,16 @@ talaan restore --backup-file backup.jsonl --until 2026-11-29T10:00:00Z     # poi
 `talaan compact --before <seq|time> --yes` removes history before a sequence number, or at and before an
 RFC 3339 time. It is one-way: take a backup first. Time travel below the cut is refused afterwards.
 
-On a standalone server, stop the server and run the command against its data directory.
+On a standalone server, stop the server and run the command against its data directory. On slow storage this
+can take a long time, about 100 ms per removed event.
 
-On a cluster member, the command runs against the member's own cluster secret and the leader does the
-work: it cuts the history in windows, the same cut on every member, and the command prints progress until
-the cut is done. When the last window is cut, the command waits for the cut's snapshot to be written (up to 30
-minutes; on slow storage this can take a while). If it is still not written by then, the cut itself is complete and
-running the same command again finishes it. A time is resolved once, on the leader. It is admin only: the cluster secret is the only
-credential, and the certificate listener (`cluster.auth = "certs"` or `"both"`) refuses it, so the command
-runs only while the cluster uses `cluster.auth = "secret"`. A cluster in certificate mode switches back to
-`"secret"` to compact (stop every member, change the setting, start them; then switch back the same way). A member that
-is not the leader answers 409 with the leader's address, and the command retries there. It follows that
-address only when it is a configured member's raft URL or a member in the membership that the member it
-asked reports; any other address is refused and never contacted.
+Cluster compaction is not available in this release. `talaan compact` on a cluster member and
+`POST /raft/compact` are refused with a message. On slow storage each removed event costs about 100 ms of
+writes, which would stall a cluster, so it returns after a store change. Compact a standalone server offline instead.
 
 ```sh
 talaan backup -o backup.jsonl                                   # first
-talaan compact --before 2026-11-29T10:00:00Z --yes              # on a cluster member
+talaan compact --before 2026-11-29T10:00:00Z --yes              # on a stopped standalone server
 ```
 
 ## Configuration

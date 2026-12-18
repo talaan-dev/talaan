@@ -117,8 +117,8 @@ struct ServeArgs {
 
 #[derive(Args)]
 struct CompactArgs {
-    /// Remove history before this sequence number, or at and before this RFC 3339 time. On a cluster
-    /// member the leader resolves a time once.
+    /// Remove history before this sequence number, or at and before this RFC 3339 time. A standalone
+    /// server only: cluster compaction is not available in this release.
     #[arg(long)]
     before: String,
     /// Confirm: removed history cannot be searched or restored afterwards.
@@ -202,7 +202,9 @@ fn main() -> ExitCode {
                 );
             }
             match config::Config::read(path.as_deref()) {
-                Ok(cfg) if cfg.cluster.is_some() => compact_member(path.as_deref(), &c.before),
+                Ok(cfg) if cfg.cluster.is_some() && ops::CLUSTER_COMPACTION => {
+                    compact_member(path.as_deref(), &c.before)
+                }
                 Ok(cfg) => match ops::compact(&cfg, &c.before) {
                     Ok((n, cutoff, clamped)) => {
                         if clamped {

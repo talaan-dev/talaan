@@ -222,7 +222,11 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
                 .with_release(env!("CARGO_PKG_VERSION"), RAFT_MIN_RELEASE);
             // 0.7.0 admits no certificate before a membership unless its ids are given: the founder probe needs these.
             cl = cl.admit_before_membership(c.members.keys().filter_map(|k| k.parse::<u64>().ok()));
-            cl = cl.with_compactor(Arc::new(StoreCompactor(redb.clone())));
+            // Not wired while cluster compaction is off: the member then reports no compactor, so the
+            // gate refuses every cut and no Compact entry is applied here.
+            if crate::ops::CLUSTER_COMPACTION {
+                cl = cl.with_compactor(Arc::new(StoreCompactor(redb.clone())));
+            }
             if let Some(n) = c.snapshot_every {
                 cl = cl.with_snapshot_every(n);
             }
@@ -982,11 +986,17 @@ fn raft_routes(
 
 /// `POST /raft/compact`: one compaction window (`Cluster::compact`), admin only. The cluster secret is
 /// the only credential, as for the membership routes; the certificate listener refuses it in
-/// `membership_guard`. Body: `{"before": <sequence number or RFC 3339 time>}`.
+/// `membership_guard`. Body: `{"before": <sequence number or RFC 3339 time>}`. While cluster compaction
+/// is off (`ops::CLUSTER_COMPACTION`) the handler is a permanent refusal, checked after the secret.
 #[cfg(feature = "raft")]
 fn compact_router(cl: Arc<talaan_raft::Cluster>, secret: String) -> axum::Router {
+    let route = if crate::ops::CLUSTER_COMPACTION {
+        axum::routing::post(compact_route)
+    } else {
+        axum::routing::post(compact_refused)
+    };
     axum::Router::new()
-        .route("/raft/compact", axum::routing::post(compact_route))
+        .route("/raft/compact", route)
         .route_layer(axum::middleware::from_fn_with_state(
             Arc::new(secret),
             require_secret,
@@ -1173,6 +1183,20 @@ fn refusal_response(msg: String) -> axum::response::Response {
         axum::http::StatusCode::SERVICE_UNAVAILABLE,
         axum::Json(talaan_raft::MemberError::Refused(
             "compaction is unavailable: see the server log".into(),
+        )),
+    )
+        .into_response()
+}
+
+/// `POST /raft/compact` while cluster compaction is off: 403, permanent. Not 422 or 503, which the CLI's
+/// window client retries; 403 is what the certificate listener answers for the same route.
+#[cfg(feature = "raft")]
+async fn compact_refused() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        axum::Json(talaan_raft::MemberError::Refused(
+            crate::ops::CLUSTER_COMPACTION_REFUSED.into(),
         )),
     )
         .into_response()

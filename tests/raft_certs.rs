@@ -1285,10 +1285,10 @@ async fn readyz_waits_for_a_leader_then_for_replication() {
     panic!("the members never both became ready: {last}");
 }
 
-/// Every member of a two-member cluster runs a compactor (`Cluster::with_compactor`), and its
-/// `GET /raft/compaction` says so on the Raft listener.
+/// In this release no member of a two-member cluster runs a compactor (`Cluster::with_compactor` is not
+/// wired while `ops::CLUSTER_COMPACTION` is off), and `GET /raft/compaction` says so on the Raft listener.
 #[tokio::test]
-async fn every_member_runs_a_compactor() {
+async fn no_member_runs_a_compactor_in_this_release() {
     let _serial = SERIAL.lock().await;
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let members = [(1, free_port()), (2, free_port())];
@@ -1306,7 +1306,7 @@ async fn every_member_runs_a_compactor() {
     .expect("member 1");
     for (run, port) in [(&one, members[0].1), (&two, members[1].1)] {
         let cl = run.cluster.as_ref().expect("clustered");
-        assert!(cl.access().compacts(), "member {port} has no compactor");
+        assert!(!cl.access().compacts(), "member {port} runs a compactor");
         let addr = run.raft_addr.expect("raft listener");
         let on: bool = secret_client(addr)
             .get(url(port, "/raft/compaction"))
@@ -1316,7 +1316,7 @@ async fn every_member_runs_a_compactor() {
             .json()
             .await
             .unwrap();
-        assert!(on, "GET /raft/compaction on member {port} is false");
+        assert!(!on, "GET /raft/compaction on member {port} is true");
     }
 }
 
@@ -1354,10 +1354,11 @@ async fn leader_of(nodes: [&Live; 2]) -> usize {
     panic!("no leader was elected");
 }
 
-/// `POST /raft/compact` is secret-only and leader-only: no or a wrong bearer is 401, a follower
-/// answers 409 with the leader, and a bad or future time is 400.
+/// `POST /raft/compact` is secret-only, and while cluster compaction is off it is a permanent 403 with the
+/// refusal text on every member: no or a wrong bearer is 401 first, then the refusal on the leader and on
+/// a follower alike (no 409, no retry).
 #[tokio::test]
-async fn compaction_route_is_secret_only_and_leader_only() {
+async fn compaction_route_is_secret_only_and_refused_on_every_member() {
     let _serial = SERIAL.lock().await;
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let members = [(1, free_port()), (2, free_port())];
@@ -1372,24 +1373,14 @@ async fn compaction_route_is_secret_only_and_leader_only() {
     let (s, _) = compact_post(lead.addr, Some("wrong-secret"), body.clone()).await;
     assert_eq!(s, reqwest::StatusCode::UNAUTHORIZED, "wrong bearer");
 
-    let (s, text) = compact_post(follow.addr, Some(SECRET), body.clone()).await;
-    assert_eq!(s, reqwest::StatusCode::CONFLICT, "follower: {text}");
-    assert!(text.contains("raft_url"), "409 names the leader: {text}");
-
-    let (s, _) = compact_post(
-        lead.addr,
-        Some(SECRET),
-        serde_json::json!({ "before": "not a time" }),
-    )
-    .await;
-    assert_eq!(s, reqwest::StatusCode::BAD_REQUEST, "a bad time");
-    let (s, _) = compact_post(
-        lead.addr,
-        Some(SECRET),
-        serde_json::json!({ "before": "2999-01-01T00:00:00Z" }),
-    )
-    .await;
-    assert_eq!(s, reqwest::StatusCode::BAD_REQUEST, "a future time");
+    for (label, addr) in [("leader", lead.addr), ("follower", follow.addr)] {
+        let (s, text) = compact_post(addr, Some(SECRET), body.clone()).await;
+        assert_eq!(s, reqwest::StatusCode::FORBIDDEN, "{label}: {text}");
+        assert!(
+            text.contains("cluster compaction is not available in this release"),
+            "{label}: {text}"
+        );
+    }
 
     m1.stop();
     m2.stop();
@@ -1436,6 +1427,7 @@ async fn write_users(dir: Arc<talaan_core::Directory>, from: usize, n: usize) {
 /// Afterwards every member has scanned to the cut, and history below it is refused while the present
 /// reads whole.
 #[tokio::test]
+#[ignore = "cluster compaction is off in this release: the route refuses every window; re-enable with ops::CLUSTER_COMPACTION"]
 async fn compaction_cuts_every_member_and_refuses_history_below_it() {
     use talaan_core::EntryStore;
     let _serial = SERIAL.lock().await;
@@ -1525,6 +1517,7 @@ async fn compaction_cuts_every_member_and_refuses_history_below_it() {
 /// The CLI's window call against a follower follows the 409 to the leader once and returns the
 /// leader's answer, with the cut resolved.
 #[tokio::test]
+#[ignore = "cluster compaction is off in this release: the route refuses every window; re-enable with ops::CLUSTER_COMPACTION"]
 async fn compact_window_follows_the_leader() {
     let _serial = SERIAL.lock().await;
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1612,6 +1605,7 @@ async fn write_ous(dir: Arc<talaan_core::Directory>, from: usize, n: usize) {
 /// the first call, the run takes at least two windows (more than 1000 events), and events written
 /// between windows survive the cut.
 #[tokio::test]
+#[ignore = "cluster compaction is off in this release: the route refuses every window; re-enable with ops::CLUSTER_COMPACTION"]
 async fn multi_window_run_clamps_once_and_keeps_later_writes() {
     let _serial = SERIAL.lock().await;
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1804,6 +1798,7 @@ async fn an_unlisted_leader_hint_is_refused_and_never_contacted() {
 /// the 409 hint to the leader is followed because the leader is in the committed membership the
 /// follower reports.
 #[tokio::test]
+#[ignore = "cluster compaction is off in this release: the route refuses every window; re-enable with ops::CLUSTER_COMPACTION"]
 async fn a_joiner_with_no_configured_members_follows_the_hint_from_committed_membership() {
     let _serial = SERIAL.lock().await;
     let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());

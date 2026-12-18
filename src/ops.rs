@@ -468,10 +468,16 @@ mod tests {
     }
 }
 
-/// The local path is for a standalone server. A cluster member compacts through its leader
-/// (`POST /raft/compact`, see `talaan compact`), which the CLI sends there.
-const COMPACT_IN_CLUSTER: &str = "a cluster member compacts through its leader: run talaan compact \
-    --before <seq|time> --yes, which sends each window to the leader (see the docs)";
+/// Cluster compaction is off in this release. The leader's path (`talaan compact` on a member, and
+/// `POST /raft/compact`) is compiled but not reachable; the store change it needs comes in a later release.
+/// Re-enabling it means setting this to true, wiring the compactor in `server::start_with` (already gated on
+/// this const), restoring the certificate-listener text in `raft_certs::membership_guard`, and removing the
+/// `#[ignore]` on the cluster compaction tests in `tests/raft_certs.rs`.
+pub const CLUSTER_COMPACTION: bool = false;
+
+/// The refusal for compacting a cluster member (the CLI, `POST /raft/compact`, and the library).
+pub const CLUSTER_COMPACTION_REFUSED: &str = "cluster compaction is not available in this release; \
+    compact a standalone server offline, or wait for a later release";
 
 /// Remove history before a point (`talaan compact`). Irreversible: take a backup first.
 /// `before` is a sequence number, or an RFC 3339 time (history at or before it goes).
@@ -480,7 +486,7 @@ pub fn compact(cfg: &Config, before: &str) -> Result<(u64, u64, bool), String> {
     if cfg.cluster.is_some() {
         // Members must hold identical logs; compacting one alone would break that, and a
         // compacted store can no longer seed a cluster (seeding needs a gapless log).
-        return Err(COMPACT_IN_CLUSTER.into());
+        return Err(CLUSTER_COMPACTION_REFUSED.into());
     }
     let store =
         crate::server::open_store(cfg).map_err(|e| format!("{e} (stop the server first)"))?;
@@ -1039,7 +1045,7 @@ mod login_tests {
             ..Default::default()
         };
         let e = super::compact(&c, "1").unwrap_err();
-        assert!(e.contains("through its leader"), "{e}");
+        assert!(e.contains("not available in this release"), "{e}");
         let e = super::restore(&c, std::path::Path::new("/nonexistent"), None).unwrap_err();
         assert!(
             e.contains("single server") && e.contains("--seed-from"),
