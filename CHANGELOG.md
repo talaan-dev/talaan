@@ -24,6 +24,7 @@ All notable changes to this project are documented here. The format follows
   certificate listener refuses membership changes (403).
 - The release poll logs a warning when a certificate admission is made without a bound key (a record with no
   pin). The count is `Access::unbound_admissions()`; it is in the log only, not in `/metrics`.
+- `/metrics` exports the Raft timings: `talaan_raft_apply_seconds{kind}`, `talaan_raft_lock_wait_seconds{op}`, `talaan_raft_lock_hold_seconds{section}`, `talaan_raft_snapshot_build_seconds` and `talaan_raft_snapshot_body_bytes` (talaan-metrics 0.4.6, fed by talaan-raft's observer in a cluster).
 
 ### Changed
 - LDAP (talaan-ldap 0.7.0): a critical request control that the operation does not act on is refused with unavailableCriticalExtension (12); ManageDsaIT and the password policy control are accepted on every operation, and non-critical controls are still ignored. A search limit that is empty or outside 32-bit range closes the connection after a Notice of Disconnection. Refused requests are counted under `op="refused"` in the LDAP operation metrics.
@@ -41,6 +42,7 @@ All notable changes to this project are documented here. The format follows
 - `/readyz` on a clustered member returns 503 until it knows a leader and has applied up to the commit index it last
   learned from the leader (within 16 entries); the leader is ready once it has applied an entry of its own term.
   A non-clustered server answers as before.
+- Depends on talaan-raft 0.7.3: routine snapshots continue while a member is down.
 
 ### Upgrade
 - Order for certificate mode: upgrade every member with `cluster.auth = "secret"`; once all run 0.8.0, set each
