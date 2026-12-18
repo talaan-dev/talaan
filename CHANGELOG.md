@@ -24,6 +24,7 @@ All notable changes to this project are documented here. The format follows
   certificate listener refuses membership changes (403).
 - The release poll logs a warning when a certificate admission is made without a bound key (a record with no
   pin). The count is `Access::unbound_admissions()`; it is in the log only, not in `/metrics`.
+- `/metrics` exports the Raft timings: `talaan_raft_apply_seconds{kind}`, `talaan_raft_lock_wait_seconds{op}`, `talaan_raft_lock_hold_seconds{section}`, `talaan_raft_snapshot_build_seconds` and `talaan_raft_snapshot_body_bytes` (talaan-metrics 0.4.6, fed by talaan-raft's observer in a cluster).
 
 ### Changed
 - LDAP (talaan-ldap 0.7.0): a critical request control that the operation does not act on is refused with unavailableCriticalExtension (12); ManageDsaIT and the password policy control are accepted on every operation, and non-critical controls are still ignored. A search limit that is empty or outside 32-bit range closes the connection after a Notice of Disconnection. Refused requests are counted under `op="refused"` in the LDAP operation metrics.
@@ -32,7 +33,7 @@ All notable changes to this project are documented here. The format follows
 - `[web] session_secret_file` gets the same checks as `ldap.paging_key_file`: not readable by other users and not writable by its group (0400, 0600 or 0440), at most 4 KiB, at least 32 bytes once trimmed. A session key file readable by other users or writable by its group now stops the start.
 - The search time limit (`[limits] search_time_limit_ms`) also bounds the history replay of an as-of search (talaan-core 0.4.24, talaan-store-redb 0.4.5): past it, the search ends with timeLimitExceeded.
 - `[web] session_secret_file` and `[ldap] paging_key_file` must hold different keys; startup refuses identical keys. Both files are read through one open handle, so the mode and size checks apply to the bytes that are read.
-- Depends on talaan-raft 0.7.2 (crates.io, no git revision). Snapshot writes no longer stall applies: applies wait only for the short final step that records a snapshot. Snapshot bodies are stored in a new `snapshots.redb` next to `raft.redb` in the data directory; a file-level copy (backup or restore) must include both files together. The first start after the upgrade builds a snapshot at open, and while a new snapshot is staged the disk holds about two snapshot bodies at once. A downgrade to 0.7.1 is only safe before any compaction cut.
+- Depends on talaan-raft 0.7.3 (crates.io, no git revision). Snapshot writes no longer stall applies: applies wait only for the short final step that records a snapshot. Snapshot bodies are stored in a new `snapshots.redb` next to `raft.redb` in the data directory; a file-level copy (backup or restore) must include both files together. The first start after the upgrade builds a snapshot at open, and while a new snapshot is staged the disk holds about two snapshot bodies at once. After a compaction cut or a Revoke, routine snapshots continue while a member is down. To roll back a cluster member, restore the backup taken before the upgrade.
 - Founding members start unbound: a `[cluster.members]` or `--seed-from` record has no certificate pin, so its
   admissions are by id alone (any certificate from the member intermediates that names the id) and count as
   unbound until it is rebound.

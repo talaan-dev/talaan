@@ -69,6 +69,27 @@ pub fn open_store(cfg: &Config) -> Result<RedbStore, String> {
     })
 }
 
+/// Forwards talaan-raft's state machine timings to the metrics registry.
+#[cfg(all(feature = "raft", feature = "metrics"))]
+struct RaftTimings(Arc<talaan_metrics::Metrics>);
+
+#[cfg(all(feature = "raft", feature = "metrics"))]
+impl talaan_raft::Observer for RaftTimings {
+    fn apply(&self, kind: &str, seconds: f64) {
+        self.0.raft_apply(kind, seconds);
+    }
+    fn lock_wait(&self, op: &str, seconds: f64) {
+        self.0.raft_lock_wait(op, seconds);
+    }
+    fn lock_hold(&self, section: &str, seconds: f64) {
+        self.0.raft_lock_hold(section, seconds);
+    }
+    fn snapshot_build(&self, seconds: f64, body_bytes: usize) {
+        self.0.raft_snapshot_build(seconds, body_bytes);
+    }
+    // snapshot_build_failed stays the trait's no-op: talaan-metrics 0.4.6 has no failed-build series.
+}
+
 /// A test seam: sees the path and headers of every request on the Raft routes before admission.
 #[cfg(all(feature = "raft", feature = "test-hooks"))]
 #[derive(Clone)]
@@ -206,6 +227,13 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     }
     let redb = Arc::new(open_store(cfg)?);
     let store: Arc<dyn EntryStore> = redb.clone();
+    #[cfg(feature = "metrics")]
+    let metrics = cfg.active("metrics").then(|| {
+        let m = Arc::new(talaan_metrics::Metrics::new());
+        m.entries.set(store.count().unwrap_or(0) as i64);
+        m.log_head.set(store.head().unwrap_or(0) as i64);
+        m
+    });
     #[cfg(feature = "raft")]
     let cluster = match &cfg.cluster {
         Some(c) => {
@@ -230,6 +258,10 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
             if let Some(n) = c.snapshot_every {
                 cl = cl.with_snapshot_every(n);
             }
+            #[cfg(feature = "metrics")]
+            if let Some(m) = &metrics {
+                cl = cl.with_observer(Arc::new(RaftTimings(m.clone())));
+            }
             Some((
                 Arc::new(cl),
                 id,
@@ -248,13 +280,6 @@ pub async fn start_with(cfg: &Config, start: &StartOptions) -> Result<Running, S
     #[allow(unused_mut)]
     let mut observer: Arc<dyn Observer> = Arc::new(NoObserver);
 
-    #[cfg(feature = "metrics")]
-    let metrics = cfg.active("metrics").then(|| {
-        let m = Arc::new(talaan_metrics::Metrics::new());
-        m.entries.set(store.count().unwrap_or(0) as i64);
-        m.log_head.set(store.head().unwrap_or(0) as i64);
-        m
-    });
     #[cfg(feature = "metrics")]
     if let Some(m) = &metrics {
         sinks.push(m.clone());
@@ -3052,6 +3077,49 @@ mod tests {
             .err()
             .unwrap();
         assert!(e.contains("legacy_raft_on_http_port = true"), "{e}");
+    }
+
+    /// A cluster write is timed: the Raft apply histogram in /metrics counts it. (The series are
+    /// pre-created at zero, so the count must be read, not just the name.)
+    #[cfg(all(feature = "raft", feature = "metrics"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cluster_write_is_timed_in_the_raft_histograms() {
+        let (r, _t) = one_member(true).await;
+        let dir = r.directory.clone();
+        tokio::task::spawn_blocking(move || {
+            let admin = talaan_core::Principal::Admin("cn=test".into());
+            let ou = || {
+                talaan_core::Entry::new("ou=people,dc=example,dc=org")
+                    .with("objectClass", &["organizationalUnit"])
+                    .with("ou", &["people"])
+            };
+            // The single member elects itself after start (about 20 s on a loaded machine): retry.
+            let mut last = String::new();
+            for _ in 0..300 {
+                match dir.add(&admin, ou()) {
+                    Ok(_) => return,
+                    // An earlier attempt committed before it reported an error.
+                    Err(e) if format!("{e:?}").contains("AlreadyExists") => return,
+                    Err(e) => last = format!("{e:?}"),
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("the cluster write never landed: {last}");
+        })
+        .await
+        .unwrap();
+        let (st, _, body) = http(
+            r.http_addr.expect("http"),
+            "GET /metrics HTTP/1.1\r\nhost: m.test\r\nconnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let count = body
+            .lines()
+            .find(|l| l.starts_with(r#"talaan_raft_apply_seconds_count{kind="events"}"#))
+            .and_then(|l| l.rsplit(' ').next())
+            .and_then(|v| v.parse::<f64>().ok());
+        assert!(count.is_some_and(|c| c >= 1.0), "{body}");
     }
 
     /// One HTTP/1.1 exchange (Connection: close): status, raw head, body.
